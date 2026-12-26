@@ -4,6 +4,34 @@ priv fn vertex(x: f32, y: f32, r: f32, g: f32) -> gpu.Vertex {
     gpu.Vertex { x, y, z: 0.5, r, g, b: 0.0 }
 }
 
+// Desktop check after ./host/check: ./host/target/probe --window
+priv fn window(triangles: [gpu.Vertex]) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 960, height: 640, r: 0.0, g: 0.0, b: 1.0, samples: 4 }
+    let size = 3 * target.width.to_u64() * target.height.to_u64()
+    let on = Vec.filled<u8>(size, 0)
+    let off = Vec.filled<u8>(size, 0)
+    let check = Vec.filled<u8>(size + 1, 0)
+    assert gpu.Gpu.open(triangles, target, true)
+    assert gpu.Gpu.frame(false, mut check.items.slice_mut(0, 0))
+    assert !gpu.Gpu.frame(true, mut check.items.slice_mut(0, size - 1))
+    assert !gpu.Gpu.frame(true, mut check.items.slice_mut(0, size + 1))
+    assert gpu.Gpu.frame(true, mut on.items.slice_mut(0, size))
+    assert gpu.Gpu.frame(false, mut off.items.slice_mut(0, size))
+    assert gpu.Gpu.frame(true, mut check.items.slice_mut(0, 0))
+    gpu.Gpu.close()
+
+    // Equal depths keep the first triangle with LESS and the last without depth.
+    let center = size / 2 + 3 * target.width.to_u64() / 2
+    assert on[center] == 255 && off[center] == 0 && off[center + 1] == 255
+    assert gpu.Gpu.open(triangles, target, false)
+    defer gpu.Gpu.close()
+    assert !gpu.Gpu.frame(true, mut check.items.slice_mut(0, 0))
+    assert gpu.Gpu.frame(true, mut check.items.slice_mut(0, size))
+    assert std.bytes.eq(on, check[..size])
+    assert gpu.Gpu.frame(false, mut check.items.slice_mut(0, size))
+    assert std.bytes.eq(off, check[..size])
+}
+
 // Both triangles cover the pixel center. Without depth, the last triangle wins.
 priv fn pixel(r: u8, g: u8) needs { gpu.Gpu } {
     let rgb = Vec.filled<u8>(3, 0)
@@ -61,15 +89,21 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
 }
 
 pub fn main() {
-    provide { gpu.Gpu } {
-        let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
-        assert target.samples == 1
-        reject_samples(target)
-        surface(target)
+    provide { std.sys.Host, gpu.Gpu } {
         let triangles = [
             vertex(-1.0, -1.0, 1.0, 1.0), vertex(1.0, -1.0, 1.0, 1.0), vertex(0.0, 1.0, 1.0, 1.0),
             vertex(-1.0, -1.0, 0.0, 1.0), vertex(1.0, -1.0, 0.0, 1.0), vertex(0.0, 1.0, 0.0, 1.0),
         ]
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--window" {
+            window(triangles)
+            return
+        }
+        assert args.is_empty()
+        let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        assert target.samples == 1
+        reject_samples(target)
+        surface(target)
         let red = [
             vertex(-1.0, -1.0, 1.0, 0.0), vertex(1.0, -1.0, 1.0, 0.0), vertex(0.0, 1.0, 1.0, 0.0),
         ]

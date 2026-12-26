@@ -66,7 +66,9 @@ pub extern service Gpu {
     /// Copy eight float4 values to uniform slot 0 of both surface stages for every frame.
     /// Initially zero. Reject other sessions or lengths other than 32 without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"
-    /// Present with an empty slice, or read back width * height * 3 RGB bytes top to bottom.
+    /// Present to the window when available. Pass an empty slice to skip capture in a window.
+    /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.
+    /// Capture waits for the same resolved frame before window scaling, even when minimized.
     /// Return false without an uploaded list, on wrong length or on device error.
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
     /// Drain events. Return 1 for close or Escape, 2 for odd Space presses, otherwise 0.

@@ -175,6 +175,15 @@ bool gpu_params(const float *values, size_t count) {
     return true;
 }
 
+static bool ensure_download(void) {
+    if (!gpu.download) {
+        gpu.download = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = gpu.target.width * gpu.target.height * 4,
+        });
+    }
+    return gpu.download != NULL;
+}
+
 static bool reserve(Uint64 capacity, const Target *target, bool window, bool surface) {
     Uint32 stride = vertex_size(surface);
     if (gpu.device || !target || capacity < 3 || capacity > UINT32_MAX / stride)
@@ -216,12 +225,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         gpu.window = SDL_CreateWindow("Blood Engine", w, h, 0);
         if (!gpu.window || !SDL_ClaimWindowForGPUDevice(gpu.device, gpu.window)) goto fail;
         gpu.claimed = true;
-    } else {
-        gpu.download = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
-            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = w * h * 4,
-        });
-        if (!gpu.download) goto fail;
-    }
+    } else if (!ensure_download()) goto fail;
     SDL_GPUTextureCreateInfo texture = {
         .width = w, .height = h, .layer_count_or_depth = 1, .num_levels = 1,
         .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
@@ -393,8 +397,10 @@ static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
 
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     Target t = gpu.target;
-    if (!gpu.count || (len && !rgb) || len != (gpu.window ? 0 : t.width * t.height * 3))
+    bool capture = len != 0;
+    if (!gpu.count || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
         return SDL_SetError("invalid GPU session or RGB buffer size");
+    if (capture && !ensure_download()) return error("download buffer");
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("command buffer");
     SDL_GPUTexture *swap = NULL;
@@ -405,7 +411,8 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
             SDL_CancelGPUCommandBuffer(cmd);
             return false;
         }
-        if (!swap) {
+        // A minimized window can still render a fresh frame for capture.
+        if (!swap && !capture) {
             SDL_Delay(16);
             return SDL_SubmitGPUCommandBuffer(cmd);
         }
@@ -433,11 +440,13 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     }
     SDL_DrawGPUPrimitives(pass, gpu.count, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
-    if (!gpu.window) return readback(cmd, rgb);
-    SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
-        .source = { .texture = gpu.color, .w = t.width, .h = t.height },
-        .destination = { .texture = swap, .w = w, .h = h },
-        .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR,
-    });
+    if (swap) {
+        SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
+            .source = { .texture = gpu.color, .w = t.width, .h = t.height },
+            .destination = { .texture = swap, .w = w, .h = h },
+            .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR,
+        });
+    }
+    if (capture) return readback(cmd, rgb);
     return SDL_SubmitGPUCommandBuffer(cmd) || error("present");
 }

@@ -1,0 +1,84 @@
+namespace audio
+
+priv fn cue(data: [u8]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data)
+    bytes
+}
+
+test "idle mix overwrites the entire block with silence" {
+    let mix = Mix.new()
+    let pcm: [u8; 4] = [1, 2, 3, 4]
+    assert mix.render([], mut pcm)
+    assert std.bytes.eq(pcm, [0, 0, 0, 0])
+}
+
+test "voices overlap at the next block and end independently" {
+    let bank: Vec<std.bytes.Bytes> = [cue([0, 8, 8, 0, 0, 128]), cue([240, 255])]
+    let mix = Mix.new()
+    let first: [u8; 2] = [0, 0]
+    let next: [u8; 6] = [1, 2, 3, 4, 5, 6]
+    assert mix.play(0, bank)
+    assert mix.render(bank, mut first)
+    assert std.bytes.eq(first, [0, 1])
+    assert mix.play(1, bank)
+    assert mix.render(bank, mut next)
+    // (8 - 16) / 8, -32768 / 8, then silence.
+    assert std.bytes.eq(next, [255, 255, 0, 240, 0, 0])
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn full_block(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -> bool {
+    for _ in 0..4 {
+        if !mix.play(0, bank) { return false }
+    }
+    !mix.play(0, bank) && mix.render(bank, mut pcm)
+}
+
+test "four full scale voices mix without overflow or allocations and can replay" {
+    let bank: Vec<std.bytes.Bytes> = [cue([255, 127, 0, 128, 254, 255])]
+    let mix = Mix.new()
+    let pcm: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    for _ in 0..2 {
+        assert full_block(mut mix, bank, mut pcm)
+        assert std.bytes.eq(pcm, [255, 63, 0, 192, 255, 255])
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn three_seconds(bank: [std.bytes.Bytes], mut pcm: [u8]) {
+    let mix = Mix.new()
+    for index in 1..5 { assert !mix.play(index, bank) }
+    assert full_block(mut mix, bank, mut pcm)
+    for _ in 1..180 {
+        assert !mix.play(0, bank)
+        assert mix.render(bank, mut pcm)
+    }
+    assert mix.play(0, bank)
+}
+
+test "invalid plays leave all voices free for three seconds of 800 sample blocks" {
+    let longest = std.bytes.Bytes.zeroed(288000)
+    longest.put_u16_le(287998, 32768)
+    let bank: Vec<std.bytes.Bytes> = [
+        longest, cue([]), cue([1]), std.bytes.Bytes.zeroed(288002),
+    ]
+    let pcm = Vec.filled<u8>(1600, 1)
+    three_seconds(bank, mut pcm)
+    assert std.bytes.load_i16_le(pcm, 1598) == -16384
+}
+
+test "invalid renders preserve output and all voice positions for retry" {
+    let bank: Vec<std.bytes.Bytes> = [cue([8, 0]), cue([16, 0])]
+    let resized: Vec<std.bytes.Bytes> = [cue([8, 0]), cue([16, 0, 0, 0])]
+    let mix = Mix.new()
+    assert mix.play(0, bank)
+    assert mix.play(1, bank)
+    let pcm: [u8; 2] = [1, 2]
+    assert !mix.render(bank, mut pcm[..1])
+    assert !mix.render(bank[..1], mut pcm)
+    assert !mix.render(resized, mut pcm)
+    assert std.bytes.eq(pcm, [1, 2])
+    assert mix.render(bank, mut pcm)
+    assert std.bytes.eq(pcm, [3, 0])
+}

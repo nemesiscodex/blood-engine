@@ -1,0 +1,58 @@
+namespace audio
+
+@derive(Copy)
+priv struct Voice {
+    index: u64
+    at: u64
+    end: u64
+}
+
+/// Four offline voices for mono 48 kHz signed 16-bit little-endian PCM.
+/// The caller owns the bank and must keep playing cues unchanged at their indexes.
+pub struct Mix {
+    priv voices: [Voice; 4]
+}
+
+/// Start silent. All playback state fits in the mixer.
+pub fn Mix.new() -> Mix {
+    let idle = Voice { index: 0, at: 0, end: 0 }
+    Mix { voices: [idle, idle, idle, idle] }
+}
+
+/// Start the zero-based cue at the next sample. Return false without changing
+/// playback for a missing, empty, odd-sized or over-three-second cue, or four busy voices.
+pub fn Mix.play(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
+    if index >= bank.len() { return false }
+    let end = bank[index].len()
+    if end == 0 || end % 2 != 0 || end > 288000 { return false }
+    for voice in mut mix.voices {
+        if voice.at == voice.end {
+            voice = Voice { index, at: 0, end }
+            return true
+        }
+    }
+    false
+}
+
+/// Overwrite pcm with the next block, including silence. Apply one eighth gain
+/// to the sum, rounding toward zero. An odd output length or a missing or resized
+/// active cue returns false without writing output or advancing any voice.
+pub fn Mix.render(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -> bool {
+    if pcm.len() % 2 != 0 { return false }
+    for voice in mix.voices {
+        if voice.at == voice.end { continue }
+        if voice.index >= bank.len() || bank[voice.index].len() != voice.end { return false }
+    }
+    let at: u64 = 0
+    while at < pcm.len() {
+        let sum: i32 = 0
+        for voice in mut mix.voices {
+            if voice.at == voice.end { continue }
+            sum = sum + std.bytes.load_i16_le(bank[voice.index], voice.at).to_i32()
+            voice.at = voice.at + 2
+        }
+        std.bytes.store_u16_le_slice(mut pcm, at, (sum / 8).to_u16())
+        at = at + 2
+    }
+    true
+}
