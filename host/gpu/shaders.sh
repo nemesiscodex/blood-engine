@@ -8,7 +8,7 @@ src=$1
 out=$2
 mkdir -p "$out"
 case "$(uname -s)" in
-    Darwin) cp "$src/solid.metal" "$out/" ;;
+    Darwin) install -m 644 "$src/solid.metal" "$out/solid.metal" ;;
     Linux)
         glslc "$src/solid.vert" -o "$out/solid.vert.spv"
         glslc "$src/solid.frag" -o "$out/solid.frag.spv"
