@@ -11,22 +11,27 @@ pub const GLB_MAX_PRIMITIVES: u64 = 1024
 
 /// A position in the units of the file and its normal. glTF uses metres, +Y up and right-handed axes.
 /// Values are finite. The normal keeps its stored length, which glTF requires to be 1.
+/// uv holds the unitless TEXCOORD_0 pair without flipping or clamping, or [0, 0] if absent.
 @derive(Copy, Eq)
 pub struct MeshVertex {
     pub position: [f32; 3]
     pub normal: [f32; 3]
+    pub uv: [f32; 2] = [0.0, 0.0]
 }
 
-/// A named surface color. The name is empty if the file has none, and names may repeat.
-/// base_color is linear RGBA with each channel from 0 to 1.
+/// A surface with linear RGBA base_color and unitless metallic and roughness factors.
+/// Each channel and factor is finite, ranges from 0 to 1 inclusive and defaults to 1 in glTF.
+/// The name is empty if the file has none, and names may repeat.
 @derive(Eq)
 pub struct Material {
     pub name: str
     pub base_color: [f32; 4]
+    pub metallic: f32 = 1.0
+    pub roughness: f32 = 1.0
 }
 
 /// One draw: index_count entries of Mesh.indices from first_index, a nonzero multiple of 3.
-/// material is an index into Mesh.materials. None means the glTF default, opaque white.
+/// material is an index into Mesh.materials. None means opaque white with both factors at 1.
 @derive(Copy, Eq)
 pub struct MeshPrimitive {
     pub first_index: u64
@@ -63,13 +68,14 @@ pub enum GlbError {
 /// Decode the single static mesh of a binary glTF 2.0 file whose data is all in its BIN chunk.
 ///
 /// Every primitive must be an indexed triangle list with FLOAT VEC3 POSITION and NORMAL and
-/// unsigned short or unsigned int indices. Primitives that name the same accessors share the
-/// decoded data. Node hierarchy and scenes are not read.
+/// unsigned short or unsigned int indices. Optional TEXCOORD_0 must be FLOAT VEC2 with one
+/// finite pair per vertex. Primitives that name the same accessors share the decoded data.
+/// Node hierarchy and scenes are not read.
 ///
 /// Unsupported: required extensions, node transforms or repeated mesh nodes, textures, images,
 /// skins, animations, morph targets, vertex colors, sparse accessors and alpha modes other than
-/// OPAQUE. Ignored: texture coordinates, tangents, custom attributes, optional extensions and
-/// every material property except name and baseColorFactor.
+/// OPAQUE. Ignored: additional UV sets, tangents, custom attributes, optional extensions and
+/// every material property except name, baseColorFactor, metallicFactor and roughnessFactor.
 ///
 /// Rejects on the first fault and returns no partial mesh. Output never exceeds the GLB_MAX limits.
 pub fn decode_glb(bytes: [u8]) -> Mesh fails { GlbError } {
@@ -199,7 +205,9 @@ priv struct GltfMaterial {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct GltfSurface {
-    base_color_factor: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    base_color_factor: Vec<f64> = [1.0, 1.0, 1.0, 1.0]
+    metallic_factor: f64 = 1.0
+    roughness_factor: f64 = 1.0
     base_color_texture: Option<GltfPresent> = .None
     metallic_roughness_texture: Option<GltfPresent> = .None
 }
@@ -216,12 +224,15 @@ priv struct GltfPrimitive {
     targets: Vec<GltfPresent> = []
 }
 
-@derive(Copy, std.Json)
+@derive(Eq, std.Json)
 priv struct GltfAttributes {
     @std.Json(rename: "POSITION")
     position: Option<u64>
     @std.Json(rename: "NORMAL")
     normal: Option<u64>
+    // A missing key uses the default. Explicit JSON null decodes to the outer None.
+    @std.Json(rename: "TEXCOORD_0")
+    uv: Option<Option<u64>> = .Some(.None)
     @std.Json(rename: "COLOR_0")
     color: Option<u64>
 }
@@ -266,6 +277,12 @@ priv fn gltf_check_scope(doc: GltfDocument) fails { GlbError } {
     }
 }
 
+// Check before narrowing so a value just outside the range cannot round to 0 or 1.
+priv fn gltf_factor(value: f64, path: str, key: str) -> f32 fails { GlbError } {
+    if !(value >= 0.0 && value <= 1.0) { fail .Invalid("$path.$key") }
+    value.to_f32()
+}
+
 priv fn gltf_materials(doc: GltfDocument) -> Vec<Material> fails { GlbError } {
     let out = Vec.with_capacity<Material>(doc.materials.len())
     for m in doc.materials {
@@ -283,21 +300,18 @@ priv fn gltf_materials(doc: GltfDocument) -> Vec<Material> fails { GlbError } {
         if surface.base_color_factor.len() != 4 { fail .Invalid("$path.baseColorFactor") }
         let base_color: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
         for c in 0..4 {
-            let channel = surface.base_color_factor[c]
-            if !(channel >= 0.0 && channel <= 1.0) { fail .Invalid("$path.baseColorFactor") }
-            base_color[c] = channel
+            base_color[c] = gltf_factor(surface.base_color_factor[c], path, "baseColorFactor")?
         }
-        out.push(Material { name: m.name.clone(), base_color })
+        let metallic = gltf_factor(surface.metallic_factor, path, "metallicFactor")?
+        let roughness = gltf_factor(surface.roughness_factor, path, "roughnessFactor")?
+        out.push(Material { name: m.name.clone(), base_color, metallic, roughness })
     }
     out
 }
 
-// The accessors a primitive names and where their data went in the mesh.
+// One entry per primitive in file order, with the ranges it uses in the decoded mesh.
 @derive(Copy)
 priv struct GltfDecoded {
-    position: u64
-    normal: u64
-    indices: u64
     first_vertex: u64
     vertex_count: u64
     first_index: u64
@@ -318,30 +332,39 @@ priv fn gltf_primitive(
     let .Some(normal) = source.attributes.normal else {
         fail .Unsupported("$path.attributes.NORMAL")
     }
+    let .Some(uv) = source.attributes.uv else { fail .Invalid("$path.attributes.TEXCOORD_0") }
     let .Some(indices) = source.indices else { fail .Unsupported("$path.indices") }
 
     let first_vertex = mesh.vertices.len()
     let vertex_count: u64 = 0
-    for d in decoded {
-        if d.position == position && d.normal == normal {
-            if d.indices == indices { return d }
-            first_vertex = d.first_vertex
-            vertex_count = d.vertex_count
+    for i in 0..decoded.len() {
+        let previous = doc.meshes[0].primitives[i]
+        if previous.attributes == source.attributes {
+            if previous.indices == source.indices { return decoded[i] }
+            first_vertex = decoded[i].first_vertex
+            vertex_count = decoded[i].vertex_count
         }
     }
     if vertex_count == 0 {
-        let positions = gltf_span(doc, bin.len(), position, .Vector)?
-        let normals = gltf_span(doc, bin.len(), normal, .Vector)?
+        let positions = gltf_span(doc, bin.len(), position, .Vec3)?
+        let normals = gltf_span(doc, bin.len(), normal, .Vec3)?
         vertex_count = positions.count
         if normals.count != vertex_count { fail .Invalid("$path.attributes.NORMAL") }
+        let uvs: Option<GltfSpan> = .None
+        if uv is .Some(accessor) {
+            let span = gltf_span(doc, bin.len(), accessor, .Vec2)?
+            if span.count != vertex_count { fail .Invalid("$path.attributes.TEXCOORD_0") }
+            uvs = .Some(span)
+        }
         if vertex_count > GLB_MAX_VERTICES - first_vertex {
             fail .TooLarge("$path.attributes.POSITION")
         }
         for n in 0..vertex_count {
-            mesh.vertices.push(MeshVertex {
-                position: gltf_vector(bin, positions, n)?,
-                normal: gltf_vector(bin, normals, n)?,
-            })
+            let vertex = MeshVertex { position: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 0.0] }
+            gltf_vector(bin, positions, n, mut vertex.position)?
+            gltf_vector(bin, normals, n, mut vertex.normal)?
+            if uvs is .Some(span) { gltf_vector(bin, span, n, mut vertex.uv)? }
+            mesh.vertices.push(vertex)
         }
     }
 
@@ -362,13 +385,11 @@ priv fn gltf_primitive(
         }
         mesh.indices.push((first_vertex + index).to_u32())
     }
-    GltfDecoded {
-        position, normal, indices, first_vertex, vertex_count, first_index, index_count: span.count,
-    }
+    GltfDecoded { first_vertex, vertex_count, first_index, index_count: span.count }
 }
 
 @derive(Copy, Eq)
-priv enum GltfElement { Vector, Index }
+priv enum GltfElement { Vec3, Vec2, Index }
 
 // Elements known to lie inside the BIN chunk. Start and stride are in bytes.
 @derive(Copy)
@@ -383,15 +404,20 @@ priv fn gltf_span(
     let .Some(a) = doc.accessors.get_view(accessor) else { fail .Invalid(path) }
     if a.sparse.is_some() { fail .Unsupported("$path.sparse") }
     if a.normalized { fail .Unsupported("$path.normalized") }
-    let shape = if element == .Vector { "VEC3" } else { "SCALAR" }
+    let (shape, width) = match element {
+        .Vec3 => ("VEC3", 3u64),
+        .Vec2 => ("VEC2", 2u64),
+        .Index => ("SCALAR", 1u64),
+    }
     if a.shape != shape { fail .Unsupported("$path.type") }
     let component: u64 = match (element, a.component_type) {
-        (.Vector, 5126) => 4,
+        (.Vec3, 5126) => 4,
+        (.Vec2, 5126) => 4,
         (.Index, 5125) => 4,
         (.Index, 5123) => 2,
         _ => fail .Unsupported("$path.componentType"),
     }
-    let size = if element == .Vector { 3 * component } else { component }
+    let size = width * component
     let .Some(view_index) = a.buffer_view else { fail .Unsupported("$path.bufferView") }
     let .Some(view) = doc.buffer_views.get_view(view_index) else {
         fail .Invalid("$path.bufferView")
@@ -425,13 +451,11 @@ priv fn gltf_span(
     GltfSpan { accessor, start, stride, count: a.count }
 }
 
-priv fn gltf_vector(bin: [u8], span: GltfSpan, n: u64) -> [f32; 3] fails { GlbError } {
+priv fn gltf_vector(bin: [u8], span: GltfSpan, n: u64, mut out: [f32]) fails { GlbError } {
     let at = span.start + n * span.stride
-    let out: [f32; 3] = [0.0, 0.0, 0.0]
-    for c in 0..3 {
+    for c in 0..out.len() {
         let value = std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4 * c))
         if !std.f32.is_finite(value) { fail .Invalid("accessors[${span.accessor}][${n}]") }
         out[c] = value
     }
-    out
 }

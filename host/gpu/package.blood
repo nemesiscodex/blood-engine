@@ -2,7 +2,10 @@ Package {
     name: "gpu"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["gpu_open", "gpu_reserve", "gpu_update", "gpu_frame", "gpu_poll", "gpu_keys", "gpu_pressed", "gpu_close"]
+        symbols: [
+            "gpu_open", "gpu_reserve", "gpu_update", "gpu_surface", "gpu_upload", "gpu_params",
+            "gpu_frame", "gpu_poll", "gpu_keys", "gpu_pressed", "gpu_close"
+        ]
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]

@@ -11,9 +11,35 @@ priv fn pixel(r: u8, g: u8) needs { gpu.Gpu } {
     assert rgb[0] == r && rgb[1] == g && rgb[2] == 0
 }
 
+priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
+    let a: [u8; 32] = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 200,0,0,255, 0,0,0,255, 0,0,0,255, 0,0,0,255]
+    let b: [u8; 8] = [0,120,0,255, 0,0,0,255]
+    let tri: [f32; 48] = [
+        -1.0, -1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
+         1.0, -1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
+         0.0,  1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
+    ]
+    assert gpu.Gpu.surface(3, target, false, gpu.ImageSize { width: 2, height: 2 }, a,
+        gpu.ImageSize { width: 1, height: 1 }, b)
+    defer gpu.Gpu.close()
+    assert !gpu.Gpu.upload(tri[..47])
+    assert gpu.Gpu.upload(tri)
+    pixel(0, 0)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = 1.0
+    params[2] = 1.0
+    assert gpu.Gpu.params(params)
+    pixel(200, 120)
+    params[28] = 1.0
+    assert gpu.Gpu.params(params)
+    assert !gpu.Gpu.params(params[..31])
+    pixel(50, 120)
+}
+
 pub fn main() {
     provide { gpu.Gpu } {
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        surface(target)
         let triangles = [
             vertex(-1.0, -1.0, 1.0, 1.0), vertex(1.0, -1.0, 1.0, 1.0), vertex(0.0, 1.0, 1.0, 1.0),
             vertex(-1.0, -1.0, 0.0, 1.0), vertex(1.0, -1.0, 0.0, 1.0), vertex(0.0, 1.0, 0.0, 1.0),

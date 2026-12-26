@@ -4,6 +4,8 @@
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { Uint32 width, height; float r, g, b; } Target;
+typedef struct { Uint32 width, height; } ImageSize;
+enum { SURFACE_FLOATS = 16 };
 
 // One session on the main thread. No borrowed Blood storage survives a call.
 static struct {
@@ -17,6 +19,9 @@ static struct {
     Uint32 keys, pressed;
     SDL_GPUGraphicsPipeline *pipeline[2];
     SDL_GPUTransferBuffer *upload, *download;
+    bool surface;
+    SDL_GPUTextureSamplerBinding images[2];
+    float params[32];
 } gpu;
 
 void gpu_close(void) {
@@ -29,6 +34,10 @@ void gpu_close(void) {
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
     if (gpu.depth) SDL_ReleaseGPUTexture(dev, gpu.depth);
+    // Both images share one sampler.
+    if (gpu.images[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.images[0].sampler);
+    for (size_t i = 0; i < SDL_arraysize(gpu.images); ++i)
+        if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
     for (int i = 0; i < 2; ++i)
         if (gpu.pipeline[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.pipeline[i]);
     SDL_DestroyGPUDevice(dev);
@@ -39,7 +48,14 @@ void gpu_close(void) {
 static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
     bool metal = SDL_GetGPUShaderFormats(gpu.device) & SDL_GPU_SHADERFORMAT_MSL;
     bool vertex = stage == SDL_GPU_SHADERSTAGE_VERTEX;
-    const char *filename = metal ? "solid.metal" : vertex ? "solid.vert.spv" : "solid.frag.spv";
+    const char *filename, *entry = "main";
+    if (metal) {
+        filename = gpu.surface ? (vertex ? "surface.vert.metal" : "surface.frag.metal") : "solid.metal";
+        entry = gpu.surface ? "main0" : (vertex ? "solid_vertex" : "solid_fragment");
+    } else {
+        filename = gpu.surface ? (vertex ? "surface.vert.spv" : "surface.frag.spv")
+                               : (vertex ? "solid.vert.spv" : "solid.frag.spv");
+    }
     const char *base = SDL_GetBasePath();
     char *path = NULL;
     if (!base || SDL_asprintf(&path, "%s%s", base, filename) < 0) return NULL;
@@ -47,10 +63,17 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
     Uint8 *code = SDL_LoadFile(path, &size);
     SDL_free(path);
     if (!code) return NULL;
+    // SPIR-V starts with a five-word header. Check size and magic before passing it to the driver.
+    if (!size || (!metal && (size < 20 || size % 4 || SDL_memcmp(code, "\x03\x02\x23\x07", 4)))) {
+        SDL_SetError("invalid shader: %s", filename);
+        SDL_free(code);
+        return NULL;
+    }
     SDL_GPUShader *result = SDL_CreateGPUShader(gpu.device, &(SDL_GPUShaderCreateInfo){
         .code = code, .code_size = size, .stage = stage,
         .format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
-        .entrypoint = metal ? (vertex ? "solid_vertex" : "solid_fragment") : "main",
+        .entrypoint = entry, .num_uniform_buffers = gpu.surface ? 1 : 0,
+        .num_samplers = gpu.surface && !vertex ? 2 : 0,
     });
     SDL_free(code);
     return result;
@@ -59,20 +82,24 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
 #define DEPTH SDL_GPU_TEXTUREFORMAT_D16_UNORM
 
-static bool pipelines(void) {
+static bool pipelines(Uint32 stride) {
     SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX);
     if (!vs) return false;
     SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT);
     if (fs) {
-        SDL_GPUVertexAttribute attributes[] = {
-            { .location = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3 },
-            { .location = 1, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = offsetof(Vertex, r) },
-        };
+        Uint32 count = gpu.surface ? 4 : 2;
+        Uint32 step = gpu.surface ? 4 * sizeof(float) : offsetof(Vertex, r);
+        SDL_GPUVertexAttribute attributes[4];
+        for (Uint32 i = 0; i < count; ++i)
+            attributes[i] = (SDL_GPUVertexAttribute){
+                .location = i, .offset = i * step,
+                .format = gpu.surface ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            };
         SDL_GPUGraphicsPipelineCreateInfo info = {
             .vertex_shader = vs, .fragment_shader = fs,
             .vertex_input_state = {
-                .vertex_buffer_descriptions = &(SDL_GPUVertexBufferDescription){ .pitch = sizeof(Vertex) },
-                .num_vertex_buffers = 1, .vertex_attributes = attributes, .num_vertex_attributes = 2,
+                .vertex_buffer_descriptions = &(SDL_GPUVertexBufferDescription){ .pitch = stride },
+                .num_vertex_buffers = 1, .vertex_attributes = attributes, .num_vertex_attributes = count,
             },
             .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
             .rasterizer_state = {
@@ -102,10 +129,14 @@ static bool error(const char *where) {
     return false;
 }
 
-bool gpu_update(const Vertex *vertices, size_t count) {
-    if (!gpu.device || !vertices || !count || count % 3 || count > gpu.capacity)
+static Uint32 vertex_size(bool surface) {
+    return surface ? SURFACE_FLOATS * sizeof(float) : sizeof(Vertex);
+}
+
+static bool upload(const void *vertices, size_t count, bool surface) {
+    if (!gpu.device || gpu.surface != surface || !vertices || !count || count % 3 || count > gpu.capacity)
         return SDL_SetError("invalid GPU session or vertex list");
-    Uint32 bytes = (Uint32)(count * sizeof(Vertex));
+    Uint32 bytes = (Uint32)count * vertex_size(surface);
     // Both buffers can still be in use by an earlier submission. Cycle both
     // and draw only the freshly written prefix of the new backing storage.
     void *p = SDL_MapGPUTransferBuffer(gpu.device, gpu.upload, true);
@@ -126,8 +157,25 @@ bool gpu_update(const Vertex *vertices, size_t count) {
     return true;
 }
 
-bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
-    if (gpu.device || !target || capacity < 3 || capacity > UINT32_MAX / sizeof(Vertex))
+bool gpu_update(const Vertex *vertices, size_t count) {
+    return upload(vertices, count, false);
+}
+
+bool gpu_upload(const float *data, size_t count) {
+    if (count % SURFACE_FLOATS) return SDL_SetError("incomplete surface vertex");
+    return upload(data, count / SURFACE_FLOATS, true);
+}
+
+bool gpu_params(const float *values, size_t count) {
+    if (!gpu.surface || !values || count != SDL_arraysize(gpu.params))
+        return SDL_SetError("invalid surface session or parameter count");
+    SDL_memcpy(gpu.params, values, sizeof(gpu.params));
+    return true;
+}
+
+static bool reserve(Uint64 capacity, const Target *target, bool window, bool surface) {
+    Uint32 stride = vertex_size(surface);
+    if (gpu.device || !target || capacity < 3 || capacity > UINT32_MAX / stride)
         return SDL_SetError("invalid GPU session or capacity");
     Uint32 w = target->width, h = target->height;
     if (!w || !h || w > UINT32_MAX / 4 / h)
@@ -151,6 +199,7 @@ bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
         return false;
     }
     gpu.target = *target;
+    gpu.surface = surface;
     gpu.capacity = (Uint32)capacity;
     if (window) {
         gpu.window = SDL_CreateWindow("Blood Engine", w, h, 0);
@@ -171,8 +220,8 @@ bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
     texture.format = DEPTH;
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
-    if (!gpu.depth || !pipelines()) goto fail;
-    Uint32 bytes = (Uint32)(capacity * sizeof(Vertex));
+    if (!gpu.depth || !pipelines(stride)) goto fail;
+    Uint32 bytes = (Uint32)capacity * stride;
     gpu.vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
         .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
     });
@@ -184,6 +233,80 @@ bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
     return true;
 fail:
     error("open");
+    gpu_close();
+    return false;
+}
+
+bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
+    return reserve(capacity, target, window, false);
+}
+
+static bool array_info(const ImageSize *size, size_t bytes, SDL_GPUTextureCreateInfo *info) {
+    if (!size || !size->width || !size->height || size->width > UINT32_MAX / 4 / size->height ||
+        bytes > UINT32_MAX) return false;
+    Uint32 layer_bytes = size->width * size->height * 4;
+    Uint32 layers = (Uint32)bytes / layer_bytes;
+    if (bytes % layer_bytes || layers < 2 || layers > 64) return false;
+    Uint32 levels = 1;
+    for (Uint32 n = SDL_max(size->width, size->height); n > 1; n >>= 1) ++levels;
+    *info = (SDL_GPUTextureCreateInfo){
+        .type = SDL_GPU_TEXTURETYPE_2D_ARRAY, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        .width = size->width, .height = size->height, .layer_count_or_depth = layers, .num_levels = levels,
+    };
+    return true;
+}
+
+bool gpu_surface(Uint64 capacity, const Target *target, bool window,
+                 const ImageSize *first_size, const Uint8 *first, size_t first_len,
+                 const ImageSize *second_size, const Uint8 *second, size_t second_len) {
+    SDL_GPUTextureCreateInfo arrays[2];
+    if (!first || !array_info(first_size, first_len, &arrays[0]))
+        return SDL_SetError("invalid first surface array dimensions or RGBA layer count");
+    if (!second || !array_info(second_size, second_len, &arrays[1]))
+        return SDL_SetError("invalid second surface array dimensions or RGBA layer count");
+    if (!reserve(capacity, target, window, true)) return false;
+
+    Uint32 levels = SDL_max(arrays[0].num_levels, arrays[1].num_levels);
+    SDL_GPUSampler *sampler = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
+        .min_filter = SDL_GPU_FILTER_LINEAR, .mag_filter = SDL_GPU_FILTER_LINEAR,
+        .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR, .max_lod = (float)(levels - 1),
+        .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT, .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+    });
+    SDL_GPUTransferBuffer *staging = NULL;
+    if (!sampler) goto fail;
+    gpu.images[0].sampler = gpu.images[1].sampler = sampler;
+    staging = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)SDL_max(first_len, second_len),
+    });
+    if (!staging) goto fail;
+    for (int i = 0; i < 2; ++i) {
+        const SDL_GPUTextureCreateInfo *info = &arrays[i];
+        SDL_GPUTexture *texture = SDL_CreateGPUTexture(gpu.device, info);
+        if (!texture) goto fail;
+        gpu.images[i].texture = texture;
+        void *pixels = SDL_MapGPUTransferBuffer(gpu.device, staging, true);
+        if (!pixels) goto fail;
+        Uint32 layer_bytes = info->width * info->height * 4;
+        SDL_memcpy(pixels, i ? second : first, layer_bytes * info->layer_count_or_depth);
+        SDL_UnmapGPUTransferBuffer(gpu.device, staging);
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+        if (!cmd) goto fail;
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        // Array layers are separate slices, each with depth one. Keep prior layers intact.
+        for (Uint32 layer = 0; layer < info->layer_count_or_depth; ++layer)
+            SDL_UploadToGPUTexture(copy,
+                &(SDL_GPUTextureTransferInfo){ .transfer_buffer = staging, .offset = layer * layer_bytes },
+                &(SDL_GPUTextureRegion){ .texture = texture, .layer = layer, .w = info->width, .h = info->height, .d = 1 },
+                false);
+        SDL_EndGPUCopyPass(copy);
+        if (info->num_levels > 1) SDL_GenerateMipmapsForGPUTexture(cmd, texture);
+        if (!SDL_SubmitGPUCommandBuffer(cmd)) goto fail;
+    }
+    SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    return true;
+fail:
+    error("surface");
+    if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
     gpu_close();
     return false;
 }
@@ -280,6 +403,11 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, &z);
     SDL_BindGPUGraphicsPipeline(pass, gpu.pipeline[depth]);
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
+    if (gpu.surface) {
+        SDL_BindGPUFragmentSamplers(pass, 0, gpu.images, 2);
+        SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
+        SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
+    }
     SDL_DrawGPUPrimitives(pass, gpu.count, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
     if (!gpu.window) return readback(cmd, rgb);

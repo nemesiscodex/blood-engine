@@ -14,8 +14,11 @@ Linux needs a Vulkan device and shaderc's `glslc` (Apache-2.0) to compile GLSL
 into SPIR-V. macOS uses Metal and compiles the MSL source at runtime.
 The host ships neither dependency. Windows is unverified.
 
-Run `./host/check` with jq installed. It checks both depth modes and runs the
-probe, which reads back a pixel after replacing triangles in one session.
+Run `./host/check` with jq and glslc installed. On macOS the programmable
+probe also uses SPIRV-Cross (Apache-2.0) to generate MSL. Install it with
+`brew install shaderc spirv-cross`. The probe reads a pixel after replacing
+triangles and checks texture layers, repeat sampling, mip levels and uniforms.
+The solid viewer alone does not need either shader tool on macOS.
 For a manual run from the repository root, use these commands.
 
 ```sh
@@ -114,6 +117,24 @@ The `gpu.KEY_*` constants use physical positions on a US keyboard. They cover
 the arrows, W, A, S, D, R, F, C, E, Space, Escape, Enter and either Shift.
 For monotonic nanoseconds, use `std.sys.Clock.now()` inside
 `provide { std.sys.Host, gpu.Gpu }`.
+
+## Draw with custom shaders
+
+Use [the probe](probe/main.blood) and its [vertex](probe/surface.vert) and
+[fragment](probe/surface.frag) shaders as a minimal contract. Select
+`gpu.Gpu.surface` instead of `open` or `reserve`. Provide two linear RGBA8
+texture arrays. Pack each layer top to bottom without padding. All layers
+within an array share dimensions. Samplers repeat with trilinear filtering.
+Upload triangle lists with `gpu.Gpu.upload` once, then move the camera or
+change lights with `gpu.Gpu.params` without replacing geometry.
+
+Each vertex contains four consecutive float4 values at locations 0 through 3.
+Both stages receive the same eight float4 uniforms at binding 0, set 1 for
+vertex and set 3 for fragment. Fragment samplers occupy set 2, bindings 0 and 1.
+The shader decides what each value means. Supply trusted shaders beside the
+executable. On Linux compile `surface.vert.spv` and `surface.frag.spv` with
+entry point `main`. On macOS translate to `surface.vert.metal` and
+`surface.frag.metal` with entry point `main0`. See [check](check) for commands.
 
 ## Play short sounds
 
