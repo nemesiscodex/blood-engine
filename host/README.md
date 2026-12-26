@@ -83,7 +83,7 @@ blood build app.main --release -o target/app
 
 Use `provide { gpu.Gpu }` in `main`. Keep one session on the main thread.
 Call `defer gpu.Gpu.close()` after a successful `open` or `reserve`.
-The host owns SDL for the session. It copies the vertices before returning.
+The GPU host initializes SDL video for the session. It copies the vertices before returning.
 
 - `open(vertices, target, window)` uploads a nonempty triangle list.
   Each `gpu.Vertex` contains six f32 values. X and Y range from −1 to 1 with Y up,
@@ -114,3 +114,17 @@ The `gpu.KEY_*` constants use physical positions on a US keyboard. They cover
 the arrows, W, A, S, D, R, F, C, E, Space, Escape, Enter and either Shift.
 For monotonic nanoseconds, use `std.sys.Clock.now()` inside
 `provide { std.sys.Host, gpu.Gpu }`.
+
+## Play short sounds
+
+For sound alone, point a dependency named `audio` at `host/audio` with
+`allow_ffi: true`. It links SDL3 and needs no shader tools. Inside
+`provide { audio.Output }`, call `audio.Output.open()` on the main thread.
+If it succeeds, use `defer audio.Output.close()`. Video and audio sessions
+can close in either order.
+
+`audio.Output.play(bytes)` copies one to 144,000 mono samples at 48 kHz.
+Supply signed 16-bit little-endian PCM without a file header. Four cues can
+overlap at one eighth gain each. The call returns false for malformed input,
+a closed device, a full mixer or a queue error. Closing discards queued sound.
+`./host/check` exercises this with a silent SDL driver.

@@ -1,0 +1,14 @@
+namespace audio
+
+/// One main-thread session for up to four overlapping sound cues.
+pub extern service Output {
+    /// Open the default playback device. Return false on a second open or device failure.
+    fn open() -> bool = "audio_open"
+    /// Copy up to three seconds of mono 48 kHz signed 16-bit little-endian PCM.
+    /// You can reuse the bytes on return. Each voice plays at one eighth gain.
+    /// Return false for empty input, an odd byte count, more than 288,000 bytes,
+    /// a closed session, four busy voices or a queue failure.
+    fn play(samples: [u8]) -> bool = "audio_play"
+    /// Discard pending cues and release the session. Safe to call again.
+    fn close() = "audio_close"
+}

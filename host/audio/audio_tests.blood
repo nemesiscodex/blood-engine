@@ -1,0 +1,31 @@
+namespace audio
+
+test "closed output rejects cues and repeated close is safe" {
+    provide { Output } {
+        Output.close()
+        Output.close()
+        assert !Output.play([1, 2])
+    }
+}
+
+test "dummy output bounds whole cues and frees all voices on close" {
+    provide { std.sys.Host, Output } {
+        if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
+        assert Output.open()
+        defer Output.close()
+        assert !Output.open()
+        assert !Output.play([])
+        assert !Output.play([1, 2, 3])
+        let samples = Vec.filled<u8>(288002, 0)
+        assert !Output.play(samples)
+        for _ in 0..4 {
+            assert Output.play(samples[0..288000])
+        }
+        assert !Output.play([1, 2])
+        Output.close()
+        assert !Output.play([1, 2])
+        assert Output.open()
+        assert Output.play([0, 128])
+        assert Output.play([255, 127, 0, 128, 0, 0])
+    }
+}

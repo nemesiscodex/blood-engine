@@ -33,7 +33,7 @@ void gpu_close(void) {
         if (gpu.pipeline[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.pipeline[i]);
     SDL_DestroyGPUDevice(dev);
     SDL_zero(gpu);
-    SDL_Quit();
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
 static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
@@ -137,7 +137,6 @@ bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         error("init");
-        SDL_Quit();
         return false;
     }
 #ifdef SDL_PLATFORM_MACOS
@@ -148,7 +147,7 @@ bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
     gpu.device = SDL_CreateGPUDevice(format, false, NULL);
     if (!gpu.device) {
         error("device");
-        SDL_Quit();
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return false;
     }
     gpu.target = *target;
