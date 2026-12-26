@@ -17,6 +17,7 @@ static struct {
     SDL_GPUBuffer *vertices;
     Uint32 capacity, count;
     Uint32 keys, pressed;
+    float dx, dy;
     SDL_GPUGraphicsPipeline *pipeline[2];
     SDL_GPUTransferBuffer *upload, *download;
     bool surface;
@@ -27,6 +28,8 @@ static struct {
 void gpu_close(void) {
     if (!gpu.device) return;
     SDL_GPUDevice *dev = gpu.device;
+    if (gpu.window && SDL_GetWindowRelativeMouseMode(gpu.window))
+        SDL_SetWindowRelativeMouseMode(gpu.window, false);
     if (gpu.claimed) SDL_ReleaseWindowFromGPUDevice(dev, gpu.window);
     if (gpu.window) SDL_DestroyWindow(gpu.window);
     if (gpu.upload) SDL_ReleaseGPUTransferBuffer(dev, gpu.upload);
@@ -351,18 +354,48 @@ static const struct { SDL_Scancode code; Uint32 mask; } keys[] = {
     { SDL_SCANCODE_RETURN, 1024 }, { SDL_SCANCODE_LSHIFT, 2048 },
     { SDL_SCANCODE_RSHIFT, 2048 }, { SDL_SCANCODE_R, 4096 },
     { SDL_SCANCODE_F, 8192 }, { SDL_SCANCODE_C, 16384 }, { SDL_SCANCODE_E, 32768 },
+    { SDL_SCANCODE_Q, 65536 }, { SDL_SCANCODE_G, 524288 },
 };
+
+enum { MOUSE_PRIMARY = 131072, MOUSE_SECONDARY = 262144 };
 
 Uint32 gpu_keys(void) { return gpu.keys; }
 Uint32 gpu_pressed(void) { return gpu.pressed; }
+float gpu_mouse_dx(void) { return gpu.dx; }
+float gpu_mouse_dy(void) { return gpu.dy; }
+
+bool gpu_relative(bool enabled) {
+    if (!gpu.window) return false;
+    if (SDL_GetWindowRelativeMouseMode(gpu.window) == enabled) return true;
+    if (!SDL_SetWindowRelativeMouseMode(gpu.window, enabled)) return false;
+    gpu.dx = gpu.dy = 0;
+    return true;
+}
 
 Uint8 gpu_poll(void) {
     if (!gpu.window) return 0;
+    bool relative = SDL_GetWindowRelativeMouseMode(gpu.window);
+    gpu.dx = gpu.dy = 0;
     gpu.pressed = 0;
     SDL_Event e;
     bool close = false, toggle = false;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) close = true;
+        if (e.type == SDL_EVENT_QUIT) close = true;
+        if (SDL_GetWindowFromEvent(&e) != gpu.window) continue;
+        if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) close = true;
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+            // Discard the whole poll across a focus boundary, including any cursor warp.
+            relative = false;
+            gpu.dx = gpu.dy = 0;
+        }
+        if (relative && e.type == SDL_EVENT_MOUSE_MOTION) {
+            gpu.dx += e.motion.xrel;
+            gpu.dy += e.motion.yrel;
+        }
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            if (e.button.button == SDL_BUTTON_LEFT) gpu.pressed |= MOUSE_PRIMARY;
+            if (e.button.button == SDL_BUTTON_RIGHT) gpu.pressed |= MOUSE_SECONDARY;
+        }
         if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat) continue;
         for (size_t i = 0; i < SDL_arraysize(keys); ++i)
             if (keys[i].code == e.key.scancode) gpu.pressed |= keys[i].mask;
@@ -373,6 +406,13 @@ Uint8 gpu_poll(void) {
     gpu.keys = 0;
     for (size_t i = 0; i < SDL_arraysize(keys); ++i)
         if (held[keys[i].code]) gpu.keys |= keys[i].mask;
+    if (SDL_GetKeyboardFocus() != gpu.window) {
+        gpu.dx = gpu.dy = 0;
+    } else {
+        SDL_MouseButtonFlags buttons = SDL_GetMouseState(NULL, NULL);
+        if (buttons & SDL_BUTTON_LMASK) gpu.keys |= MOUSE_PRIMARY;
+        if (buttons & SDL_BUTTON_RMASK) gpu.keys |= MOUSE_SECONDARY;
+    }
     return close ? 1 : toggle ? 2 : 0;
 }
 

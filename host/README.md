@@ -108,20 +108,37 @@ Run `./host/target/probe --window` after `./host/check` in a desktop session to
 compare captured pixels with offscreen pixels. See [Record gameplay](RECORD.md)
 to stream those frames and game sound to an MP4.
 
-## Read keyboard input and elapsed time
+## Read keyboard, mouse and elapsed time
 
-Call `gpu.Gpu.poll()` once per frame before reading either mask.
+Call `gpu.Gpu.poll()` once per frame before reading the masks and mouse motion.
 
 - `poll()` drains window events and returns 0 for no change, 1 for close or
   Escape, or 2 for an odd number of Space presses. Key repeats are ignored.
 - `(gpu.Gpu.keys() & gpu.KEY_LEFT) != 0` tests whether Left is held.
 - `(gpu.Gpu.pressed() & gpu.KEY_F) != 0` catches a press even if the user
   released F before the poll. The next poll replaces both masks.
+- `gpu.MOUSE_PRIMARY` (left) and `gpu.MOUSE_SECONDARY` (right) work in both
+  masks whether relative mode is on or off.
 
 The `gpu.KEY_*` constants use physical positions on a US keyboard. They cover
-the arrows, W, A, S, D, R, F, C, E, Space, Escape, Enter and either Shift.
+the arrows, W, A, S, D, Q, R, F, G, C, E, Space, Escape, Enter and either Shift.
 For monotonic nanoseconds, use `std.sys.Clock.now()` inside
 `provide { std.sys.Host, gpu.Gpu }`.
+
+Relative mouse mode starts off. Call `gpu.Gpu.relative(true)` after opening
+a window to hide the pointer while focused and keep receiving motion at the
+edges. Call `gpu.Gpu.relative(false)` to release it. Both return false without
+a window or if SDL rejects the change.
+
+`gpu.Gpu.mouse_dx()` and `gpu.Gpu.mouse_dy()` return the last poll's summed SDL
+motion in relative units, positive right and down. Reading them twice returns
+the same values. Apply each sum once, without multiplying by frame time.
+Changing modes, losing or regaining focus, and closing the window clear both
+axes. A poll containing a focus change discards all motion. Repeating the
+current mode preserves the sums.
+
+Run `./host/target/probe --window` from the repository root after `./host/check`
+to exercise mode changes and closing a window with relative mode enabled.
 
 ## Smooth edges
 

@@ -13,12 +13,23 @@ priv fn window(triangles: [gpu.Vertex]) needs { gpu.Gpu } {
     let check = Vec.filled<u8>(size + 1, 0)
     assert gpu.Gpu.open(triangles, target, true)
     assert gpu.Gpu.frame(false, mut check.items.slice_mut(0, 0))
+    let _ = gpu.Gpu.poll()
+    assert gpu.Gpu.mouse_dx() == 0.0 && gpu.Gpu.mouse_dy() == 0.0
+    assert gpu.Gpu.relative(true)
+    assert gpu.Gpu.mouse_dx() == 0.0 && gpu.Gpu.mouse_dy() == 0.0
+    let _ = gpu.Gpu.poll()
+    assert gpu.Gpu.relative(false)
+    assert gpu.Gpu.mouse_dx() == 0.0 && gpu.Gpu.mouse_dy() == 0.0
     assert !gpu.Gpu.frame(true, mut check.items.slice_mut(0, size - 1))
     assert !gpu.Gpu.frame(true, mut check.items.slice_mut(0, size + 1))
     assert gpu.Gpu.frame(true, mut on.items.slice_mut(0, size))
     assert gpu.Gpu.frame(false, mut off.items.slice_mut(0, size))
     assert gpu.Gpu.frame(true, mut check.items.slice_mut(0, 0))
+    assert gpu.Gpu.relative(true)
+    let _ = gpu.Gpu.poll()
     gpu.Gpu.close()
+    assert gpu.Gpu.mouse_dx() == 0.0 && gpu.Gpu.mouse_dy() == 0.0
+    assert gpu.Gpu.keys() == 0 && gpu.Gpu.pressed() == 0
 
     // Equal depths keep the first triangle with LESS and the last without depth.
     let center = size / 2 + 3 * target.width.to_u64() / 2
@@ -117,6 +128,9 @@ pub fn main() {
         pixel(255, 0)
         gpu.Gpu.close()
         assert gpu.Gpu.open(triangles, target, false)
+        assert !gpu.Gpu.relative(true) && !gpu.Gpu.relative(false)
+        assert gpu.Gpu.poll() == 0 && gpu.Gpu.keys() == 0 && gpu.Gpu.pressed() == 0
+        assert gpu.Gpu.mouse_dx() == 0.0 && gpu.Gpu.mouse_dy() == 0.0
         assert !gpu.Gpu.open(red, target, false)
         let wrong = Vec.filled<u8>(4, 0)
         assert !gpu.Gpu.frame(false, mut wrong.items.slice_mut(0, 2))

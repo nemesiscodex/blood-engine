@@ -43,6 +43,12 @@ pub const KEY_R: u32 = 4096
 pub const KEY_F: u32 = 8192
 pub const KEY_C: u32 = 16384
 pub const KEY_E: u32 = 32768
+pub const KEY_Q: u32 = 65536
+pub const KEY_G: u32 = 524288
+
+/// Left and right button masks for Gpu.keys and Gpu.pressed in either pointer mode.
+pub const MOUSE_PRIMARY: u32 = 131072
+pub const MOUSE_SECONDARY: u32 = 262144
 
 /// One main-thread session. No call retains borrowed slices.
 pub extern service Gpu {
@@ -73,10 +79,19 @@ pub extern service Gpu {
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
     /// Drain events. Return 1 for close or Escape, 2 for odd Space presses, otherwise 0.
     fn poll() -> u8 = "gpu_poll"
-    /// Held key mask after the last poll. Zero without a window.
+    /// Held keys and mouse buttons after the last poll. Zero without a window.
     fn keys() -> u32 = "gpu_keys"
-    /// Nonrepeat key downs from the last poll, including taps released before it returned.
+    /// Nonrepeat key and button downs from the last poll, including taps released before it returned.
     fn pressed() -> u32 = "gpu_pressed"
+    /// Enable or disable relative mouse motion for this window. Initially off.
+    /// Return false without a window or if SDL rejects the change.
+    /// Mode changes clear both deltas. Repeating the current mode preserves them.
+    fn relative(enabled: bool) -> bool = "gpu_relative"
+    /// Sum of SDL relative motion units to the right in the last poll.
+    /// Zero outside relative mode, without focus or on a poll that changes focus.
+    fn mouse_dx() -> f32 = "gpu_mouse_dx"
+    /// Sum of SDL relative motion units down in the last poll. Same resets as mouse_dx.
+    fn mouse_dy() -> f32 = "gpu_mouse_dy"
     /// Release the session. Safe to call again.
     fn close() = "gpu_close"
 }

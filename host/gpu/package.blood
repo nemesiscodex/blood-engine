@@ -4,7 +4,8 @@ Package {
     ffi: Ffi {
         symbols: [
             "gpu_open", "gpu_reserve", "gpu_update", "gpu_surface", "gpu_upload", "gpu_params",
-            "gpu_frame", "gpu_poll", "gpu_keys", "gpu_pressed", "gpu_close"
+            "gpu_frame", "gpu_poll", "gpu_keys", "gpu_pressed",
+            "gpu_relative", "gpu_mouse_dx", "gpu_mouse_dy", "gpu_close"
         ]
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]

@@ -1,5 +1,24 @@
 namespace gpu
 
+test "relative mouse input requires a window and close clears both axes" {
+    provide { Gpu } {
+        Gpu.close()
+        assert !Gpu.relative(true)
+        assert !Gpu.relative(false)
+        assert Gpu.mouse_dx() == 0.0 && Gpu.mouse_dy() == 0.0
+        assert Gpu.poll() == 0
+        assert Gpu.mouse_dx() == 0.0 && Gpu.mouse_dy() == 0.0
+    }
+}
+
+test "pointer and movement masks do not overlap existing controls" {
+    let existing = KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN | KEY_W | KEY_A | KEY_S | KEY_D |
+        KEY_SPACE | KEY_ESCAPE | KEY_ENTER | KEY_SHIFT | KEY_R | KEY_F | KEY_C | KEY_E
+    assert existing == 65535
+    assert KEY_Q == 65536 && MOUSE_PRIMARY == 131072 && MOUSE_SECONDARY == 262144
+    assert KEY_G == 524288
+}
+
 test "a closed session rejects updates and frames and has no input" {
     provide { Gpu } {
         Gpu.close()
