@@ -118,6 +118,14 @@ the arrows, W, A, S, D, R, F, C, E, Space, Escape, Enter and either Shift.
 For monotonic nanoseconds, use `std.sys.Clock.now()` inside
 `provide { std.sys.Host, gpu.Gpu }`.
 
+## Smooth edges
+
+Set `samples: 4` in `gpu.Target` for four coverage samples per pixel. The
+host resolves the result before presentation or RGB readback. The default
+is 1. Opening a session fails for other counts or if the requested count
+is unavailable for color or depth. The probe checks partial edge coverage
+and full color inside a triangle.
+
 ## Draw with custom shaders
 
 Use [the probe](probe/main.blood) and its [vertex](probe/surface.vert) and

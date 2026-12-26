@@ -4,11 +4,31 @@ priv fn vertex(x: f32, y: f32, r: f32, g: f32) -> gpu.Vertex {
     gpu.Vertex { x, y, z: 0.5, r, g, b: 0.0 }
 }
 
-// Both triangles cover the pixel. Without depth, the last triangle wins.
+// Both triangles cover the pixel center. Without depth, the last triangle wins.
 priv fn pixel(r: u8, g: u8) needs { gpu.Gpu } {
     let rgb = Vec.filled<u8>(3, 0)
     assert gpu.Gpu.frame(false, mut rgb.items.slice_mut(0, 3))
     assert rgb[0] == r && rgb[1] == g && rgb[2] == 0
+}
+
+// The same triangle covers the center but only some of the four samples.
+priv fn edge(red: u8) needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(3, 0)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3))
+    assert rgb[0] > 0 && rgb[0] < red && rgb[2] == 0
+    pixel(rgb[0], rgb[1])
+}
+
+priv fn reject_samples(target: gpu.Target) needs { gpu.Gpu } {
+    let s = gpu.ImageSize { width: 1, height: 1 }
+    let pixels = Vec.filled<u8>(8, 255)
+    let invalid: [u32; 4] = [0, 2, 8, std.u32.MAX]
+    for count in invalid {
+        let bad = target
+        bad.samples = count
+        assert !gpu.Gpu.reserve(3, bad, false)
+        assert !gpu.Gpu.surface(3, bad, false, s, pixels, s, pixels)
+    }
 }
 
 priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
@@ -29,6 +49,10 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     params[0] = 1.0
     params[2] = 1.0
     assert gpu.Gpu.params(params)
+    if target.samples == 4 {
+        edge(200)
+        return
+    }
     pixel(200, 120)
     params[28] = 1.0
     assert gpu.Gpu.params(params)
@@ -39,6 +63,8 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
 pub fn main() {
     provide { gpu.Gpu } {
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        assert target.samples == 1
+        reject_samples(target)
         surface(target)
         let triangles = [
             vertex(-1.0, -1.0, 1.0, 1.0), vertex(1.0, -1.0, 1.0, 1.0), vertex(0.0, 1.0, 1.0, 1.0),
@@ -47,6 +73,15 @@ pub fn main() {
         let red = [
             vertex(-1.0, -1.0, 1.0, 0.0), vertex(1.0, -1.0, 1.0, 0.0), vertex(0.0, 1.0, 1.0, 0.0),
         ]
+        let msaa = target
+        msaa.samples = 4
+        surface(msaa)
+        assert gpu.Gpu.open(red, msaa, false)
+        edge(255)
+        // A triangle covering all samples must still resolve to full red.
+        assert gpu.Gpu.update([red[0], vertex(3.0, -1.0, 1.0, 0.0), vertex(-1.0, 3.0, 1.0, 0.0)])
+        pixel(255, 0)
+        gpu.Gpu.close()
         assert gpu.Gpu.open(triangles, target, false)
         assert !gpu.Gpu.open(red, target, false)
         let wrong = Vec.filled<u8>(4, 0)

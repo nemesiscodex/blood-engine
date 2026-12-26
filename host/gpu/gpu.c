@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
-typedef struct { Uint32 width, height; float r, g, b; } Target;
+typedef struct { Uint32 width, height; float r, g, b; Uint32 samples; } Target;
 typedef struct { Uint32 width, height; } ImageSize;
 enum { SURFACE_FLOATS = 16 };
 
@@ -13,7 +13,7 @@ static struct {
     SDL_Window *window;
     bool claimed;
     Target target;
-    SDL_GPUTexture *color, *depth;
+    SDL_GPUTexture *color, *msaa, *depth;
     SDL_GPUBuffer *vertices;
     Uint32 capacity, count;
     Uint32 keys, pressed;
@@ -33,6 +33,7 @@ void gpu_close(void) {
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
+    if (gpu.msaa) SDL_ReleaseGPUTexture(dev, gpu.msaa);
     if (gpu.depth) SDL_ReleaseGPUTexture(dev, gpu.depth);
     // Both images share one sampler.
     if (gpu.images[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.images[0].sampler);
@@ -82,7 +83,7 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
 #define DEPTH SDL_GPU_TEXTUREFORMAT_D16_UNORM
 
-static bool pipelines(Uint32 stride) {
+static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples) {
     SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX);
     if (!vs) return false;
     SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT);
@@ -102,6 +103,7 @@ static bool pipelines(Uint32 stride) {
                 .num_vertex_buffers = 1, .vertex_attributes = attributes, .num_vertex_attributes = count,
             },
             .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            .multisample_state = { .sample_count = samples },
             .rasterizer_state = {
                 .cull_mode = SDL_GPU_CULLMODE_BACK, .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
                 .enable_depth_clip = true,
@@ -180,6 +182,9 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     Uint32 w = target->width, h = target->height;
     if (!w || !h || w > UINT32_MAX / 4 / h)
         return SDL_SetError("invalid GPU target dimensions");
+    if (target->samples != 1 && target->samples != 4)
+        return SDL_SetError("GPU target samples must be 1 or 4");
+    SDL_GPUSampleCount samples = target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
 #ifdef SDL_PLATFORM_LINUX
     if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
@@ -201,6 +206,12 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     gpu.target = *target;
     gpu.surface = surface;
     gpu.capacity = (Uint32)capacity;
+    if (samples == SDL_GPU_SAMPLECOUNT_4 &&
+        (!SDL_GPUTextureSupportsSampleCount(gpu.device, COLOR, samples) ||
+         !SDL_GPUTextureSupportsSampleCount(gpu.device, DEPTH, samples))) {
+        SDL_SetError("GPU does not support 4x MSAA for color and depth");
+        goto fail;
+    }
     if (window) {
         gpu.window = SDL_CreateWindow("Blood Engine", w, h, 0);
         if (!gpu.window || !SDL_ClaimWindowForGPUDevice(gpu.device, gpu.window)) goto fail;
@@ -217,10 +228,17 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     };
     gpu.color = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.color) goto fail;
+    // Presentation and readback always consume the single-sample color texture.
+    texture.sample_count = samples;
+    if (samples == SDL_GPU_SAMPLECOUNT_4) {
+        texture.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        gpu.msaa = SDL_CreateGPUTexture(gpu.device, &texture);
+        if (!gpu.msaa) goto fail;
+    }
     texture.format = DEPTH;
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
-    if (!gpu.depth || !pipelines(stride)) goto fail;
+    if (!gpu.depth || !pipelines(stride, samples)) goto fail;
     Uint32 bytes = (Uint32)capacity * stride;
     gpu.vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
         .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
@@ -396,6 +414,11 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         .texture = gpu.color, .clear_color = { t.r, t.g, t.b, 1 },
         .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
     };
+    if (gpu.msaa) {
+        color.texture = gpu.msaa;
+        color.resolve_texture = gpu.color;
+        color.store_op = SDL_GPU_STOREOP_RESOLVE;
+    }
     SDL_GPUDepthStencilTargetInfo z = {
         .texture = gpu.depth, .clear_depth = 1,
         .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
