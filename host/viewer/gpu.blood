@@ -1,0 +1,23 @@
+namespace viewer
+
+// Triangle list in SDL clip space. Positive Y points up and depth increases away.
+@repr(C)
+@derive(Copy)
+pub struct Vertex {
+    x: f32, y: f32, z: f32
+    r: f32, g: f32, b: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Target {
+    width: u32, height: u32
+    r: f32, g: f32, b: f32
+}
+
+pub extern service Gpu {
+    fn open(vertices: [Vertex], target: Target, window: bool) -> bool = "gpu_open"
+    fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
+    fn poll() -> u8 = "gpu_poll"
+    fn close() = "gpu_close"
+}

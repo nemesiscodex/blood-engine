@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+./build.sh
+blood check
+blood --json lint >target/lint.json
+jq -e '.count == 0' target/lint.json >/dev/null
+blood test --release
+target/viewer --offscreen target/on.ppm
+target/viewer --no-depth --offscreen target/off.ppm
+target/viewer --offscreen target/repeat.ppm
+cmp target/on.ppm target/repeat.ppm
+for mode in on off; do
+    frame=target/$mode.ppm
+    test "$(wc -c <"$frame")" -eq 1843215
+    od -An -tu1 -j 923055 -N3 "$frame" |
+        awk -v mode="$mode" 'NF == 3 { ok = mode == "on" ? $1 > $2 : $1 < $2 } END { exit !ok }'
+done
+echo "Both depth modes and repeat capture passed."

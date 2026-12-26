@@ -1,0 +1,15 @@
+namespace viewer
+
+test "offscreen negative control changes depth only" {
+    let normal = parse(["--offscreen", "frame.ppm"])?
+    let control = parse(["--no-depth", "--offscreen", "frame.ppm"])?
+    assert normal.depth && !control.depth
+    assert normal.output == control.output && !control.smoke
+}
+
+test "reject missing path, duplicate switches and incompatible modes" {
+    assert (try parse(["--offscreen"])).is_err()
+    assert (try parse(["--offscreen", "--no-depth"])).is_err()
+    assert (try parse(["--no-depth", "--no-depth"])).is_err()
+    assert (try parse(["--offscreen", "frame.ppm", "--smoke"])).is_err()
+}

@@ -1,0 +1,35 @@
+namespace viewer
+
+test "both solids fit the view and have flat colored facets" {
+    let vertices = scene()
+    assert vertices.len() == 120
+    for i in 0..vertices.len() {
+        let p = vertices[i]
+        assert p.x > -1.0 && p.x < 1.0
+        assert p.y > -1.0 && p.y < 1.0
+        assert p.z > 0.0 && p.z < 1.0
+        assert (p.r > p.g) == (i < 60)
+        let first = vertices[i - i % 3]
+        assert p.r == first.r && p.g == first.g && p.b == first.b
+    }
+}
+
+priv fn same_position(a: Vertex, b: Vertex) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+test "every triangle edge has exactly one reversed neighbor" {
+    let vertices = scene()
+    for i in 0..vertices.len() {
+        let a = vertices[i]
+        let b = vertices[i - i % 3 + (i + 1) % 3]
+        assert !same_position(a, b)
+        let neighbors: u64 = 0
+        for j in 0..vertices.len() {
+            if same_position(b, vertices[j]) && same_position(a, vertices[j - j % 3 + (j + 1) % 3]) {
+                neighbors += 1
+            }
+        }
+        assert neighbors == 1
+    }
+}

@@ -22,6 +22,10 @@ This is an independent, public MIT project. Everything in a commit, issue, examp
 - Data-only experiments should avoid rebuilding. Use isolated outputs, reversible edits, and revision checks for persisted changes. A fresh process must be able to reproduce an accepted result.
 - Support macOS and Linux now. Exercise both on native machines. Keep Windows possible by isolating windowing, files, paths, input, graphics, audio, and networking behind narrow host boundaries. Use portable value formats with explicit units and byte order. Keep OS conditionals out of game rules. Mark Windows unverified until tested on hardware.
 
+## Work on the GPU host
+
+Keep the [optional viewer](host/README.md) independent of the core workspace. Keep projection, mesh construction and input decisions in Blood. Limit native code to the device boundary. Run `./host/check` on a native GPU, then `./host/target/viewer --smoke` in a desktop session. Compare depth on and off at the same camera. A working window alone does not verify the pixels.
+
 ## Verify every change
 
 1. Read the pinned toolchain version. Use `blood guide`, `blood map`, and `blood show` to check contracts. Run the smallest relevant `blood test` while editing.

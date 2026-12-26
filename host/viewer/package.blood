@@ -1,0 +1,15 @@
+Package {
+    name: "viewer"
+    entry: "viewer.main"
+    ffi: Ffi {
+        symbols: ["gpu_open", "gpu_frame", "gpu_poll", "gpu_close"]
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+        common: Link {
+            c_sources: ["gpu.c"]
+            libs: ["SDL3"]
+        }
+    }
+}

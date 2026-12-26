@@ -19,6 +19,10 @@ Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pi
 
 Change the seed or tick without compiling again. Tick zero shows the initial state. A malformed request writes a diagnostic to stderr and exits with status 2.
 
+## Try the optional GPU viewer
+
+Run `./host/check` to render a depth test offscreen with Metal on macOS or Vulkan on Linux. Run `./host/target/viewer` to see it in a window. Space toggles depth and Escape exits. See [the host guide](host/README.md) for SDL3 and shader requirements. The core checks need neither SDL nor a GPU.
+
 ## Use the library
 
 The [engine package](engine/package.blood) needs no host capabilities. An application creates one timeline with a fixed number of players and supplies one ordered batch per tick. After the entire batch passes validation, the application applies its actions in order. A rejected batch advances neither time nor sequence counters.

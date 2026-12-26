@@ -1,0 +1,72 @@
+namespace viewer
+
+@derive(Copy)
+priv struct Point { x: f32, y: f32, z: f32 }
+
+priv fn sub(a: Point, b: Point) -> Point {
+    Point { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+// Orthographic view, looking down and across the two solids.
+priv fn project(p: Point, color: Point) -> Vertex {
+    let forward = 0.6 * p.x + 0.8 * p.z
+    Vertex {
+        x: (0.8 * p.x - 0.6 * p.z) / 2.85,
+        y: (0.96 * p.y - 0.28 * forward) / 1.9,
+        z: 0.5 - (0.28 * p.y + 0.96 * forward) / 8.0,
+        r: color.x, g: color.y, b: color.z,
+    }
+}
+
+priv fn face(mut out: Vec<Vertex>, a: Point, b: Point, c: Point, warm: bool) {
+    let u = sub(b, a)
+    let v = sub(c, a)
+    let x = u.y * v.z - u.z * v.y
+    let y = u.z * v.x - u.x * v.z
+    let z = u.x * v.y - u.y * v.x
+    let light = (0.8 * y + 0.6 * z) / std.f32.sqrt(x*x + y*y + z*z)
+    let t = (light + 1.0) * 0.5
+    let color = if warm {
+        Point { x: 0.55 + 0.45*t, y: 0.08 + 0.62*t*t, z: 0.05 + 0.26*t*t }
+    } else {
+        Point { x: 0.04 + 0.29*t*t, y: 0.24 + 0.68*t, z: 0.35 + 0.49*t }
+    }
+    out.push(project(a, color))
+    out.push(project(b, color))
+    out.push(project(c, color))
+}
+
+// Two staggered pentagons and two poles, with shared corners at every seam.
+priv fn solid(mut out: Vec<Vertex>, center: Point, height: f32, phase: f32, warm: bool) {
+    let top = Point { x: center.x, y: center.y + height, z: center.z }
+    let bottom = Point { x: center.x, y: center.y - height, z: center.z }
+    let ring = Vec.with_capacity<Point>(10)
+    for i in 0..10 {
+        let angle = phase + i.to_f32() * std.f32.TAU / 10.0
+        let dy = if i % 2 == 0 { 0.45 * height } else { -0.45 * height }
+        ring.push(Point {
+            x: center.x + 1.18 * std.f32.cos(angle),
+            y: center.y + dy,
+            z: center.z + 1.18 * std.f32.sin(angle),
+        })
+    }
+    for side in 0..5 {
+        let i = 2 * side
+        let a = ring[i]
+        let b = ring[i+1]
+        let c = ring[(i+2) % 10]
+        let d = ring[(i+3) % 10]
+        face(mut out, top, c, a, warm)
+        face(mut out, a, c, b, warm)
+        face(mut out, b, c, d, warm)
+        face(mut out, bottom, b, d, warm)
+    }
+}
+
+priv fn scene() -> Vec<Vertex> {
+    let vertices = Vec.with_capacity<Vertex>(120)
+    // Submit near first so the later, far triangles expose a missing depth test.
+    solid(mut vertices, Point { x: -0.04, y: -0.12, z: 1.3 }, 1.22, 0.12, true)
+    solid(mut vertices, Point { x: 0.04, y: -0.09, z: -1.3 }, 1.56, 0.56, false)
+    vertices
+}
