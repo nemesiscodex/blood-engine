@@ -1,0 +1,5 @@
+.blood/
+target/
+.DS_Store
+.env
+.env.*
