@@ -1,0 +1,437 @@
+namespace engine
+
+/// Largest accepted GLB JSON chunk, in bytes including padding.
+pub const GLB_MAX_JSON_BYTES: u64 = 1_048_576
+/// Most vertices one decoded mesh may hold.
+pub const GLB_MAX_VERTICES: u64 = 1_048_576
+/// Most indices one decoded mesh may hold.
+pub const GLB_MAX_INDICES: u64 = 3_145_728
+/// Most primitives one decoded mesh may hold.
+pub const GLB_MAX_PRIMITIVES: u64 = 1024
+
+/// A position in the units of the file and its normal. glTF uses metres, +Y up and right-handed axes.
+/// Values are finite. The normal keeps its stored length, which glTF requires to be 1.
+@derive(Copy, Eq)
+pub struct MeshVertex {
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+}
+
+/// A named surface color. The name is empty if the file has none, and names may repeat.
+/// base_color is linear RGBA with each channel from 0 to 1.
+@derive(Eq)
+pub struct Material {
+    pub name: str
+    pub base_color: [f32; 4]
+}
+
+/// One draw: index_count entries of Mesh.indices from first_index, a nonzero multiple of 3.
+/// material is an index into Mesh.materials. None means the glTF default, opaque white.
+@derive(Copy, Eq)
+pub struct MeshPrimitive {
+    pub first_index: u64
+    pub index_count: u64
+    pub material: Option<u64>
+}
+
+/// Triangles that own their storage and hold no reference to the source bytes.
+/// Every index is a valid position in vertices. Front faces wind counterclockwise.
+/// Primitives keep file order and may share a range of indices.
+pub struct Mesh {
+    pub vertices: Vec<MeshVertex>
+    pub indices: Vec<u32>
+    pub primitives: Vec<MeshPrimitive>
+    pub materials: Vec<Material>
+}
+
+/// Why a GLB was rejected. An offset counts bytes from the start of the file.
+/// A path names the glTF JSON property at fault, such as `accessors[2].count`.
+@derive(Eq, Show)
+pub enum GlbError {
+    /// The header or a chunk is malformed, truncated or missing.
+    Container { offset: u64 }
+    /// The JSON is malformed, lacks a required property or holds one of the wrong type.
+    Json { offset: u64 }
+    /// The property contradicts glTF 2.0, points outside the data or refers to a bad value.
+    Invalid { path: str }
+    /// The property is outside the static mesh subset that decode_glb reads.
+    Unsupported { path: str }
+    /// The property exceeds one of the GLB_MAX limits.
+    TooLarge { path: str }
+}
+
+/// Decode the single static mesh of a binary glTF 2.0 file whose data is all in its BIN chunk.
+///
+/// Every primitive must be an indexed triangle list with FLOAT VEC3 POSITION and NORMAL and
+/// unsigned short or unsigned int indices. Primitives that name the same accessors share the
+/// decoded data. Node hierarchy and scenes are not read.
+///
+/// Unsupported: required extensions, node transforms or repeated mesh nodes, textures, images,
+/// skins, animations, morph targets, vertex colors, sparse accessors and alpha modes other than
+/// OPAQUE. Ignored: texture coordinates, tangents, custom attributes, optional extensions and
+/// every material property except name and baseColorFactor.
+///
+/// Rejects on the first fault and returns no partial mesh. Output never exceeds the GLB_MAX limits.
+pub fn decode_glb(bytes: [u8]) -> Mesh fails { GlbError } {
+    let chunks = glb_chunks(bytes)?
+    if chunks.json.len() > GLB_MAX_JSON_BYTES { fail .TooLarge("json") }
+    let doc = std.json.decode_bytes<GltfDocument>(chunks.json) catch {
+        std.json.Bad { at, .. } => fail .Json(GLB_JSON_START + at)
+    }
+    gltf_check_scope(doc)?
+    let mesh = Mesh { vertices: [], indices: [], primitives: [], materials: gltf_materials(doc)? }
+    let decoded: Vec<GltfDecoded> = []
+    for source in doc.meshes[0].primitives {
+        let path = "meshes[0].primitives[${decoded.len()}]"
+        let item = gltf_primitive(doc, chunks.bin, source, path, decoded, mut mesh)?
+        if source.material is .Some(m) && m >= mesh.materials.len() { fail .Invalid("$path.material") }
+        mesh.primitives.push(MeshPrimitive {
+            first_index: item.first_index, index_count: item.index_count, material: source.material,
+        })
+        decoded.push(item)
+    }
+    mesh
+}
+
+// The file header and the first chunk header take 12 and 8 bytes.
+priv const GLB_JSON_START: u64 = 20
+
+@derive(Copy)
+priv struct GlbChunks { json: [u8], bin: [u8] }
+
+priv fn glb_chunks(bytes: [u8]) -> GlbChunks fails { GlbError } {
+    let size = bytes.len()
+    if size < GLB_JSON_START { fail .Container(size) }
+    if std.bytes.load_u32_le(bytes, 0) != 0x4654_6C67 { fail .Container(0) }
+    if std.bytes.load_u32_le(bytes, 4) != 2 { fail .Container(4) }
+    if std.bytes.load_u32_le(bytes, 8).to_u64() != size { fail .Container(8) }
+    let json = glb_chunk(bytes, 12, 0x4E4F_534A)?
+    let bin_at = GLB_JSON_START + json.len()
+    let bin = glb_chunk(bytes, bin_at, 0x004E_4942)?
+    // glTF allows more chunks after these and asks readers to skip the types they do not know.
+    let at = bin_at + 8 + bin.len()
+    while at < size {
+        let length = glb_chunk_size(bytes, at)?
+        let tag = std.bytes.load_u32_le(bytes, at + 4)
+        if tag == 0x4E4F_534A || tag == 0x004E_4942 { fail .Container(at + 4) }
+        at += 8 + length
+    }
+    GlbChunks { json, bin }
+}
+
+priv fn glb_chunk(bytes: [u8], at: u64, kind: u32) -> [u8] fails { GlbError } {
+    let size = glb_chunk_size(bytes, at)?
+    if std.bytes.load_u32_le(bytes, at + 4) != kind { fail .Container(at + 4) }
+    bytes[at + 8..at + 8 + size]
+}
+
+// The data size of the chunk whose header starts at `at`, which must not be past the end.
+priv fn glb_chunk_size(bytes: [u8], at: u64) -> u64 fails { GlbError } {
+    if bytes.len() - at < 8 { fail .Container(at) }
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    if size % 4 != 0 || size > bytes.len() - at - 8 { fail .Container(at) }
+    size
+}
+
+// The glTF properties that decode_glb reads or must refuse. The JSON decoder skips all others.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfDocument {
+    asset: GltfAsset
+    extensions_required: Vec<str> = []
+    buffers: Vec<GltfBuffer> = []
+    buffer_views: Vec<GltfView> = []
+    accessors: Vec<GltfAccessor> = []
+    materials: Vec<GltfMaterial> = []
+    meshes: Vec<GltfMesh> = []
+    nodes: Vec<GltfNode> = []
+    textures: Vec<GltfPresent> = []
+    images: Vec<GltfPresent> = []
+    skins: Vec<GltfPresent> = []
+    animations: Vec<GltfPresent> = []
+}
+
+// An object whose presence alone decides the outcome.
+@derive(Copy, std.Json)
+priv struct GltfPresent {}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfAsset { version: str, min_version: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfBuffer { byte_length: u64, uri: Option<str> }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfView {
+    buffer: u64
+    byte_offset: u64 = 0
+    byte_length: u64
+    byte_stride: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfAccessor {
+    buffer_view: Option<u64>
+    byte_offset: u64 = 0
+    component_type: u64
+    normalized: bool = false
+    count: u64
+    @std.Json(rename: "type")
+    shape: str
+    sparse: Option<GltfPresent>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfMaterial {
+    name: str = ""
+    pbr_metallic_roughness: GltfSurface = GltfSurface {}
+    normal_texture: Option<GltfPresent>
+    occlusion_texture: Option<GltfPresent>
+    emissive_texture: Option<GltfPresent>
+    alpha_mode: str = "OPAQUE"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GltfSurface {
+    base_color_factor: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    base_color_texture: Option<GltfPresent> = .None
+    metallic_roughness_texture: Option<GltfPresent> = .None
+}
+
+@derive(std.Json)
+priv struct GltfMesh { primitives: Vec<GltfPrimitive> }
+
+@derive(std.Json)
+priv struct GltfPrimitive {
+    attributes: GltfAttributes
+    indices: Option<u64>
+    material: Option<u64>
+    mode: u64 = 4
+    targets: Vec<GltfPresent> = []
+}
+
+@derive(Copy, std.Json)
+priv struct GltfAttributes {
+    @std.Json(rename: "POSITION")
+    position: Option<u64>
+    @std.Json(rename: "NORMAL")
+    normal: Option<u64>
+    @std.Json(rename: "COLOR_0")
+    color: Option<u64>
+}
+
+@derive(std.Json)
+priv struct GltfNode {
+    mesh: Option<u64>
+    matrix: Option<Vec<f32>>
+    translation: Option<Vec<f32>>
+    rotation: Option<Vec<f32>>
+    scale: Option<Vec<f32>>
+}
+
+priv fn gltf_check_scope(doc: GltfDocument) fails { GlbError } {
+    if !doc.asset.version.starts_with("2.") { fail .Unsupported("asset.version") }
+    let _ = std.num.parse_u64(doc.asset.version[2..]) catch { _ => fail GlbError.Invalid("asset.version") }
+    if doc.asset.min_version is .Some(v) && v != "2.0" { fail .Unsupported("asset.minVersion") }
+    if !doc.extensions_required.is_empty() { fail .Unsupported("extensionsRequired") }
+    if !doc.textures.is_empty() { fail .Unsupported("textures") }
+    if !doc.images.is_empty() { fail .Unsupported("images") }
+    if !doc.skins.is_empty() { fail .Unsupported("skins") }
+    if !doc.animations.is_empty() { fail .Unsupported("animations") }
+    if doc.buffers.len() != 1 { fail .Unsupported("buffers") }
+    if doc.buffers[0].uri.is_some() { fail .Unsupported("buffers[0].uri") }
+    if doc.meshes.len() != 1 { fail .Unsupported("meshes") }
+    let primitives = doc.meshes[0].primitives.len()
+    if primitives == 0 { fail .Invalid("meshes[0].primitives") }
+    if primitives > GLB_MAX_PRIMITIVES { fail .TooLarge("meshes[0].primitives") }
+    let i: u64 = 0
+    let placed = false
+    for node in doc.nodes {
+        if node.matrix.is_some() { fail .Unsupported("nodes[${i}].matrix") }
+        if node.translation.is_some() { fail .Unsupported("nodes[${i}].translation") }
+        if node.rotation.is_some() { fail .Unsupported("nodes[${i}].rotation") }
+        if node.scale.is_some() { fail .Unsupported("nodes[${i}].scale") }
+        if node.mesh is .Some(m) {
+            if m != 0 { fail .Invalid("nodes[${i}].mesh") }
+            if placed { fail .Unsupported("nodes[${i}].mesh") }
+            placed = true
+        }
+        i += 1
+    }
+}
+
+priv fn gltf_materials(doc: GltfDocument) -> Vec<Material> fails { GlbError } {
+    let out = Vec.with_capacity<Material>(doc.materials.len())
+    for m in doc.materials {
+        let path = "materials[${out.len()}]"
+        if m.alpha_mode != "OPAQUE" { fail .Unsupported("$path.alphaMode") }
+        if m.normal_texture.is_some() { fail .Unsupported("$path.normalTexture") }
+        if m.occlusion_texture.is_some() { fail .Unsupported("$path.occlusionTexture") }
+        if m.emissive_texture.is_some() { fail .Unsupported("$path.emissiveTexture") }
+        path.push(".pbrMetallicRoughness")
+        let surface = m.pbr_metallic_roughness
+        if surface.base_color_texture.is_some() { fail .Unsupported("$path.baseColorTexture") }
+        if surface.metallic_roughness_texture.is_some() {
+            fail .Unsupported("$path.metallicRoughnessTexture")
+        }
+        if surface.base_color_factor.len() != 4 { fail .Invalid("$path.baseColorFactor") }
+        let base_color: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for c in 0..4 {
+            let channel = surface.base_color_factor[c]
+            if !(channel >= 0.0 && channel <= 1.0) { fail .Invalid("$path.baseColorFactor") }
+            base_color[c] = channel
+        }
+        out.push(Material { name: m.name.clone(), base_color })
+    }
+    out
+}
+
+// The accessors a primitive names and where their data went in the mesh.
+@derive(Copy)
+priv struct GltfDecoded {
+    position: u64
+    normal: u64
+    indices: u64
+    first_vertex: u64
+    vertex_count: u64
+    first_index: u64
+    index_count: u64
+}
+
+// Append the data of one primitive, or reuse what an earlier primitive already decoded.
+priv fn gltf_primitive(
+    doc: GltfDocument, bin: [u8], source: GltfPrimitive, path: str, decoded: [GltfDecoded],
+    mut mesh: Mesh,
+) -> GltfDecoded fails { GlbError } {
+    if source.mode != 4 { fail .Unsupported("$path.mode") }
+    if !source.targets.is_empty() { fail .Unsupported("$path.targets") }
+    if source.attributes.color.is_some() { fail .Unsupported("$path.attributes.COLOR_0") }
+    let .Some(position) = source.attributes.position else {
+        fail .Unsupported("$path.attributes.POSITION")
+    }
+    let .Some(normal) = source.attributes.normal else {
+        fail .Unsupported("$path.attributes.NORMAL")
+    }
+    let .Some(indices) = source.indices else { fail .Unsupported("$path.indices") }
+
+    let first_vertex = mesh.vertices.len()
+    let vertex_count: u64 = 0
+    for d in decoded {
+        if d.position == position && d.normal == normal {
+            if d.indices == indices { return d }
+            first_vertex = d.first_vertex
+            vertex_count = d.vertex_count
+        }
+    }
+    if vertex_count == 0 {
+        let positions = gltf_span(doc, bin.len(), position, .Vector)?
+        let normals = gltf_span(doc, bin.len(), normal, .Vector)?
+        vertex_count = positions.count
+        if normals.count != vertex_count { fail .Invalid("$path.attributes.NORMAL") }
+        if vertex_count > GLB_MAX_VERTICES - first_vertex {
+            fail .TooLarge("$path.attributes.POSITION")
+        }
+        for n in 0..vertex_count {
+            mesh.vertices.push(MeshVertex {
+                position: gltf_vector(bin, positions, n)?,
+                normal: gltf_vector(bin, normals, n)?,
+            })
+        }
+    }
+
+    let span = gltf_span(doc, bin.len(), indices, .Index)?
+    if span.count % 3 != 0 { fail .Invalid("accessors[${indices}].count") }
+    let first_index = mesh.indices.len()
+    if span.count > GLB_MAX_INDICES - first_index { fail .TooLarge("$path.indices") }
+    for n in 0..span.count {
+        let at = span.start + n * span.stride
+        let index = if span.stride == 2 {
+            std.bytes.load_u16_le(bin, at).to_u64()
+        } else {
+            std.bytes.load_u32_le(bin, at).to_u64()
+        }
+        // glTF reserves the largest unsigned short to restart a strip.
+        if index >= vertex_count || (span.stride == 2 && index == 0xFFFF) {
+            fail .Invalid("accessors[${indices}][${n}]")
+        }
+        mesh.indices.push((first_vertex + index).to_u32())
+    }
+    GltfDecoded {
+        position, normal, indices, first_vertex, vertex_count, first_index, index_count: span.count,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GltfElement { Vector, Index }
+
+// Elements known to lie inside the BIN chunk. Start and stride are in bytes.
+@derive(Copy)
+priv struct GltfSpan { accessor: u64, start: u64, stride: u64, count: u64 }
+
+// Every size from the file is checked against its container before any arithmetic uses it,
+// so a hostile value cannot overflow.
+priv fn gltf_span(
+    doc: GltfDocument, bin_size: u64, accessor: u64, element: GltfElement,
+) -> GltfSpan fails { GlbError } {
+    let path = "accessors[${accessor}]"
+    let .Some(a) = doc.accessors.get_view(accessor) else { fail .Invalid(path) }
+    if a.sparse.is_some() { fail .Unsupported("$path.sparse") }
+    if a.normalized { fail .Unsupported("$path.normalized") }
+    let shape = if element == .Vector { "VEC3" } else { "SCALAR" }
+    if a.shape != shape { fail .Unsupported("$path.type") }
+    let component: u64 = match (element, a.component_type) {
+        (.Vector, 5126) => 4,
+        (.Index, 5125) => 4,
+        (.Index, 5123) => 2,
+        _ => fail .Unsupported("$path.componentType"),
+    }
+    let size = if element == .Vector { 3 * component } else { component }
+    let .Some(view_index) = a.buffer_view else { fail .Unsupported("$path.bufferView") }
+    let .Some(view) = doc.buffer_views.get_view(view_index) else {
+        fail .Invalid("$path.bufferView")
+    }
+
+    // The BIN chunk may pad the buffer with up to three bytes.
+    let buffer_size = doc.buffers[0].byte_length
+    if buffer_size > bin_size || bin_size - buffer_size > 3 { fail .Invalid("buffers[0].byteLength") }
+    let view_path = "bufferViews[${view_index}]"
+    if view.buffer != 0 { fail .Invalid("$view_path.buffer") }
+    if view.byte_offset > buffer_size { fail .Invalid("$view_path.byteOffset") }
+    if view.byte_length > buffer_size - view.byte_offset { fail .Invalid("$view_path.byteLength") }
+    let stride = size
+    if view.byte_stride is .Some(s) {
+        if element == .Index || s < size || s > 252 || s % 4 != 0 {
+            fail .Invalid("$view_path.byteStride")
+        }
+        stride = s
+    }
+
+    if a.byte_offset > view.byte_length || a.byte_offset % component != 0 {
+        fail .Invalid("$path.byteOffset")
+    }
+    let start = view.byte_offset + a.byte_offset
+    if start % component != 0 { fail .Invalid("$view_path.byteOffset") }
+    if a.count == 0 { fail .Invalid("$path.count") }
+    if a.count > GLB_MAX_INDICES { fail .TooLarge("$path.count") }
+    if (a.count - 1) * stride + size > view.byte_length - a.byte_offset {
+        fail .Invalid("$path.count")
+    }
+    GltfSpan { accessor, start, stride, count: a.count }
+}
+
+priv fn gltf_vector(bin: [u8], span: GltfSpan, n: u64) -> [f32; 3] fails { GlbError } {
+    let at = span.start + n * span.stride
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4 * c))
+        if !std.f32.is_finite(value) { fail .Invalid("accessors[${span.accessor}][${n}]") }
+        out[c] = value
+    }
+    out
+}

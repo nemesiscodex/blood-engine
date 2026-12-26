@@ -1,0 +1,337 @@
+namespace engine
+
+// Four corners of a unit square facing +Z: positions, normals, six short indices, three int indices.
+priv fn square_bin() -> std.bytes.Bytes {
+    let bin = std.bytes.Bytes.new()
+    let corners: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+    for x in corners { bin.push_u32_le(std.f32.to_bits(x)) }
+    for _ in 0..4 { push_vector(mut bin, 0.0, 0.0, 1.0) }
+    let short: [u16; 6] = [0, 1, 2, 0, 2, 3]
+    for i in short { bin.push_u16_le(i) }
+    let wide: [u32; 3] = [1, 2, 3]
+    for i in wide { bin.push_u32_le(i) }
+    bin
+}
+
+priv const SQUARE: str = """
+{"asset":{"version":"2.0"},
+"buffers":[{"byteLength":120}],
+"bufferViews":[
+{"buffer":0,"byteLength":48},
+{"buffer":0,"byteOffset":48,"byteLength":48},
+{"buffer":0,"byteOffset":96,"byteLength":12},
+{"buffer":0,"byteOffset":108,"byteLength":12}],
+"accessors":[
+{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},
+{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},
+{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"},
+{"bufferView":3,"componentType":5125,"count":3,"type":"SCALAR"}],
+"materials":[
+{"name":"red","pbrMetallicRoughness":{"baseColorFactor":[1,0.25,0,0.5]}},
+{"doubleSided":true}],
+"meshes":[{"primitives":[
+{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":9},"indices":2,"material":0},
+{"attributes":{"NORMAL":1,"POSITION":0},"indices":3,"material":1,"mode":4},
+{"attributes":{"POSITION":0,"NORMAL":1},"indices":2}]}],
+"nodes":[{"name":"root","children":[1]},{"mesh":0}]}
+"""
+
+priv fn push_vector(mut bin: std.bytes.Bytes, x: f32, y: f32, z: f32) {
+    bin.push_u32_le(std.f32.to_bits(x))
+    bin.push_u32_le(std.f32.to_bits(y))
+    bin.push_u32_le(std.f32.to_bits(z))
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8], pad: u8) {
+    let padding = (4 - data.len() % 4) % 4
+    out.push_u32_le((data.len() + padding).to_u32())
+    out.push_str(kind)
+    out.push_bytes(data)
+    for _ in 0..padding { out.push_byte(pad) }
+}
+
+priv fn seal(mut out: std.bytes.Bytes) {
+    out.put_u32_le(8, out.len().to_u32())
+}
+
+priv fn glb(json: str, bin: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(0)
+    push_chunk(mut out, "JSON", std.bytes.of_str(json), ' ')
+    push_chunk(mut out, "BIN\0", bin, 0)
+    seal(mut out)
+    out
+}
+
+priv fn rejection(bytes: [u8]) -> Option<GlbError> {
+    (try decode_glb(bytes)).err()
+}
+
+// The rejection after replacing the first `old` in the valid square's JSON.
+priv fn edited(old: str, new: str) -> Option<GlbError> {
+    let at = SQUARE.find(old) catch { NotFound { .. } => std.u64.MAX }
+    assert at != std.u64.MAX
+    let json = "${SQUARE[0..at]}$new${SQUARE[at + old.len()..]}"
+    rejection(glb(json, square_bin()))
+}
+
+priv fn invalid(old: str, new: str, path: str) {
+    assert edited(old, new) == .Some(GlbError.Invalid(path.clone()))
+}
+
+priv fn unsupported(old: str, new: str, path: str) {
+    assert edited(old, new) == .Some(GlbError.Unsupported(path.clone()))
+}
+
+test "decode geometry, materials and draw ranges with shared accessors" {
+    let mesh = decode_glb(glb(SQUARE, square_bin()))?
+    let normal: [f32; 3] = [0.0, 0.0, 1.0]
+    assert mesh.vertices == [
+        MeshVertex { position: [0.0, 0.0, 0.0], normal },
+        MeshVertex { position: [1.0, 0.0, 0.0], normal },
+        MeshVertex { position: [1.0, 1.0, 0.0], normal },
+        MeshVertex { position: [0.0, 1.0, 0.0], normal },
+    ]
+    assert mesh.indices == [0, 1, 2, 0, 2, 3, 1, 2, 3]
+    assert mesh.primitives == [
+        MeshPrimitive { first_index: 0, index_count: 6, material: .Some(0) },
+        MeshPrimitive { first_index: 6, index_count: 3, material: .Some(1) },
+        MeshPrimitive { first_index: 0, index_count: 6, material: .None },
+    ]
+    assert mesh.materials == [
+        Material { name: "red", base_color: [1.0, 0.25, 0.0, 0.5] },
+        Material { name: "", base_color: [1.0, 1.0, 1.0, 1.0] },
+    ]
+}
+
+test "read interleaved vertices and rebase indices shared by different vertices" {
+    let bin = std.bytes.Bytes.new()
+    for n in 0..6 {
+        push_vector(mut bin, n.to_f32(), -0.5, 2.0)
+        push_vector(mut bin, 0.0, 1.0, 0.0)
+        bin.push_u32_le(0x7FC0_0000)
+    }
+    let order: [u16; 3] = [2, 0, 1]
+    for i in order { bin.push_u16_le(i) }
+    // Two vertex sets of three in one view with a 28 byte stride. The four gap bytes hold a NaN.
+    let json = """
+{"asset":{"version":"2.0"},"buffers":[{"byteLength":174}],
+"bufferViews":[{"buffer":0,"byteLength":168,"byteStride":28},{"buffer":0,"byteOffset":168,"byteLength":6}],
+"accessors":[
+{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+{"bufferView":0,"byteOffset":12,"componentType":5126,"count":3,"type":"VEC3"},
+{"bufferView":0,"byteOffset":84,"componentType":5126,"count":3,"type":"VEC3"},
+{"bufferView":0,"byteOffset":96,"componentType":5126,"count":3,"type":"VEC3"},
+{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+"meshes":[{"primitives":[
+{"attributes":{"POSITION":0,"NORMAL":1},"indices":4},
+{"attributes":{"POSITION":2,"NORMAL":3},"indices":4}]}]}
+"""
+    let mesh = decode_glb(glb(json, bin))?
+    assert mesh.vertices.len() == 6
+    for n in 0..6 {
+        assert mesh.vertices[n] == MeshVertex { position: [n.to_f32(), -0.5, 2.0], normal: [0.0, 1.0, 0.0] }
+    }
+    assert mesh.indices == [2, 0, 1, 5, 3, 4]
+    assert mesh.primitives[1] == MeshPrimitive { first_index: 3, index_count: 3, material: .None }
+}
+
+test "reject every truncation and a damaged container" {
+    let whole = glb(SQUARE, square_bin())
+    for n in 0..whole.len() {
+        assert rejection(whole.view_of()[0..n]) is .Some(GlbError.Container { .. })
+        // A corrected total length must not hide the missing bytes.
+        if n >= 12 {
+            let cut = std.bytes.Bytes.new()
+            cut.push_bytes(whole.view_of()[0..n])
+            seal(mut cut)
+            assert rejection(cut) is .Some(GlbError.Container { .. })
+        }
+    }
+    let bin_at = whole.len() - 128
+    let fields: [u64; 7] = [0, 4, 8, 12, 16, bin_at, bin_at + 4]
+    for at in fields {
+        for value in [0u32, 1, std.u32.MAX] {
+            // An empty chunk is well formed, so a zero size is refused later, not here.
+            if value == 0 && (at == 12 || at == bin_at) { continue }
+            let bad = glb(SQUARE, square_bin())
+            bad.put_u32_le(at, value)
+            assert rejection(bad) == .Some(GlbError.Container(at))
+        }
+    }
+}
+
+test "skip unknown trailing chunks and check their size" {
+    let file = glb(SQUARE, square_bin())
+    let end = file.len()
+    push_chunk(mut file, "MORE", b"abcd", 0)
+    seal(mut file)
+    assert rejection(file).is_none()
+    for tag in [0x4E4F_534Au32, 0x004E_4942u32] {
+        file.put_u32_le(end + 4, tag)
+        assert rejection(file) == .Some(GlbError.Container(end + 4))
+    }
+    file.put_u32_le(end, 8)
+    assert rejection(file) == .Some(GlbError.Container(end))
+}
+
+test "locate malformed JSON in the file" {
+    assert rejection(glb("{\"asset\":!}", square_bin())) == .Some(GlbError.Json(29))
+    assert rejection(glb("[]", square_bin())) is .Some(GlbError.Json { .. })
+    assert edited("\"count\":4,", "") is .Some(GlbError.Json { .. })
+    assert edited("\"count\":4", "\"count\":-4") is .Some(GlbError.Json { .. })
+    assert edited("\"count\":4", "\"count\":4,\"count\":4") is .Some(GlbError.Json { .. })
+    assert edited("\"count\":4", "\"count\":18446744073709551616") is .Some(GlbError.Json { .. })
+}
+
+test "reject features outside the static mesh subset" {
+    invalid("\"2.0\"", "\"2.bad\"", "asset.version")
+    unsupported("\"2.0\"", "\"1.0\"", "asset.version")
+    unsupported("\"2.0\"", "\"2.1\",\"minVersion\":\"2.1\"", "asset.minVersion")
+    unsupported("\"buffers\"", "\"extensionsRequired\":[\"EXT_any\"],\"buffers\"", "extensionsRequired")
+    for key in ["textures", "images", "skins", "animations"] {
+        unsupported("\"buffers\"", "\"$key\":[{\"any\":1}],\"buffers\"", key)
+    }
+    unsupported("120}", "120},{\"byteLength\":4}", "buffers")
+    unsupported("120}", "120,\"uri\":\"a.bin\"}", "buffers[0].uri")
+    unsupported("\"meshes\":[", "\"meshes\":[{\"primitives\":[]},", "meshes")
+    unsupported("{\"mesh\":0}", "{\"mesh\":0,\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}", "nodes[1].matrix")
+    unsupported("\"children\"", "\"translation\":[0,0,1],\"children\"", "nodes[0].translation")
+    unsupported("\"children\"", "\"rotation\":[0,0,0,1],\"children\"", "nodes[0].rotation")
+    unsupported("\"children\"", "\"scale\":[1,1,1],\"children\"", "nodes[0].scale")
+    unsupported("{\"mesh\":0}", "{\"mesh\":0},{\"mesh\":0}", "nodes[2].mesh")
+
+    let surface = "materials[0].pbrMetallicRoughness"
+    unsupported("\"baseColorFactor\"", "\"baseColorTexture\":{\"index\":0},\"baseColorFactor\"", "$surface.baseColorTexture")
+    unsupported("\"baseColorFactor\"", "\"metallicRoughnessTexture\":{\"index\":0},\"baseColorFactor\"", "$surface.metallicRoughnessTexture")
+    for key in ["normalTexture", "occlusionTexture", "emissiveTexture"] {
+        unsupported("\"doubleSided\"", "\"$key\":{\"index\":0},\"doubleSided\"", "materials[1].$key")
+    }
+    unsupported("\"doubleSided\"", "\"alphaMode\":\"BLEND\",\"doubleSided\"", "materials[1].alphaMode")
+
+    unsupported("\"mode\":4", "\"mode\":5", "meshes[0].primitives[1].mode")
+    unsupported("\"mode\":4", "\"targets\":[{\"POSITION\":0}]", "meshes[0].primitives[1].targets")
+    unsupported("\"TEXCOORD_0\":9", "\"COLOR_0\":1", "meshes[0].primitives[0].attributes.COLOR_0")
+    unsupported("\"POSITION\":0,", "", "meshes[0].primitives[0].attributes.POSITION")
+    unsupported("\"NORMAL\":1,", "", "meshes[0].primitives[0].attributes.NORMAL")
+    unsupported("\"indices\":2,", "", "meshes[0].primitives[0].indices")
+
+    unsupported("\"count\":4", "\"count\":4,\"sparse\":{\"count\":1}", "accessors[0].sparse")
+    unsupported("\"count\":4", "\"count\":4,\"normalized\":true", "accessors[0].normalized")
+    unsupported("VEC3", "VEC4", "accessors[0].type")
+    unsupported("5126", "5122", "accessors[0].componentType")
+    unsupported("5123", "5121", "accessors[2].componentType")
+    unsupported("\"bufferView\":0,", "", "accessors[0].bufferView")
+}
+
+test "reject references and ranges outside their containers without overflow" {
+    let huge = "18446744073709551612"
+    invalid("\"primitives\":[", "\"primitives\":[],\"extras\":[", "meshes[0].primitives")
+    invalid("{\"mesh\":0}", "{\"mesh\":1}", "nodes[1].mesh")
+    invalid("\"material\":1", "\"material\":2", "meshes[0].primitives[1].material")
+    invalid("\"POSITION\":0", "\"POSITION\":4", "accessors[4]")
+    invalid("\"bufferView\":0", "\"bufferView\":4", "accessors[0].bufferView")
+    invalid("\"byteLength\":120", "\"byteLength\":124", "buffers[0].byteLength")
+    invalid("\"byteLength\":120", "\"byteLength\":116", "buffers[0].byteLength")
+    invalid("\"buffer\":0", "\"buffer\":1", "bufferViews[0].buffer")
+    invalid("\"byteLength\":48", "\"byteLength\":$huge", "bufferViews[0].byteLength")
+    invalid("\"byteLength\":48", "\"byteLength\":44", "accessors[0].count")
+    invalid("\"byteOffset\":48", "\"byteOffset\":$huge", "bufferViews[1].byteOffset")
+    invalid("\"byteOffset\":48", "\"byteOffset\":46", "bufferViews[1].byteOffset")
+    invalid("\"count\":4", "\"count\":4,\"byteOffset\":$huge", "accessors[0].byteOffset")
+    invalid("\"count\":4", "\"count\":3,\"byteOffset\":2", "accessors[0].byteOffset")
+    invalid("\"count\":4", "\"count\":4,\"byteOffset\":4", "accessors[0].count")
+    invalid("\"count\":4", "\"count\":0", "accessors[0].count")
+    invalid("\"count\":4", "\"count\":5", "accessors[0].count")
+    invalid("\"count\":4", "\"count\":3", "meshes[0].primitives[0].attributes.NORMAL")
+    invalid("\"count\":6", "\"count\":5", "accessors[2].count")
+    for stride in ["0", "8", "14", "256", huge] {
+        invalid("\"byteLength\":48", "\"byteLength\":48,\"byteStride\":$stride", "bufferViews[0].byteStride")
+    }
+    invalid("\"byteLength\":12}", "\"byteLength\":12,\"byteStride\":4}", "bufferViews[2].byteStride")
+    for color in ["1,0,0", "1,0,0,1,1", "1,0,0,1.5", "1,0,0,-0.5"] {
+        invalid("1,0.25,0,0.5", color, "materials[0].pbrMetallicRoughness.baseColorFactor")
+    }
+}
+
+test "reject nonfinite vectors and indices without a vertex" {
+    for bits in [0x7F80_0000u32, 0xFF80_0000, 0x7FC0_0000] {
+        let bin = square_bin()
+        bin.put_u32_le(20, bits)
+        assert rejection(glb(SQUARE, bin)) == .Some(GlbError.Invalid("accessors[0][1]"))
+        let bin = square_bin()
+        bin.put_u32_le(92, bits)
+        assert rejection(glb(SQUARE, bin)) == .Some(GlbError.Invalid("accessors[1][3]"))
+    }
+    let bin = square_bin()
+    bin.put_u16_le(106, 4)
+    assert rejection(glb(SQUARE, bin)) == .Some(GlbError.Invalid("accessors[2][5]"))
+    let bin = square_bin()
+    bin.put_u32_le(116, std.u32.MAX)
+    assert rejection(glb(SQUARE, bin)) == .Some(GlbError.Invalid("accessors[3][2]"))
+}
+
+// A mesh whose accessors all overlap one zeroed view, so a small file can ask for much more output.
+priv fn overlapping(vertices: u64, indices: u64, primitives: str) -> Option<GlbError> {
+    let size = 12 * vertices
+    let vector = "{\"bufferView\":0,\"componentType\":5126,\"count\":$vertices,\"type\":\"VEC3\"}"
+    let index = "{\"bufferView\":0,\"componentType\":5123,\"count\":$indices,\"type\":\"SCALAR\"}"
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":$size}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$size}],\"accessors\":[$vector,$vector,$index,$index],\"meshes\":[{\"primitives\":[$primitives]}]}"
+    rejection(glb(json, std.bytes.Bytes.zeroed(size)))
+}
+
+test "bound output across accessors that reuse the same bytes" {
+    let first = "{\"attributes\":{\"POSITION\":0,\"NORMAL\":0},\"indices\":2}"
+    let more_vertices = "{\"attributes\":{\"POSITION\":1,\"NORMAL\":1},\"indices\":2}"
+    let more_indices = "{\"attributes\":{\"POSITION\":0,\"NORMAL\":0},\"indices\":3}"
+    let half = GLB_MAX_VERTICES / 2
+    assert overlapping(half, 3, "$first,$more_vertices").is_none()
+    assert overlapping(half + 1, 3, "$first,$more_vertices")
+        == .Some(GlbError.TooLarge("meshes[0].primitives[1].attributes.POSITION"))
+    let half = GLB_MAX_INDICES / 2
+    assert overlapping(GLB_MAX_VERTICES, half, "$first,$more_indices").is_none()
+    assert overlapping(GLB_MAX_VERTICES, half + 3, "$first,$more_indices")
+        == .Some(GlbError.TooLarge("meshes[0].primitives[1].indices"))
+    assert overlapping(3, GLB_MAX_INDICES + 3, first) == .Some(GlbError.TooLarge("accessors[2].count"))
+
+    let list = first.clone()
+    for _ in 1..GLB_MAX_PRIMITIVES { list.push(",$first") }
+    assert overlapping(3, 3, list).is_none()
+    assert overlapping(3, 3, "$list,$first") == .Some(GlbError.TooLarge("meshes[0].primitives"))
+}
+
+test "bound the JSON chunk" {
+    let json = SQUARE.clone()
+    while json.len() < GLB_MAX_JSON_BYTES { json.push(" ") }
+    assert rejection(glb(json, square_bin())).is_none()
+    json.push(" ")
+    assert rejection(glb(json, square_bin())) == .Some(GlbError.TooLarge("json"))
+}
+
+test "damaged bytes never trap or yield an index without a vertex" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let accepted: u64 = 0
+    let refused: u64 = 0
+    for _ in 0..2000 {
+        let file = glb(SQUARE, square_bin()).into_vec()
+        for _ in 0..8 {
+            let at = 12 + random.below(file.len() - 12)
+            // Digits stay digits, so most damage reaches the checks behind the JSON parser.
+            if file[at] >= '0' && file[at] <= '9' {
+                file[at] = '0' + random.below(10).to_u8()
+            } else if random.below(20) == 0 {
+                file[at] = random.below(256).to_u8()
+            }
+        }
+        if (try decode_glb(file)).ok() is .Some(mesh) {
+            accepted += 1
+            for index in mesh.indices { assert index.to_u64() < mesh.vertices.len() }
+            for p in mesh.primitives { assert p.first_index + p.index_count <= mesh.indices.len() }
+        } else {
+            refused += 1
+        }
+    }
+    assert accepted > 100 && refused > 100
+}
