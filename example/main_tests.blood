@@ -26,6 +26,10 @@ test "invalid requests fail with diagnostics and no JSON" {
         assert run(["--seed", "1", "--seed", "2"])? == 2
         assert run(["--tick"])? == 2
         assert run(["--unknown"])? == 2
+        assert run(["--record", "--record"])? == 2
+        assert run(["--record", "--tick", "10001"])? == 2
+        assert run(["--verify", "--seed", "42"])? == 2
+        assert run(["--record", "--verify"])? == 2
         assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
     }
 }

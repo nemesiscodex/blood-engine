@@ -2,7 +2,7 @@ namespace example
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn replay(mut timeline: engine.Timeline, seed: u64) -> [u64; 2] fails { engine.InputError, std.Overflow } {
-    play(mut timeline, seed, 256)?
+    play(mut timeline, seed, 256) { _, _ => () }?
 }
 
 test "replay the same rolls without allocating after setup" (seed: u64) {

@@ -31,6 +31,15 @@ Expect totals of 35 and 27 at tick 11, then 39 and 29 at tick 12. Each invocatio
 
 If a comparison fails, find the first different tick. Compare the submitted batch first, then acceptance, then state. Indexes in an input error start at zero. A rejected batch leaves the previous tick intact. Fix the batch and retry it before applying any action. If a failure is intermittent, preserve the failing seed and the smallest input sequence that still triggers it.
 
+## Save a failure
+
+```sh
+target/example --record --seed 42 --tick 600 >target/baseline.json
+target/example --verify <target/baseline.json
+```
+
+Keep the baseline unchanged and verify it with the candidate binary. A mismatch prints one JSON diagnostic on stderr. `expected` comes from the recording, `actual` from replay. A missing observation has a null value. Check the first difference even when the final totals match.
+
 ## Prove the fix
 
 Run `blood test engine/timeline_tests.blood` for ordering or `blood test engine/time_tests.blood` for deadlines. Exercise the rejected case as well as the successful case. For a hot path, keep allocation budgets on a private test wrapper with setup outside the measured call.

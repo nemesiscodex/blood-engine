@@ -19,6 +19,15 @@ Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pi
 
 Change the seed or tick without compiling again. Tick zero shows the initial state. A malformed request writes a diagnostic to stderr and exits with status 2.
 
+## Find the first replay difference
+
+```sh
+./target/example --record --seed 42 --tick 600 >target/trace.json
+./target/example --verify <target/trace.json
+```
+
+The verifier reruns the seed in a fresh process and compares every roll and total in order. A difference returns exit status 1 and identifies the first tick, player, field and values on stderr. Invalid input returns 2. Version 1 accepts at most 10,000 ticks and 4 MiB of input. See [the trace API](engine/trace.blood) to record your own observations.
+
 ## Try the optional GPU viewer
 
 Run `./host/check` to render a depth test offscreen with Metal on macOS or Vulkan on Linux. Run `./host/target/viewer` to see it in a window. Space toggles depth and Escape exits. See [the host guide](host/README.md) for SDL3 and shader requirements. The core checks need neither SDL nor a GPU.

@@ -2,6 +2,13 @@ namespace example
 
 priv const MAX_TICK: u64 = 1000000
 
+@derive(Copy, Eq)
+priv enum Mode {
+    Summary
+    Record
+    Verify
+}
+
 priv fn invalid(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("example: $message. Try --help.")
     2
@@ -10,21 +17,46 @@ priv fn invalid(message: str) -> u8 needs { std.sys.Stdio } {
 priv fn run(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() == 1 && args[0] == "--help" {
         std.sys.Stdio.write_out("""
-            Usage: example [--seed N] [--tick N]
+            Usage: example [--record] [--seed N] [--tick N]
+                   example --verify
             Roll two dice once per tick and print both running totals as JSON.
               --seed N  Unsigned 64-bit seed (default 1)
               --tick N  Inspect tick 0 through $MAX_TICK (default 60)
+              --record  Write a JSON recording of up to $MAX_RECORD_TICK ticks
+              --verify  Replay one JSON recording from stdin (up to $MAX_RECORD_BYTES bytes)
+                        Print totals on success or the first difference as JSON on stderr
 
             """)?
         return 0
     }
+    if args.len() == 1 && args[0] == "--verify" {
+        let bytes = std.sys.Stdio.read_all_bytes(MAX_RECORD_BYTES) catch {
+            std.sys.IoError { kind: .Invalid, .. } => return invalid("stdin exceeds $MAX_RECORD_BYTES bytes"),
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("example: could not read stdin")
+                return 1
+            },
+        }
+        let recording = std.json.decode_bytes<Recording>(bytes) catch {
+            std.json.Bad { at, .. } => return invalid("invalid recording on stdin at byte $at"),
+        }
+        return simulate(.Verify, recording)?
+    }
+    let mode = Mode.Summary
     let seed: Option<u64> = .None
     let tick: Option<u64> = .None
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
+        if flag == "--verify" { return invalid("--verify takes no other arguments") }
+        if flag == "--record" {
+            if mode == .Record { return invalid("duplicate --record at argument ${i + 1}") }
+            mode = .Record
+            i += 1
+            continue
+        }
         if flag != "--tick" && flag != "--seed" {
-            return invalid("argument ${i + 1} must be --tick or --seed")
+            return invalid("unknown argument ${i + 1}")
         }
         if (flag == "--tick" && tick.is_some()) || (flag == "--seed" && seed.is_some()) {
             return invalid("duplicate $flag at argument ${i + 1}")
@@ -42,9 +74,45 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError }
         }
         i += 2
     }
-    let initial = seed ?? 1
+    simulate(mode, Recording { version: engine.TRACE_VERSION, seed: seed ?? 1, tick: tick ?? 60, observations: [] })?
+}
+
+priv fn simulate(mode: Mode, request: Recording) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let seed = request.seed
+    let tick = request.tick
     let timeline = engine.Timeline.new(2)
-    let totals = play(mut timeline, initial, tick ?? 60) catch {
+    let totals = try {
+        if mode == .Summary {
+            play(mut timeline, seed, tick) { _, _ => () }?
+        } else {
+            if tick > MAX_RECORD_TICK {
+                let source = if mode == .Verify { "tick on stdin" } else { "--tick with --record" }
+                return invalid("$source exceeds $MAX_RECORD_TICK")
+            }
+            if request.observations.len() > MAX_RECORD_TICK * OBSERVATIONS_PER_TICK {
+                return invalid("too many observations on stdin")
+            }
+            let trace = engine.Trace.new<Field>(request.version, tick * OBSERVATIONS_PER_TICK)?
+            let scores = trace_run(mut timeline, seed, tick, mut trace)?
+            let observations = engine.Trace.into_observations(move trace)
+            if mode == .Record {
+                let recording = Recording { version: engine.TRACE_VERSION, seed, tick, observations }
+                std.sys.Stdio.write_out(std.json.encode(recording))?
+                std.sys.Stdio.write_out("\n")?
+                return 0
+            }
+            if engine.first_difference(request.observations, observations) is .Some(index) {
+                std.sys.Stdio.eprintln(std.json.encode(divergence(request.observations, observations, index)))
+                return 1
+            }
+            scores
+        }
+    } catch {
+        engine.TraceError.UnsupportedVersion => return invalid("unsupported recording version ${request.version} on stdin"),
+        engine.TraceError.Full | engine.TraceError.OutOfOrder => {
+            std.sys.Stdio.eprintln("example: could not record tick ${timeline.tick()}")
+            return 1
+        },
         engine.InputError { index, reason } => {
             std.sys.Stdio.eprintln("tick ${timeline.tick() + 1}, input $index rejected ($reason)")
             return 1
@@ -53,8 +121,9 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError }
             std.sys.Stdio.eprintln("tick overflow")
             return 1
         },
+        _ => ?,
     }
-    std.sys.Stdio.write_out("{\"seed\":$initial,\"tick\":${timeline.tick()},\"counters\":[${totals[0]},${totals[1]}]}\n")?
+    std.sys.Stdio.write_out("{\"seed\":$seed,\"tick\":$tick,\"counters\":[${totals[0]},${totals[1]}]}\n")?
     0
 }
 

@@ -1,0 +1,84 @@
+namespace example
+
+priv const MAX_RECORD_TICK: u64 = 10000
+priv const MAX_RECORD_BYTES: u64 = 4194304
+priv const OBSERVATIONS_PER_TICK: u64 = 4
+
+/// Roll is the die event and Counter is the running total after that event.
+@derive(Copy, Eq)
+priv enum Field {
+    Roll
+    Counter
+}
+
+// A derived enum decoder would also accept {"roll":{}} in place of a string.
+impl std.Json for Field {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let name = match x { .Roll => "roll", .Counter => "counter" }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Field fails { std.json.Bad } {
+        let start = at
+        match std.json.get_str(bytes, mut at)? {
+            "roll" => .Roll,
+            "counter" => .Counter,
+            _ => fail std.json.Bad { at: start, expected: "roll or counter", found: .Str },
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Field fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> Field fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "roll or counter", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Recording {
+    version: u64
+    seed: u64
+    tick: u64
+    observations: Vec<engine.Observation<Field>>
+}
+
+@derive(Copy, std.Json)
+priv struct Divergence {
+    tick: u64
+    player: u64
+    field: Field
+    expected: Option<u64>
+    actual: Option<u64>
+}
+
+/// The recorded value is expected. A different key at this position means
+/// the recording lacks the replayed observation here. Missing values are null.
+priv fn divergence(expected: [engine.Observation<Field>], actual: [engine.Observation<Field>], index: u64) -> Divergence {
+    if index == actual.len() {
+        let row = expected[index]
+        return Divergence { tick: row.tick, player: row.player, field: row.field, expected: .Some(row.value), actual: .None }
+    }
+    let row = actual[index]
+    let value: Option<u64> = .None
+    if index < expected.len() {
+        let other = expected[index]
+        if other.tick == row.tick && other.player == row.player && other.field == row.field {
+            value = .Some(other.value)
+        }
+    }
+    Divergence { tick: row.tick, player: row.player, field: row.field, expected: value, actual: .Some(row.value) }
+}
+
+priv fn trace_run(
+    mut timeline: engine.Timeline, seed: u64, ticks: u64, mut trace: engine.Trace<Field>,
+) -> [u64; 2] fails { engine.InputError, std.Overflow, engine.TraceError } {
+    play(mut timeline, seed, ticks) { input, total =>
+        let tick = input.tick
+        let player = input.player
+        trace.observe(engine.Observation { tick, player, field: .Roll, value: input.action })?
+        trace.observe(engine.Observation { tick, player, field: .Counter, value: total })?
+    }?
+}

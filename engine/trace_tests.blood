@@ -1,0 +1,48 @@
+namespace engine
+
+priv fn sample(tick: u64, player: u64, value: u64) -> Observation<u8> {
+    Observation { tick, player, field: 1, value }
+}
+
+test "traces preserve same-player event order and reject regressing keys without consuming space" {
+    let trace = Trace.new<u8>(TRACE_VERSION, 3)?
+    trace.observe(sample(1, 1, 9))?
+    assert try {
+        trace.observe(sample(1, 0, 8))?
+        false
+    } catch { TraceError.OutOfOrder => true, _ => ? }
+    trace.observe(sample(1, 1, 7))?
+    assert try {
+        trace.observe(sample(0, 1, 6))?
+        false
+    } catch { TraceError.OutOfOrder => true, _ => ? }
+    trace.observe(sample(2, 0, 5))?
+    assert try {
+        trace.observe(sample(2, 0, 4))?
+        false
+    } catch { TraceError.Full => true, _ => ? }
+    let rows = Trace.into_observations(move trace)
+    assert rows.len() == 3
+    assert rows[0] == sample(1, 1, 9)
+    assert rows[1] == sample(1, 1, 7)
+    assert rows[2] == sample(2, 0, 5)
+}
+
+test "reject unsupported trace versions before allocation" {
+    assert try {
+        let _ = Trace.new<u8>(TRACE_VERSION + 1, 0)?
+        false
+    } catch { TraceError.UnsupportedVersion => true, _ => ? }
+}
+
+test "first difference compares logical fields, values and both missing tails" {
+    let a = sample(1, 0, 2)
+    let b = sample(1, 1, 3)
+    let c: Observation<u8> = Observation { field: 2, ..b }
+    let both: [Observation<u8>; 2] = [a, b]
+    assert first_difference(both, both).is_none()
+    assert first_difference(both, [a, c]) == .Some(1)
+    assert first_difference(both, [sample(1, 0, 4), c]) == .Some(0)
+    assert first_difference(both, [a]) == .Some(1)
+    assert first_difference([a], both) == .Some(1)
+}

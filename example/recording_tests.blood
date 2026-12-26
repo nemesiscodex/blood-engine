@@ -1,0 +1,126 @@
+namespace example
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn record_600(mut timeline: engine.Timeline, mut trace: engine.Trace<Field>) -> [u64; 2] fails {
+    engine.InputError, std.Overflow, engine.TraceError
+} {
+    trace_run(mut timeline, 42, 600, mut trace)?
+}
+
+test "recording allocates only at setup" {
+    let timeline = engine.Timeline.new(2)
+    let trace = engine.Trace.new<Field>(engine.TRACE_VERSION, 2400)?
+    let scores = record_600(mut timeline, mut trace)?
+    assert scores[0] == 2092 && scores[1] == 2026
+    assert engine.Trace.into_observations(move trace).len() == 2400
+}
+
+test "record and verify 600 ticks with the same totals as an ordinary run" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--seed", "42", "--record", "--tick", "600"])? == 0
+        let text = std.sys.Stdio.CaptureControl.stdout_text()?
+        let saved = std.json.decode<Recording>(text)?
+        assert saved.version == 1 && saved.seed == 42 && saved.tick == 600
+        assert saved.observations.len() == 2400
+        assert saved.observations[0] == engine.Observation { tick: 1, player: 0, field: .Roll, value: 2 }
+        assert saved.observations[1] == engine.Observation { tick: 1, player: 0, field: .Counter, value: 2 }
+        assert saved.observations[2] == engine.Observation { tick: 1, player: 1, field: .Roll, value: 2 }
+        assert saved.observations[3] == engine.Observation { tick: 1, player: 1, field: .Counter, value: 2 }
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.feed_text(text)
+        assert run(["--verify"])? == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "{\"seed\":42,\"tick\":600,\"counters\":[2092,2026]}\n"
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.is_empty()
+    }
+}
+
+test "only the first changed value is reported on stderr" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--record", "--seed", "42", "--tick", "600"])? == 0
+        let saved = std.json.decode<Recording>(std.sys.Stdio.CaptureControl.stdout_text()?)?
+        let first = (37 - 1) * OBSERVATIONS_PER_TICK + 3
+        saved.observations[first].value = 999
+        saved.observations[first + 1].value = 0
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.feed_text(std.json.encode(saved))
+        assert run(["--verify"])? == 1
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "{\"tick\":37,\"player\":1,\"field\":\"counter\",\"expected\":999,\"actual\":117}\n"
+    }
+}
+
+test "missing, swapped and extra observations diverge even when totals match" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--record", "--seed", "42", "--tick", "1"])? == 0
+        let saved = std.json.decode<Recording>(std.sys.Stdio.CaptureControl.stdout_text()?)?
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        let last = saved.observations.pop()?
+        std.sys.Stdio.CaptureControl.feed_text(std.json.encode(saved))
+        assert run(["--verify"])? == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "{\"tick\":1,\"player\":1,\"field\":\"counter\",\"expected\":null,\"actual\":2}\n"
+        saved.observations.push(last)
+        saved.observations.push(last)
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        std.sys.Stdio.CaptureControl.feed_text(std.json.encode(saved))
+        assert run(["--verify"])? == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "{\"tick\":1,\"player\":1,\"field\":\"counter\",\"expected\":2,\"actual\":null}\n"
+        let _ = saved.observations.pop()?
+        saved.observations[0].field = .Counter
+        saved.observations[1].field = .Roll
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        std.sys.Stdio.CaptureControl.feed_text(std.json.encode(saved))
+        assert run(["--verify"])? == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "{\"tick\":1,\"player\":0,\"field\":\"roll\",\"expected\":null,\"actual\":2}\n"
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
+    }
+}
+
+test "only one well-formed version one recording with known fields is accepted" {
+    let zero = r#"{"version":1,"seed":1,"tick":0,"observations":[]}"#
+    let invalid: Vec<str> = [
+        "", "{", "{}", "$zero$zero",
+        r#"{"version":2,"seed":1,"tick":0,"observations":[]}"#,
+        r#"{"version":1,"seed":1,"tick":10001,"observations":[]}"#,
+        r#"{"version":1,"seed":1,"tick":0,"observations":[],"x":0}"#,
+        r#"{"version":1,"seed":1,"tick":0,"tick":0,"observations":[]}"#,
+        r#"{"version":1,"seed":1,"tick":0}"#,
+        r#"{"version":1,"seed":1,"tick":1,"observations":[{"tick":1,"player":0,"field":"unknown","value":2}]}"#,
+        r#"{"version":1,"seed":1,"tick":1,"observations":[{"tick":1,"player":0,"field":{"roll":{}},"value":2}]}"#,
+        r#"{"version":1,"seed":1,"tick":1,"observations":[{"tick":1,"player":0,"field":"roll","value":2,"x":0}]}"#,
+    ]
+    for text in invalid {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.CaptureControl.feed_text(text)
+            assert run(["--verify"])? == 2
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("stdin")
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text(zero)
+        assert run(["--verify"])? == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "{\"seed\":1,\"tick\":0,\"counters\":[0,0]}\n"
+    }
+}
+
+test "maximum recording fits and verifies within the input byte limit" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--record", "--seed", "18446744073709551615", "--tick", "10000"])? == 0
+        let bytes = std.sys.Stdio.CaptureControl.stdout_bytes()
+        assert bytes.len() <= MAX_RECORD_BYTES
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.feed(bytes)
+        assert run(["--verify"])? == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "{\"seed\":18446744073709551615,\"tick\":10000,\"counters\":[35198,34906]}\n"
+    }
+}
+
+test "verification stops reading after the one-byte overflow probe" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed(Vec.filled<u8>(MAX_RECORD_BYTES + 2, 32))
+        assert run(["--verify"])? == 2
+        assert std.sys.Stdio.CaptureControl.stdin_left() == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("4194304")
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
+    }
+}

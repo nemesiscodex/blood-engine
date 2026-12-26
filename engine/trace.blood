@@ -1,0 +1,66 @@
+namespace engine
+
+/// Version of the ordered observation format. The application defines the fields and units.
+pub const TRACE_VERSION: u64 = 1
+
+/// A logical field or event at a simulation tick for a zero-based player.
+/// Use an application enum for the field and a count in its documented units.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Observation<F> {
+    pub tick: u64
+    pub player: u64
+    pub field: F
+    pub value: u64
+}
+
+/// A fixed observation budget owned by the caller. No host services are required.
+pub struct Trace<F> {
+    priv limit: u64
+    priv rows: Vec<Observation<F>>
+}
+
+/// The version must match TRACE_VERSION. Full and OutOfOrder leave the trace unchanged.
+@derive(Copy, Eq, Show)
+pub enum TraceError {
+    UnsupportedVersion
+    Full
+    OutOfOrder
+}
+
+/// Check the recording version before simulation and reserve space for limit observations.
+/// Choose the limit locally before accepting external data.
+pub fn Trace.new<F>(version: u64, limit: u64) -> Trace<F> fails { TraceError } {
+    if version != TRACE_VERSION { fail .UnsupportedVersion }
+    Trace { limit, rows: Vec.with_capacity(limit) }
+}
+
+/// Append by increasing tick, then player. Fields and repeated events for the same
+/// player and tick keep submission order. Fail if full or if either key regresses.
+pub fn Trace.observe<F>(mut t: Trace<F>, move row: Observation<F>) fails { TraceError } {
+    let n = t.rows.len()
+    if n == t.limit { fail .Full }
+    if n > 0 {
+        let last = t.rows[n - 1]
+        if row.tick < last.tick || (row.tick == last.tick && row.player < last.player) {
+            fail .OutOfOrder
+        }
+    }
+    t.rows.push(move row)
+}
+
+/// Transfer the ordered observations to the caller without copying their storage.
+pub fn Trace.into_observations<F>(move t: Trace<F>) -> Vec<Observation<F>> {
+    t.rows
+}
+
+/// Return the zero-based index of the first different or missing observation.
+/// An index equal to a slice's length means that side ended early.
+pub fn first_difference<F: Eq>(expected: [Observation<F>], actual: [Observation<F>]) -> Option<u64> {
+    let common = std.num.min(expected.len(), actual.len())
+    for i in 0..common {
+        if expected[i] != actual[i] { return .Some(i) }
+    }
+    if expected.len() != actual.len() { return .Some(common) }
+    .None
+}

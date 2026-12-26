@@ -24,5 +24,18 @@ else
 fi
 test ! -s target/rejected.out
 grep -q -- '--tick' target/rejected.err
+target/example --record --seed 42 --tick 600 >target/trace.json
+target/example --verify <target/trace.json >target/verified.json
+jq -e '. == {"seed":42,"tick":600,"counters":[2092,2026]}' target/verified.json >/dev/null
+jq -c '(.observations[] | select(.tick == 37 and .player == 1 and .field == "counter")).value = 999' \
+    target/trace.json >target/changed.json
+if target/example --verify <target/changed.json >target/mismatch.out 2>target/mismatch.err; then
+    echo "Changed counter was accepted" >&2
+    exit 1
+else
+    test "$?" -eq 1
+fi
+test ! -s target/mismatch.out
+jq -e '. == {"tick":37,"player":1,"field":"counter","expected":999,"actual":117}' target/mismatch.err >/dev/null
 cat target/replay.json
 printf 'Example size in bytes: %s\n' "$(wc -c <target/example | tr -d ' ')"
