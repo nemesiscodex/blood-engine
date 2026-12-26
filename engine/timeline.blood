@@ -1,0 +1,69 @@
+namespace engine
+
+/// Players are numbered from zero. Ticks and per-player sequences start at one.
+@derive(Copy)
+pub struct Input<T> {
+    pub tick: u64
+    pub player: u64
+    pub sequence: u64
+    pub action: T
+}
+
+/// Late and Future refer to the expected tick. OutOfOrder means a player
+/// ID decreased within the batch. Duplicate includes any sequence at or
+/// below that player's last accepted sequence, with zero reserved at setup.
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    Late
+    Future
+    UnknownPlayer
+    OutOfOrder
+    Duplicate
+    Gap
+}
+
+/// Zero-based offset of the first rejected input in this step.
+@derive(Copy, Eq, Show)
+pub struct InputError {
+    pub index: u64
+    pub reason: Rejection
+}
+
+pub struct Timeline {
+    priv completed: u64
+    priv sequences: Vec<u64>
+}
+
+/// Allocate the fixed player roster once. Tick zero is the initial state.
+pub fn Timeline.new(players: u16) -> Timeline {
+    Timeline { completed: 0, sequences: Vec.filled(players.to_u64(), 0) }
+}
+
+pub fn Timeline.tick(t: Timeline) -> u64 {
+    t.completed
+}
+
+/// Accept exactly one tick, including empty ticks. Apply the actions in slice
+/// order only after success. On failure the entire batch can be retried.
+/// Order by player, then by consecutive sequence across all ticks per player.
+pub fn Timeline.step<T>(mut t: Timeline, inputs: [Input<T>]) fails { InputError, std.Overflow } {
+    let next = t.completed.checked_add(1)?
+    for index in 0..inputs.len() {
+        let input = inputs[index]
+        if input.tick < next { fail InputError { index, reason: .Late } }
+        if input.tick > next { fail InputError { index, reason: .Future } }
+        if input.player >= t.sequences.len() { fail InputError { index, reason: .UnknownPlayer } }
+        let last = t.sequences[input.player]
+        if index > 0 {
+            let previous = inputs[index - 1]
+            if input.player < previous.player { fail InputError { index, reason: .OutOfOrder } }
+            if input.player == previous.player { last = previous.sequence }
+        }
+        if input.sequence <= last { fail InputError { index, reason: .Duplicate } }
+        if input.sequence - last != 1 { fail InputError { index, reason: .Gap } }
+    }
+    for input in inputs {
+        t.sequences[input.player] = input.sequence
+    }
+    t.completed = next
+}

@@ -1,0 +1,17 @@
+namespace engine
+
+/// Return ceil(ms * hz / 1000). A zero rate is malformed. Overflow means
+/// that the rounded tick count itself cannot fit in a u64.
+pub fn ticks_for_ms(ms: u64, hz: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    if hz == 0 { fail std.Malformed { at: 0 } }
+    let whole = (ms / 1000).checked_mul(hz)?
+    let remainder = ms % 1000
+    // Split both factors so even a representable result near MAX is exact.
+    let partial = remainder * (hz / 1000) + (remainder * (hz % 1000) + 999) / 1000
+    whole.checked_add(partial)?
+}
+
+/// First tick at or after the requested delay from start, with checked addition.
+pub fn due_tick(start: u64, ms: u64, hz: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    start.checked_add(ticks_for_ms(ms, hz)?)?
+}

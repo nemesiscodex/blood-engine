@@ -1,0 +1,17 @@
+namespace example
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn replay(mut timeline: engine.Timeline, seed: u64) -> [u64; 2] fails { engine.InputError, std.Overflow } {
+    play(mut timeline, seed, 256)?
+}
+
+test "replay the same rolls without allocating after setup" (seed: u64) {
+    let first = engine.Timeline.new(2)
+    let second = engine.Timeline.new(2)
+    let counters = replay(mut first, seed)?
+    assert first.tick() == 256
+    assert counters == replay(mut second, seed)?
+    for score in counters {
+        assert score >= 256 && score <= 1536
+    }
+}

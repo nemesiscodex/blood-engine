@@ -1,0 +1,40 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: linux-x86_64
+            sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - os: macos-15
+            archive: macos-arm64
+            sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.23
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          DIGEST: ${{ matrix.sha }}
+        run: |
+          curl --fail --location --retry 3 -o blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-$ARCHIVE.tar.gz"
+          echo "$DIGEST  blood.tar.gz" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          compiler=$(find "$PWD/toolchain" -type f -name blood -print -quit)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
+      - run: ./check
+        env:
+          BLOOD_TOOLCHAIN_AUTO: "0"

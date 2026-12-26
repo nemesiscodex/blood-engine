@@ -1,0 +1,53 @@
+namespace engine
+
+priv fn event(tick: u64, player: u64, sequence: u64) -> Input<u64> {
+    Input { tick, player, sequence, action: 1 }
+}
+
+test "sequences are consecutive per player across idle ticks" {
+    let timeline = Timeline.new(2)
+    let first: [Input<u64>; 3] = [event(1, 0, 1), event(1, 0, 2), event(1, 1, 1)]
+    let empty: Vec<Input<u64>> = []
+    let third: [Input<u64>; 2] = [event(3, 0, 3), event(3, 1, 2)]
+    assert timeline.tick() == 0
+    timeline.step(first)?
+    timeline.step(empty)?
+    timeline.step(third)?
+    assert timeline.tick() == 3
+}
+
+priv fn rejects(mut t: Timeline, inputs: [Input<u64>], at: u64, why: Rejection) -> bool fails { std.Overflow } {
+    try {
+        t.step(inputs)?
+        false
+    } catch {
+        InputError { index, reason } => index == at && reason == why,
+        _ => ?,
+    }
+}
+
+test "invalid input leaves the whole batch retryable" {
+    let timeline = Timeline.new(2)
+    let first = event(1, 0, 1)
+    let second = event(1, 1, 1)
+    assert rejects(mut timeline, [first, first], 1, .Duplicate)?
+    assert rejects(mut timeline, [second, first], 1, .OutOfOrder)?
+    assert rejects(mut timeline, [first, event(1, 0, 3)], 1, .Gap)?
+    assert rejects(mut timeline, [first, event(1, 2, 1)], 1, .UnknownPlayer)?
+    assert rejects(mut timeline, [event(2, 0, 1)], 0, .Future)?
+    assert timeline.tick() == 0
+    timeline.step([first, second])?
+    assert rejects(mut timeline, [first], 0, .Late)?
+    assert rejects(mut timeline, [event(2, 0, 1)], 0, .Duplicate)?
+    assert timeline.tick() == 1
+}
+
+test "the final tick cannot wrap back to zero" {
+    let timeline = Timeline { completed: std.u64.MAX - 1, sequences: [0] }
+    timeline.step([event(std.u64.MAX, 0, 1)])?
+    assert try {
+        timeline.step([event(0, 0, 2)])?
+        false
+    } catch { std.Overflow {} => true, _ => ? }
+    assert timeline.tick() == std.u64.MAX
+}

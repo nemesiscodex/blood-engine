@@ -1,0 +1,19 @@
+namespace example
+
+/// Each player rolls one die per tick and adds the result to their counter.
+priv fn roll(mut rng: std.rand.Rng, tick: u64, player: u64) -> engine.Input<u64> {
+    engine.Input { tick, player, sequence: tick, action: 1 + rng.below(6) }
+}
+
+priv fn play(mut timeline: engine.Timeline, seed: u64, ticks: u64) -> [u64; 2] fails { engine.InputError, std.Overflow } {
+    let rng = std.rand.seeded(seed)
+    let counters: [u64; 2] = [0, 0]
+    for tick in 1..=ticks {
+        let inputs: [engine.Input<u64>; 2] = [roll(mut rng, tick, 0), roll(mut rng, tick, 1)]
+        timeline.step(inputs)?
+        for input in inputs {
+            counters[input.player] += input.action
+        }
+    }
+    counters
+}

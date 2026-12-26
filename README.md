@@ -1,0 +1,34 @@
+# Blood Engine
+
+A small game engine in [Blood](https://github.com/anomalyco/blood) for repeatable simulation and fast, headless tests.
+
+The first release handles fixed ticks, ordered player inputs, and checked deadlines. The example replays a seeded pair of dice. Each player rolls once per tick. Inspect the running totals without a window or graphics driver.
+
+## Run it
+
+Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pins the compiler. The current targets are Apple Silicon macOS and x86-64 Linux. Windows is planned and untested.
+
+```sh
+./check
+./target/example --seed 42 --tick 12
+```
+
+```json
+{"seed":42,"tick":12,"counters":[39,29]}
+```
+
+Change the seed or tick without compiling again. Tick zero shows the initial state. A malformed request writes a diagnostic to stderr and exits with status 2.
+
+## Use the library
+
+The [engine package](engine/package.blood) needs no host capabilities. An application creates one timeline with a fixed number of players and supplies one ordered batch per tick. After the entire batch passes validation, the application applies its actions in order. A rejected batch advances neither time nor sequence counters.
+
+- [Input validation](engine/timeline.blood) checks tick, player, and sequence. Each player's sequence begins at one and continues across idle ticks.
+- [Timing](engine/time.blood) rounds millisecond delays up to the first eligible tick and reports overflow.
+- [The example](example/counters.blood) keeps game state outside the engine. Replaying a seed reruns its inputs from the start.
+
+Run `blood --json map --sig 'engine.*'` for the current API. See [the agent workflow](.agents/skills/blood-engine/SKILL.md) to reproduce a change and [the contributor guide](AGENTS.md) for verification and public release rules.
+
+## License
+
+[MIT](LICENSE)

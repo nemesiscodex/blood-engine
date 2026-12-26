@@ -1,0 +1,36 @@
+namespace engine
+
+test "delays expire on the first tick at or after the requested time" {
+    assert ticks_for_ms(0, 60)? == 0
+    assert ticks_for_ms(1, 60)? == 1
+    assert ticks_for_ms(16, 60)? == 1
+    assert ticks_for_ms(17, 60)? == 2
+    assert due_tick(42, 1050, 60)? == 105
+}
+
+test "full width multiplication does not reject representable delays" {
+    let max = std.u64.MAX
+    assert ticks_for_ms(max, 1000)? == max
+    assert ticks_for_ms(1000, max)? == max
+    assert ticks_for_ms(999, max)? == max - max / 1000
+    assert due_tick(max, 0, 1)? == max
+}
+
+test "zero rate and overflowing deadlines fail explicitly" {
+    assert try {
+        ticks_for_ms(0, 0)?
+        false
+    } catch { std.Malformed { .. } => true, _ => ? }
+    assert try {
+        ticks_for_ms(std.u64.MAX, 1001)?
+        false
+    } catch { std.Overflow {} => true, _ => ? }
+    assert try {
+        ticks_for_ms(1001, std.u64.MAX)?
+        false
+    } catch { std.Overflow {} => true, _ => ? }
+    assert try {
+        due_tick(std.u64.MAX, 1, 1)?
+        false
+    } catch { std.Overflow {} => true, _ => ? }
+}

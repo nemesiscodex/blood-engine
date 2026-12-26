@@ -2,6 +2,8 @@
 
 Build a small, fast game engine in Blood. Optimize for the time it takes a person or an agent to make a correct change and prove it.
 
+Read [the simulation skill](.agents/skills/blood-engine/SKILL.md) for API discovery, an exact replay, and focused checks. Run `./check` for the release check. This builds the example, tests the library, checks lint results, and compares two fresh processes.
+
 ## Public by default
 
 This is an independent, public MIT project. Everything in a commit, issue, example, log, benchmark, and CI artifact must be suitable for public release.
@@ -13,6 +15,7 @@ This is an independent, public MIT project. Everything in a commit, issue, examp
 
 ## Design for short feedback loops
 
+- Give each public concept one name across code, CLI, documentation, and tests. Document units, ownership, and rejection behavior with `///` at the declaration so agents can query the compiled API. Keep tests in sibling `*_tests.blood` files. Use shell only to invoke tools and compare artifacts.
 - Use Blood for the engine, tests, and examples. Model state with typed values. Make failure explicit and validate input at the boundary. Prefer a small public API and a runnable example to an abstraction with only a hypothetical use.
 - Keep simulation independent of wall time, files, threads, sockets, and graphics. Supply ticks, seeded randomness, and ordered inputs explicitly. Preserve stable IDs, repeatable iteration, and deterministic replay. Keep mutable state under one owner.
 - Give agents a way to discover inputs, run without a display, inspect a tick, and reproduce failures. Make JSON output stable and bounded. Errors should identify the input and location. Return a failing exit status for rejected inputs. Keep diagnostics separate from machine output.

@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mkdir -p target
+blood --version
+blood test --release
+blood test example/counters_tests.blood --release --seeds 64
+blood check
+blood --json lint >target/lint.json
+if ! jq -e '.count == 0' target/lint.json >/dev/null; then
+    cat target/lint.json >&2
+    exit 1
+fi
+blood build example.main --release -o target/example
+target/example --seed 42 --tick 12 >target/replay.json
+target/example --seed 42 --tick 12 >target/repeat.json
+cmp target/replay.json target/repeat.json
+jq -e '. == {"seed":42,"tick":12,"counters":[39,29]}' target/replay.json >/dev/null
+if target/example --tick broken >target/rejected.out 2>target/rejected.err; then
+    echo "Invalid tick was accepted" >&2
+    exit 1
+else
+    test "$?" -eq 2
+fi
+test ! -s target/rejected.out
+grep -q -- '--tick' target/rejected.err
+cat target/replay.json
+printf 'Example size in bytes: %s\n' "$(wc -c <target/example | tr -d ' ')"
