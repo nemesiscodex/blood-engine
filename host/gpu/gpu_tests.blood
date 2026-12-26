@@ -1,0 +1,28 @@
+namespace gpu
+
+test "a closed session rejects updates and frames and has no input" {
+    provide { Gpu } {
+        Gpu.close()
+        let p = Vertex { x: 0.0, y: 0.0, z: 0.0, r: 1.0, g: 0.0, b: 0.0 }
+        assert !Gpu.update([p, p, p])
+        let rgb = std.bytes.Bytes.new()
+        assert !Gpu.frame(true, mut rgb.slice_mut(0, 0))
+        assert Gpu.poll() == 0 && Gpu.keys() == 0 && Gpu.pressed() == 0
+    }
+}
+
+test "invalid triangle counts and target byte sizes fail before device creation" {
+    provide { Gpu } {
+        let p = Vertex { x: 0.0, y: 0.0, z: 0.0, r: 1.0, g: 0.0, b: 0.0 }
+        let target = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        assert !Gpu.open([], target, false)
+        assert !Gpu.open([p, p], target, false)
+        assert !Gpu.reserve(2, target, false)
+        assert !Gpu.reserve(std.u32.MAX.to_u64() / 24 + 1, target, false)
+        assert !Gpu.reserve(std.u64.MAX, target, false)
+        target.width = 0
+        assert !Gpu.open([p, p, p], target, false)
+        target.width = std.u32.MAX
+        assert !Gpu.open([p, p, p], target, false)
+    }
+}

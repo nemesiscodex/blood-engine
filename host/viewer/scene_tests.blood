@@ -14,7 +14,7 @@ test "both solids fit the view and have flat colored facets" {
     }
 }
 
-priv fn same_position(a: Vertex, b: Vertex) -> bool {
+priv fn same_position(a: gpu.Vertex, b: gpu.Vertex) -> bool {
     a.x == b.x && a.y == b.y && a.z == b.z
 }
 

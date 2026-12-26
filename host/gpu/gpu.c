@@ -13,9 +13,10 @@ static struct {
     Target target;
     SDL_GPUTexture *color, *depth;
     SDL_GPUBuffer *vertices;
-    Uint32 count;
+    Uint32 capacity, count;
+    Uint32 keys, pressed;
     SDL_GPUGraphicsPipeline *pipeline[2];
-    SDL_GPUTransferBuffer *download;
+    SDL_GPUTransferBuffer *upload, *download;
 } gpu;
 
 void gpu_close(void) {
@@ -23,6 +24,7 @@ void gpu_close(void) {
     SDL_GPUDevice *dev = gpu.device;
     if (gpu.claimed) SDL_ReleaseWindowFromGPUDevice(dev, gpu.window);
     if (gpu.window) SDL_DestroyWindow(gpu.window);
+    if (gpu.upload) SDL_ReleaseGPUTransferBuffer(dev, gpu.upload);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
@@ -95,48 +97,49 @@ static bool pipelines(void) {
     return gpu.pipeline[1] != NULL;
 }
 
-static bool upload(const Vertex *vertices) {
-    Uint32 bytes = gpu.count * sizeof(Vertex);
-    gpu.vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
-        .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
-    });
-    if (!gpu.vertices) return false;
-    SDL_GPUTransferBuffer *src = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
-        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes,
-    });
-    if (!src) return false;
-    bool ok = false;
-    void *p = SDL_MapGPUTransferBuffer(gpu.device, src, false);
-    if (p) {
-        SDL_memcpy(p, vertices, bytes);
-        SDL_UnmapGPUTransferBuffer(gpu.device, src);
-        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
-        if (cmd) {
-            SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
-            SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = src },
-                &(SDL_GPUBufferRegion){ .buffer = gpu.vertices, .size = bytes }, false);
-            SDL_EndGPUCopyPass(pass);
-            ok = SDL_SubmitGPUCommandBuffer(cmd);
-        }
-    }
-    SDL_ReleaseGPUTransferBuffer(gpu.device, src);
-    return ok;
-}
-
 static bool error(const char *where) {
     fprintf(stderr, "GPU %s: %s\n", where, SDL_GetError());
     return false;
 }
 
-bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool window) {
+bool gpu_update(const Vertex *vertices, size_t count) {
+    if (!gpu.device || !vertices || !count || count % 3 || count > gpu.capacity)
+        return SDL_SetError("invalid GPU session or vertex list");
+    Uint32 bytes = (Uint32)(count * sizeof(Vertex));
+    // Both buffers can still be in use by an earlier submission. Cycle both
+    // and draw only the freshly written prefix of the new backing storage.
+    void *p = SDL_MapGPUTransferBuffer(gpu.device, gpu.upload, true);
+    if (!p) return error("map upload");
+    SDL_memcpy(p, vertices, bytes);
+    SDL_UnmapGPUTransferBuffer(gpu.device, gpu.upload);
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    if (!cmd) return error("upload command buffer");
+    SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
+    SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = gpu.upload },
+        &(SDL_GPUBufferRegion){ .buffer = gpu.vertices, .size = bytes }, true);
+    SDL_EndGPUCopyPass(pass);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) {
+        gpu.count = 0;
+        return error("upload");
+    }
+    gpu.count = (Uint32)count;
+    return true;
+}
+
+bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
+    if (gpu.device || !target || capacity < 3 || capacity > UINT32_MAX / sizeof(Vertex))
+        return SDL_SetError("invalid GPU session or capacity");
     Uint32 w = target->width, h = target->height;
-    if (gpu.device || !count || count % 3 || count > UINT32_MAX / sizeof(Vertex) ||
-        !w || !h || w > UINT32_MAX / 4 / h)
-        return SDL_SetError("invalid GPU session, triangle count or dimensions");
+    if (!w || !h || w > UINT32_MAX / 4 / h)
+        return SDL_SetError("invalid GPU target dimensions");
 #ifdef SDL_PLATFORM_LINUX
     if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
-    if (!SDL_Init(SDL_INIT_VIDEO)) return error("init");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        error("init");
+        SDL_Quit();
+        return false;
+    }
 #ifdef SDL_PLATFORM_MACOS
     SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_MSL;
 #else
@@ -149,7 +152,7 @@ bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool w
         return false;
     }
     gpu.target = *target;
-    gpu.count = (Uint32)count;
+    gpu.capacity = (Uint32)capacity;
     if (window) {
         gpu.window = SDL_CreateWindow("Blood Engine", w, h, 0);
         if (!gpu.window || !SDL_ClaimWindowForGPUDevice(gpu.device, gpu.window)) goto fail;
@@ -169,7 +172,16 @@ bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool w
     texture.format = DEPTH;
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
-    if (!gpu.depth || !pipelines() || !upload(vertices)) goto fail;
+    if (!gpu.depth || !pipelines()) goto fail;
+    Uint32 bytes = (Uint32)(capacity * sizeof(Vertex));
+    gpu.vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
+        .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
+    });
+    if (!gpu.vertices) goto fail;
+    gpu.upload = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes,
+    });
+    if (!gpu.upload) goto fail;
     return true;
 fail:
     error("open");
@@ -177,17 +189,47 @@ fail:
     return false;
 }
 
-// Drain the queue, coalescing an even number of Space presses into no change.
+bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool window) {
+    if (!vertices || count % 3) return SDL_SetError("invalid vertex list");
+    if (!gpu_reserve(count, target, window)) return false;
+    if (gpu_update(vertices, count)) return true;
+    gpu_close();
+    return false;
+}
+
+// Physical keys in gpu.blood mask order. Either Shift sets the same bit.
+static const struct { SDL_Scancode code; Uint32 mask; } keys[] = {
+    { SDL_SCANCODE_LEFT, 1 }, { SDL_SCANCODE_RIGHT, 2 },
+    { SDL_SCANCODE_UP, 4 }, { SDL_SCANCODE_DOWN, 8 },
+    { SDL_SCANCODE_W, 16 }, { SDL_SCANCODE_A, 32 },
+    { SDL_SCANCODE_S, 64 }, { SDL_SCANCODE_D, 128 },
+    { SDL_SCANCODE_SPACE, 256 }, { SDL_SCANCODE_ESCAPE, 512 },
+    { SDL_SCANCODE_RETURN, 1024 }, { SDL_SCANCODE_LSHIFT, 2048 },
+    { SDL_SCANCODE_RSHIFT, 2048 }, { SDL_SCANCODE_R, 4096 },
+    { SDL_SCANCODE_F, 8192 }, { SDL_SCANCODE_C, 16384 }, { SDL_SCANCODE_E, 32768 },
+};
+
+Uint32 gpu_keys(void) { return gpu.keys; }
+Uint32 gpu_pressed(void) { return gpu.pressed; }
+
 Uint8 gpu_poll(void) {
+    if (!gpu.window) return 0;
+    gpu.pressed = 0;
     SDL_Event e;
-    bool toggle = false;
+    bool close = false, toggle = false;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return 1;
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) close = true;
         if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat) continue;
-        if (e.key.key == SDLK_ESCAPE) return 1;
+        for (size_t i = 0; i < SDL_arraysize(keys); ++i)
+            if (keys[i].code == e.key.scancode) gpu.pressed |= keys[i].mask;
+        if (e.key.key == SDLK_ESCAPE) close = true;
         if (e.key.key == SDLK_SPACE) toggle = !toggle;
     }
-    return toggle ? 2 : 0;
+    const bool *held = SDL_GetKeyboardState(NULL);
+    gpu.keys = 0;
+    for (size_t i = 0; i < SDL_arraysize(keys); ++i)
+        if (held[keys[i].code]) gpu.keys |= keys[i].mask;
+    return close ? 1 : toggle ? 2 : 0;
 }
 
 static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
@@ -211,7 +253,7 @@ static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
 
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     Target t = gpu.target;
-    if (!gpu.device || len != (gpu.window ? 0 : t.width * t.height * 3))
+    if (!gpu.count || (len && !rgb) || len != (gpu.window ? 0 : t.width * t.height * 3))
         return SDL_SetError("invalid GPU session or RGB buffer size");
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("command buffer");

@@ -1,0 +1,48 @@
+namespace probe
+
+priv fn vertex(x: f32, y: f32, r: f32, g: f32) -> gpu.Vertex {
+    gpu.Vertex { x, y, z: 0.5, r, g, b: 0.0 }
+}
+
+// Both triangles cover the pixel. Without depth, the last triangle wins.
+priv fn pixel(r: u8, g: u8) needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(3, 0)
+    assert gpu.Gpu.frame(false, mut rgb.items.slice_mut(0, 3))
+    assert rgb[0] == r && rgb[1] == g && rgb[2] == 0
+}
+
+pub fn main() {
+    provide { gpu.Gpu } {
+        let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        let triangles = [
+            vertex(-1.0, -1.0, 1.0, 1.0), vertex(1.0, -1.0, 1.0, 1.0), vertex(0.0, 1.0, 1.0, 1.0),
+            vertex(-1.0, -1.0, 0.0, 1.0), vertex(1.0, -1.0, 0.0, 1.0), vertex(0.0, 1.0, 0.0, 1.0),
+        ]
+        let red = [
+            vertex(-1.0, -1.0, 1.0, 0.0), vertex(1.0, -1.0, 1.0, 0.0), vertex(0.0, 1.0, 1.0, 0.0),
+        ]
+        assert gpu.Gpu.open(triangles, target, false)
+        assert !gpu.Gpu.open(red, target, false)
+        let wrong = Vec.filled<u8>(4, 0)
+        assert !gpu.Gpu.frame(false, mut wrong.items.slice_mut(0, 2))
+        assert !gpu.Gpu.frame(false, mut wrong.items.slice_mut(0, 4))
+        pixel(0, 255)
+        assert gpu.Gpu.update(red)
+        assert !gpu.Gpu.update([])
+        assert !gpu.Gpu.update(triangles[0..2])
+        assert !gpu.Gpu.update(Vec.filled<gpu.Vertex>(9, red[0]))
+        pixel(255, 0)
+        assert gpu.Gpu.update(triangles)
+        assert gpu.Gpu.update(red)
+        assert gpu.Gpu.update(triangles)
+        pixel(0, 255)
+        gpu.Gpu.close()
+        assert !gpu.Gpu.update(red)
+        assert gpu.Gpu.reserve(4, target, false)
+        defer gpu.Gpu.close()
+        assert !gpu.Gpu.update(triangles)
+        assert !gpu.Gpu.frame(false, mut wrong.items.slice_mut(0, 3))
+        assert gpu.Gpu.update(red)
+        pixel(255, 0)
+    }
+}

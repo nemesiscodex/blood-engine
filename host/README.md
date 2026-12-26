@@ -1,9 +1,11 @@
 # Optional SDL3 host
 
-This standalone Blood 0.0.23 workspace renders two closed, faceted solids.
-The engine workspace has no graphics dependency. Blood builds the mesh, shades
-the faces, projects each vertex with an oblique orthographic camera and handles
-input. C owns SDL events, GPU resources, presentation and pixel readback.
+This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood),
+a [viewer](viewer/main.blood) and an [offscreen upload probe](probe/main.blood).
+The engine workspace has no graphics dependency. The viewer builds two closed,
+faceted solids, shades the faces, projects each vertex with an oblique orthographic
+camera and handles input in Blood. C owns SDL events, GPU resources, presentation
+and pixel readback.
 
 ## Build and run
 
@@ -12,7 +14,9 @@ Linux needs a Vulkan device and shaderc's `glslc` (Apache-2.0) to compile GLSL
 into SPIR-V. macOS uses Metal and compiles the MSL source at runtime.
 The host ships neither dependency. Windows is unverified.
 
-Run `./host/check` with jq installed for the automated offscreen check. For a manual run from the repository root, use these commands.
+Run `./host/check` with jq installed. It checks both depth modes and runs the
+probe, which reads back a pixel after replacing triangles in one session.
+For a manual run from the repository root, use these commands.
 
 ```sh
 cd host
@@ -47,18 +51,66 @@ od -An -tu1 -j 923055 -N3 target/on.ppm
 od -An -tu1 -j 923055 -N3 target/off.ppm
 ```
 
-## Supply another static scene
+## Use gpu in another Blood app
 
-Use `viewer.Gpu` from the main thread with one open session at a time.
+Add a direct dependency to your package. Replace `REVISION` with the full
+commit ID of the version you reviewed. The package uses native SDL3 code.
 
-- `open(vertices, target, window)` uploads a nonempty triangle list once.
-  Each `Vertex` contains six f32 values. X and Y range from −1 to 1 with Y up,
+```blood
+deps: [Dep {
+    name: "gpu"
+    source: .Git {
+        url: "https://github.com/nemesiscodex/blood-engine.git"
+        rev: "REVISION"
+        path: "host/gpu"
+    }
+    allow_ffi: true
+}]
+```
+
+Run these commands in the app workspace. Change `app.main` to your entry
+point. The script takes the fetched package directory and the directory
+where you build the executable. Run it with `sh` because fetched files can
+lack execute permissions.
+
+```sh
+blood pkg lock
+blood pkg fetch
+src=$(blood --json pkg info gpu | jq -er .cache_path)
+sh "$src/shaders.sh" "$src" target
+blood build app.main --release -o target/app
+```
+
+Use `provide { gpu.Gpu }` in `main`. Keep one session on the main thread.
+Call `defer gpu.Gpu.close()` after a successful `open` or `reserve`.
+The host owns SDL for the session. It copies the vertices before returning.
+
+- `open(vertices, target, window)` uploads a nonempty triangle list.
+  Each `gpu.Vertex` contains six f32 values. X and Y range from −1 to 1 with Y up,
   Z runs from 0 (near) to 1 (far), and RGB ranges from 0 to 1. Counterclockwise
-  faces are visible. `Target` sets pixel dimensions and background RGB.
+  faces are visible. `gpu.Target` sets pixel dimensions and background RGB.
+- `reserve(capacity, target, window)` opens without uploading. Capacity counts
+  vertices. Reserve at least 3. The buffer size in bytes, `capacity * 24`,
+  must fit in a u32. Call `update` before the first frame.
+- `update(vertices)` replaces the list in reusable buffers. Empty lists,
+  partial triangles and lists longer than the initial vertex count or reserved
+  capacity return false and leave the previous list intact.
+- `frame(depth, mut rgb)` draws the latest list. Pass an empty slice for a
+  window or exactly `width * height * 3` bytes for top-to-bottom packed RGB
+  readback. Only readback waits for a GPU fence. Check each boolean result
+  and stop on a device error.
+
+## Read keyboard input and elapsed time
+
+Call `gpu.Gpu.poll()` once per frame before reading either mask.
+
 - `poll()` drains window events and returns 0 for no change, 1 for close or
   Escape, or 2 for an odd number of Space presses. Key repeats are ignored.
-- `frame(depth, mut rgb)` draws with the selected pipeline. Pass an empty
-  slice for the window or exactly `width * height * 3` bytes for top-to-bottom
-  packed RGB readback. Only readback waits for a GPU fence.
-- Check the boolean results of `open` and `frame`. After a successful open,
-  use `defer Gpu.close()` to release the session on every exit.
+- `(gpu.Gpu.keys() & gpu.KEY_LEFT) != 0` tests whether Left is held.
+- `(gpu.Gpu.pressed() & gpu.KEY_F) != 0` catches a press even if the user
+  released F before the poll. The next poll replaces both masks.
+
+The `gpu.KEY_*` constants use physical positions on a US keyboard. They cover
+the arrows, W, A, S, D, R, F, C, E, Space, Escape, Enter and either Shift.
+For monotonic nanoseconds, use `std.sys.Clock.now()` inside
+`provide { std.sys.Host, gpu.Gpu }`.
