@@ -98,10 +98,15 @@ The GPU host initializes SDL video for the session. It copies the vertices befor
 - `update(vertices)` replaces the list in reusable buffers. Empty lists,
   partial triangles and lists longer than the initial vertex count or reserved
   capacity return false and leave the previous list intact.
-- `frame(depth, mut rgb)` draws the latest list. Pass an empty slice for a
-  window or exactly `width * height * 3` bytes for top-to-bottom packed RGB
-  readback. Only readback waits for a GPU fence. Check each boolean result
-  and stop on a device error.
+- `frame(depth, mut rgb)` draws the latest list. In a window, pass an empty
+  slice to present or exactly `width * height * 3` bytes to present and capture
+  the same frame. Offscreen draws always require that buffer. Readback waits
+  for a GPU fence and returns top-to-bottom RGB24 at the target resolution.
+  Check each result and stop on a device error.
+
+Run `./host/target/probe --window` after `./host/check` in a desktop session to
+compare captured pixels with offscreen pixels. See [Record gameplay](RECORD.md)
+to stream those frames and game sound to an MP4.
 
 ## Read keyboard input and elapsed time
 

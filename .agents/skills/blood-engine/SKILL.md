@@ -40,6 +40,15 @@ target/example --verify <target/baseline.json
 
 Keep the baseline unchanged and verify it with the candidate binary. A mismatch prints one JSON diagnostic on stderr. `expected` comes from the recording, `actual` from replay. A missing observation has a null value. Check the first difference even when the final totals match.
 
+## Record a visual change
+
+Use [the recording guide](../../../host/RECORD.md) and the consuming game's
+record command. Keep all game captures in that project's ignored output folder.
+For repeatable comparisons use the same script, seed, camera, tick rate and
+resolution. Check the decoded picture and sound at the first changed tick.
+Report total wall time through the final MP4, plus any first build separately.
+Use `./host/record-check` for public tests with synthetic frames and sound.
+
 ## Prove the fix
 
 Run `blood test engine/timeline_tests.blood` for ordering or `blood test engine/time_tests.blood` for deadlines. Exercise the rejected case as well as the successful case. For a hot path, keep allocation budgets on a private test wrapper with setup outside the measured call.

@@ -36,6 +36,13 @@ Pass binary glTF bytes to `engine.decode_glb`. The [decoder](engine/glb.blood) a
 
 Run `./host/check` to render a depth test offscreen with Metal on macOS or Vulkan on Linux. Run `./host/target/viewer` to see it in a window. Space toggles depth and Escape exits. See [the host guide](host/README.md) for SDL3 and shader requirements. The core checks need neither SDL nor a GPU.
 
+## Record gameplay
+
+Stream frames and game sound to the [optional MP4 recorder](host/RECORD.md).
+Record while playing or render a fixed-tick replay without waiting for the wall clock.
+Run `./host/record-check` with Python 3, FFmpeg and ffprobe to test the full
+encode and decode path. Games that never record need none of those tools.
+
 ## Use the library
 
 The [engine package](engine/package.blood) needs no host capabilities. An application creates one timeline with a fixed number of players and supplies one ordered batch per tick. After the entire batch passes validation, the application applies its actions in order. A rejected batch advances neither time nor sequence counters.
