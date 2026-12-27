@@ -1,8 +1,9 @@
 # Optional SDL3 host
 
 This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood),
-a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood) and an
-[instancing example](instances/main.blood).
+a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
+[instancing example](instances/main.blood) and a
+[scene switching example](scenes/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -86,7 +87,7 @@ blood build app.main --release -o target/app
 ```
 
 Use `provide { gpu.Gpu }` in `main`. Keep one session on the main thread.
-Call `defer gpu.Gpu.close()` after a successful `open` or `reserve`.
+Call `defer gpu.Gpu.close()` after the first successful `open`, `reserve` or `surface`.
 The GPU host initializes SDL video for the session. It copies the vertices before returning.
 
 - `open(vertices, target, window)` uploads a nonempty triangle list.
@@ -112,8 +113,75 @@ If creation fails, `frame` returns false before acquiring a command buffer.
 The selection stays intact and a retry reuses any completed pipelines.
 
 Run `./host/target/probe --window` after `./host/check` in a desktop session to
-compare captured pixels with offscreen pixels. See [Record gameplay](RECORD.md)
+compare captured pixels with offscreen pixels and to reload a window's scene. See [Record gameplay](RECORD.md)
 to stream those frames and game sound to an MP4.
+
+## Replace the scene without closing the window
+
+A scene is everything `open`, `reserve`, `surface` or `surface_no_cull` creates,
+plus what you upload into it. `close` destroys the window with the scene, which
+leaves the screen empty for seconds. Call `unload` instead, then load the next
+scene with any of those four calls. The new scene may differ in every way:
+target size and options, textures, capacities, culling and solid or surface.
+
+```blood
+let none = std.bytes.Bytes.new()
+assert gpu.Gpu.unload()
+let one = gpu.ImageSize { width: 1, height: 1 }
+let bar = gpu.Rect { x: 120, y: 560, width: 240, height: 12 }
+assert gpu.Gpu.loading_paint(bar, one, [255, 255, 255, 255])
+assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+if gpu.Gpu.poll_input() == 1 { return }
+// Read and decode files here. Then load, and repeat the three calls between steps.
+if !gpu.Gpu.surface(capacity, target, true, size, pattern, size, tint) {
+    // The window and loading picture stay. Load something else or close.
+    std.sys.Stdio.eprintln(gpu.error_text())
+}
+```
+
+**What survives.** The window keeps its size, position, focus, fullscreen state
+and relative mouse mode. Queued events stay queued, and the last poll's masks
+and motion stay readable. A new target size does not resize the window. Frames
+scale to fill it. An offscreen session works the same way. Pass the same
+`window` value as before, because a session cannot gain or lose its window.
+
+**GPU memory.** `unload` releases the whole scene, including the overlay atlas,
+and waits for the GPU before it returns. The old and new scenes never need to
+fit together. Only the loading picture stays, at four bytes per pixel.
+
+**The loading picture.** It starts as the last frame that `frame` drew, at the
+old target size. A scene that never drew one keeps the earlier picture, or
+starts with its background color.
+
+- `loading_paint` copies an RGBA8 image into a rectangle of the picture, scaled.
+  Pixels replace what is there, without alpha blending. A full rectangle makes
+  a still picture or plain background. A 1x1 image makes a progress line.
+- `loading_frame` presents it and pumps events. Pass `width * height * 3` bytes
+  to capture it, which offscreen sessions must do.
+- Both work until the next scene draws its first frame, so also between
+  `surface` and `upload` or `meshes`. They need no shaders.
+
+**While loading.** Call `loading_frame` and `poll_input` (or `poll`) between
+steps. A close request reaches that poll. One call that runs for several seconds,
+such as a huge texture upload, can still make the desktop report the program as
+frozen. Call `atlas` again after loading if the new scene draws an overlay.
+
+**Failures.** A failed load after `unload` returns false and leaves the session
+unloaded. Read `gpu.error_text()`, then load again or call `close`. Shaders are
+read again from beside the executable, under the same names, so all scenes of
+one program share a shader set unless it replaces those files.
+
+See [the example](scenes/main.blood). It switches between two scenes ten times,
+each about 200 MB, and checks that GPU memory returns to the same level.
+
+```sh
+sh host/scenes/build.sh
+host/target/scenes/scenes
+host/target/scenes/scenes --offscreen
+```
+
+It reads GPU memory from `/proc/self/fdinfo`, which amdgpu provides. Where the
+driver reports nothing there, including macOS, it says so and skips that check.
 
 ## Read keyboard, mouse and elapsed time
 
