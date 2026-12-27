@@ -1,0 +1,93 @@
+namespace probe
+
+/// Queue SDL events for the open window. Return false unless exactly one window is open.
+priv extern service Events {
+    fn digit(digit: u32, repeat: bool) -> bool = "probe_push_digit"
+    fn wheel(x: f32, y: f32, flipped: bool) -> bool = "probe_push_wheel"
+}
+
+// Drain the queue once and expect exactly these presses. Nothing here is ever held.
+priv fn drained(expected: u32) needs { gpu.Gpu } {
+    assert gpu.Gpu.poll_input() == 0
+    assert gpu.Gpu.pressed() == expected && gpu.Gpu.pressed() == expected
+    assert gpu.Gpu.keys() == 0
+}
+
+// A press lasts for one poll.
+priv fn once(expected: u32) needs { gpu.Gpu } {
+    drained(expected)
+    drained(0)
+    drained(0)
+}
+
+priv fn wheel(y: f32, flipped: bool) needs { Events } {
+    assert Events.wheel(0.0, y, flipped)
+}
+
+// Headless on Linux: SDL_VIDEO_DRIVER=offscreen ./host/target/probe --input
+priv fn input_events() needs { gpu.Gpu, Events } {
+    let up = gpu.MOUSE_WHEEL_UP
+    let down = gpu.MOUSE_WHEEL_DOWN
+    let target = gpu.Target { width: 64, height: 64, r: 0.0, g: 0.0, b: 0.0 }
+    assert !Events.wheel(0.0, 1.0, false)
+    assert gpu.Gpu.reserve(3, target, true)
+    let _ = gpu.Gpu.poll_input()
+
+    let digits: [u32; 4] = [gpu.KEY_1, gpu.KEY_2, gpu.KEY_3, gpu.KEY_4]
+    for i in 0..4 {
+        let digit = i.to_u32() + 1
+        assert Events.digit(digit, false)
+        once(digits[i])
+        assert Events.digit(digit, true)
+        once(0)
+    }
+
+    wheel(1.0, false)
+    once(up)
+    wheel(-1.0, false)
+    once(down)
+    wheel(1.0, true)
+    once(down)
+    wheel(-1.0, true)
+    once(up)
+    assert Events.wheel(1.0, 0.0, false)
+    once(0)
+
+    // Several steps in one poll are one press per direction and leave nothing behind.
+    for _ in 0..3 { wheel(1.0, false) }
+    once(up)
+    wheel(5.0, false)
+    once(up)
+    wheel(1.0, false)
+    wheel(-1.0, false)
+    once(up | down)
+    // Steps in consecutive polls are separate presses.
+    wheel(1.0, false)
+    drained(up)
+    wheel(1.0, false)
+    once(up)
+
+    // Smooth scrolling presses once per whole step, across idle polls.
+    wheel(0.5, false)
+    once(0)
+    wheel(0.75, false)
+    once(up)
+    wheel(0.5, false)
+    once(0)
+    // The unfinished 0.75 up does not delay the step down.
+    wheel(-0.5, false)
+    once(0)
+    wheel(0.5, true)
+    once(down)
+
+    // poll reports the same press. Closing clears it and any unfinished step.
+    wheel(1.5, false)
+    assert gpu.Gpu.poll() == 0 && gpu.Gpu.pressed() == up
+    gpu.Gpu.close()
+    assert gpu.Gpu.pressed() == 0
+    assert gpu.Gpu.reserve(3, target, true)
+    defer gpu.Gpu.close()
+    let _ = gpu.Gpu.poll_input()
+    wheel(0.5, false)
+    once(0)
+}

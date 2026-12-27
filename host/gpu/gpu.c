@@ -35,6 +35,7 @@ static struct {
     Overlay overlay;
     Uint32 keys, pressed;
     float dx, dy;
+    float wheel; // Unspent fraction of a wheel step, positive away from the user.
     SDL_GPUShader *vs, *fs;
     // Indexed by premultiplied, effective back-face culling and depth test.
     SDL_GPUGraphicsPipeline *pipeline[2][2][2];
@@ -767,9 +768,12 @@ static const struct { SDL_Scancode code; Uint32 mask; } keys[] = {
     { SDL_SCANCODE_F, 8192 }, { SDL_SCANCODE_C, 16384 }, { SDL_SCANCODE_E, 32768 },
     { SDL_SCANCODE_Q, 65536 }, { SDL_SCANCODE_G, 524288 },
     { SDL_SCANCODE_J, 1048576 }, { SDL_SCANCODE_T, 2097152 }, { SDL_SCANCODE_P, 4194304 },
+    { SDL_SCANCODE_1, 8388608 }, { SDL_SCANCODE_2, 16777216 },
+    { SDL_SCANCODE_3, 33554432 }, { SDL_SCANCODE_4, 67108864 },
 };
 
 enum { MOUSE_PRIMARY = 131072, MOUSE_SECONDARY = 262144 };
+enum { MOUSE_WHEEL_UP = 134217728, MOUSE_WHEEL_DOWN = 268435456 };
 
 Uint32 gpu_keys(void) { return gpu.keys; }
 Uint32 gpu_pressed(void) { return gpu.pressed; }
@@ -807,6 +811,14 @@ static Uint8 poll_events(bool escape_closes) {
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
             if (e.button.button == SDL_BUTTON_LEFT) gpu.pressed |= MOUSE_PRIMARY;
             if (e.button.button == SDL_BUTTON_RIGHT) gpu.pressed |= MOUSE_SECONDARY;
+        }
+        if (e.type == SDL_EVENT_MOUSE_WHEEL) {
+            float y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+            if (gpu.wheel * y < 0) gpu.wheel = 0; // Reversing starts a new step.
+            gpu.wheel += y;
+            if (gpu.wheel >= 1) gpu.pressed |= MOUSE_WHEEL_UP;
+            if (gpu.wheel <= -1) gpu.pressed |= MOUSE_WHEEL_DOWN;
+            gpu.wheel = SDL_fmodf(gpu.wheel, 1);
         }
         if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat) continue;
         for (size_t i = 0; i < SDL_arraysize(keys); ++i)

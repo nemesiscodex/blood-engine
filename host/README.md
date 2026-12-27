@@ -129,10 +129,14 @@ reading the masks and mouse motion.
   released F before the poll. The next poll replaces both masks.
 - `gpu.MOUSE_PRIMARY` (left) and `gpu.MOUSE_SECONDARY` (right) work in both
   masks whether relative mode is on or off.
+- `(gpu.Gpu.pressed() & gpu.MOUSE_WHEEL_UP) != 0` catches a wheel step away from
+  the user. `gpu.MOUSE_WHEEL_DOWN` is the opposite step. Both ignore the
+  system's natural scrolling setting. A poll reports each direction at most
+  once, however many steps it drains. `keys()` never contains them.
 
 The `gpu.KEY_*` constants use physical positions on a US keyboard. They cover
-the arrows, W, A, S, D, Q, R, F, G, C, E, J, T, P, Space, Escape, Enter and
-either Shift.
+the arrows, W, A, S, D, Q, R, F, G, C, E, J, T, P, 1 to 4 on the main row,
+Space, Escape, Enter and either Shift.
 For monotonic nanoseconds, use `std.sys.Clock.now()` inside
 `provide { std.sys.Host, gpu.Gpu }`.
 
@@ -150,6 +154,8 @@ current mode preserves the sums.
 
 Run `./host/target/probe --window` from the repository root after `./host/check`
 to exercise mode changes and closing a window with relative mode enabled.
+Run `./host/target/probe --input` there to check digit and wheel events from
+SDL's queue. On Linux, `./host/check` runs it without a desktop.
 
 ## Smooth edges
 

@@ -2,4 +2,15 @@ Package {
     name: "probe"
     entry: "probe.main"
     deps: [Dep { name: "gpu", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["probe_push_digit", "probe_push_wheel"]
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+        common: Link {
+            c_sources: ["input.c"]
+            libs: ["SDL3"]
+        }
+    }
 }
