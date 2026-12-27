@@ -44,6 +44,19 @@ test "a closed session rejects updates and frames and has no input" {
     }
 }
 
+test "a closed session cannot unload or show a loading picture" {
+    provide { Gpu } {
+        Gpu.close()
+        assert !Gpu.unload()
+        assert !Gpu.loading_paint(Rect { x: 0, y: 0, width: 1, height: 1 }, ImageSize { width: 1, height: 1 },
+            [255, 255, 255, 255])
+        let rgb = std.bytes.Bytes.new()
+        rgb.resize(3, 0)
+        assert !Gpu.loading_frame(mut rgb.slice_mut(0, 3))
+        assert !Gpu.loading_frame(mut rgb.slice_mut(0, 0))
+    }
+}
+
 test "surface vertex capacity and layer dimensions must fit before opening" {
     provide { Gpu } {
         let t = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }

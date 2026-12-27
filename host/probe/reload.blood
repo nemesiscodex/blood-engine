@@ -1,0 +1,221 @@
+namespace probe
+
+/// Read and change the only open window. Every call fails unless exactly one is open.
+priv extern service Desk {
+    /// Fill eight values: id, x, y, width, height, fullscreen, relative mouse mode, focus.
+    fn window(mut state: [i32]) -> bool = "probe_window"
+    fn fullscreen(enabled: bool) -> bool = "probe_fullscreen"
+    fn close_request() -> bool = "probe_push_close"
+}
+
+priv fn red_triangle() -> [gpu.Vertex; 3] {
+    [vertex(-1.0, -1.0, 1.0, 0.0), vertex(3.0, -1.0, 1.0, 0.0), vertex(-1.0, 3.0, 1.0, 0.0)]
+}
+
+// Capture the scene's frame or the loading picture.
+priv fn shot(len: u64) -> Vec<u8> needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(len, 7)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, len))
+    rgb
+}
+
+priv fn held(len: u64) -> Vec<u8> needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(len, 7)
+    assert gpu.Gpu.loading_frame(mut rgb.items.slice_mut(0, len))
+    rgb
+}
+
+priv fn solid(rgb: [u8], r: u8, g: u8, b: u8) {
+    assert !rgb.is_empty()
+    for i in 0..rgb.len() / 3 { assert rgb[3 * i] == r && rgb[3 * i + 1] == g && rgb[3 * i + 2] == b }
+}
+
+priv fn rejects_scene_calls() needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(36, 0)
+    assert !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert !gpu.Gpu.update(red_triangle())
+    assert !gpu.Gpu.upload(Vec.filled<f32>(48, 0.0))
+    assert !gpu.Gpu.patch(0, Vec.filled<f32>(48, 0.0))
+    assert !gpu.Gpu.spans([])
+    assert !gpu.Gpu.casters([])
+    assert !gpu.Gpu.params(Vec.filled<f32>(32, 0.0))
+    assert !gpu.Gpu.meshes([], [], [], [], 1, 0)
+    assert !gpu.Gpu.instances([])
+    assert !gpu.Gpu.joints(0, Vec.filled<f32>(12, 0.0))
+    assert !gpu.Gpu.visible([])
+    assert !gpu.Gpu.overlay([])
+    assert !gpu.Gpu.atlas(gpu.ImageSize { width: 1, height: 1 }, [255, 255, 255, 255], 6)
+}
+
+priv fn paints() needs { gpu.Gpu } {
+    let one = gpu.ImageSize { width: 1, height: 1 }
+    let green: [u8; 4] = [0, 200, 0, 255]
+    let all = gpu.Rect { x: 0, y: 0, width: 4, height: 3 }
+    assert gpu.Gpu.loading_paint(all, one, [10, 20, 30, 255])
+    solid(held(36), 10, 20, 30)
+
+    // Alpha does not blend. A progress line covers two pixels of the middle row.
+    assert gpu.Gpu.loading_paint(gpu.Rect { x: 1, y: 1, width: 2, height: 1 }, one, [0, 200, 0, 0])
+    let pair: [u8; 8] = [200, 0, 0, 255, 0, 0, 200, 255]
+    assert gpu.Gpu.loading_paint(gpu.Rect { x: 2, y: 2, width: 2, height: 1 },
+        gpu.ImageSize { width: 2, height: 1 }, pair)
+    let expected: [u8; 36] = [
+        10,20,30,  10,20,30,  10,20,30,  10,20,30,
+        10,20,30,  0,200,0,   0,200,0,   10,20,30,
+        10,20,30,  10,20,30,  200,0,0,   0,0,200,
+    ]
+    assert std.bytes.eq(held(36), expected)
+
+    let outside: [gpu.Rect; 8] = [
+        gpu.Rect { x: 0, y: 0, width: 0, height: 1 }, gpu.Rect { x: 0, y: 0, width: 1, height: 0 },
+        gpu.Rect { x: 4, y: 0, width: 1, height: 1 }, gpu.Rect { x: 0, y: 3, width: 1, height: 1 },
+        gpu.Rect { x: 1, y: 0, width: 4, height: 1 }, gpu.Rect { x: 0, y: 1, width: 1, height: 3 },
+        gpu.Rect { x: std.u32.MAX, y: 0, width: 2, height: 1 }, gpu.Rect { x: 1, y: 0, width: std.u32.MAX, height: 1 },
+    ]
+    for area in outside { assert !gpu.Gpu.loading_paint(area, one, green) }
+    assert !gpu.Gpu.loading_paint(all, gpu.ImageSize { width: 0, height: 1 }, [])
+    assert !gpu.Gpu.loading_paint(all, gpu.ImageSize { width: 4097, height: 1 }, Vec.filled<u8>(4097 * 4, 0))
+    assert !gpu.Gpu.loading_paint(all, one, green[..3])
+    let wrong = Vec.filled<u8>(39, 0)
+    assert !gpu.Gpu.loading_frame(mut wrong.items.slice_mut(0, 35))
+    assert !gpu.Gpu.loading_frame(mut wrong.items.slice_mut(0, 39))
+    assert !gpu.Gpu.loading_frame(mut wrong.items.slice_mut(0, 0))
+    assert std.bytes.eq(held(36), expected)
+}
+
+// Each load after unload matches a session opened from nothing, byte for byte.
+priv fn reload_pixels() needs { gpu.Gpu } {
+    let small = gpu.Target { width: 4, height: 3, r: 0.0, g: 0.0, b: 1.0 }
+    let big = gpu.Target { width: 8, height: 8, r: 0.0, g: 1.0, b: 0.0, samples: 4 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    let tri: [f32; 48] = [
+        -1.0, -1.0, 0.0, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
+         1.0, -1.0, 0.0, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
+         0.0,  1.0, 0.0, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
+    ]
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = 1.0
+
+    assert gpu.Gpu.surface(3, big, false, size, white, size, white)
+    assert gpu.Gpu.upload(tri) && gpu.Gpu.params(params)
+    let fresh = shot(192)
+    gpu.Gpu.close()
+
+    assert gpu.Gpu.open(red_triangle(), small, false)
+    defer gpu.Gpu.close()
+    assert !gpu.Gpu.loading_paint(gpu.Rect { x: 0, y: 0, width: 1, height: 1 }, size, [255, 255, 255, 255])
+    let first = shot(36)
+    solid(first, 255, 0, 0)
+    assert gpu.Gpu.unload()
+    assert gpu.Gpu.unload()
+    rejects_scene_calls()
+    assert std.bytes.eq(held(36), first)
+    assert !gpu.Gpu.open(red_triangle(), small, true)
+    assert gpu.error_text().contains("window")
+    assert !gpu.Gpu.reserve(2, small, false)
+    paints()
+
+    // A load that fails after it starts allocating keeps the session and the picture.
+    let shadows = big
+    shadows.shadow_size = 1
+    assert !gpu.Gpu.surface(3, shadows, false, size, white, size, white)
+    assert gpu.error_text().contains("shadow")
+    rejects_scene_calls()
+    let painted = held(36)
+
+    assert gpu.Gpu.surface(3, big, false, size, white, size, white)
+    // The new scene has nothing to draw yet, so the loading picture stays usable.
+    let rgb = Vec.filled<u8>(192, 0)
+    assert !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 192))
+    assert std.bytes.eq(held(36), painted)
+    assert gpu.Gpu.upload(tri) && gpu.Gpu.params(params)
+    assert std.bytes.eq(held(36), painted)
+    assert std.bytes.eq(shot(192), fresh)
+    assert !gpu.Gpu.loading_frame(mut rgb.items.slice_mut(0, 36))
+    assert !gpu.Gpu.loading_paint(gpu.Rect { x: 0, y: 0, width: 1, height: 1 }, size, [255, 255, 255, 255])
+    assert !gpu.Gpu.surface(3, big, false, size, white, size, white)
+    assert !gpu.Gpu.open(red_triangle(), small, false)
+
+    assert gpu.Gpu.unload()
+    assert std.bytes.eq(held(192), fresh)
+    // A scene that never drew keeps the earlier picture.
+    assert gpu.Gpu.reserve(3, small, false)
+    assert gpu.Gpu.unload()
+    assert std.bytes.eq(held(192), fresh)
+    // A rejected vertex list in open also leaves the session unloaded.
+    assert !gpu.Gpu.open([red_triangle()[0], red_triangle()[1]], small, false)
+    assert std.bytes.eq(held(192), fresh)
+    assert gpu.Gpu.open(red_triangle(), small, false)
+    assert std.bytes.eq(shot(36), first)
+    assert gpu.Gpu.unload()
+    gpu.Gpu.close()
+    assert !gpu.Gpu.loading_frame(mut rgb.items.slice_mut(0, 36))
+
+    // Without any frame, the picture is the background color of that scene.
+    assert gpu.Gpu.reserve(3, small, false)
+    assert gpu.Gpu.unload()
+    solid(held(36), 0, 0, 255)
+}
+
+priv fn window_state() -> Vec<i32> needs { Desk } {
+    let state = Vec.filled<i32>(8, 0)
+    assert Desk.window(mut state.items.slice_mut(0, 8))
+    state
+}
+
+priv fn same_window(before: [i32]) needs { Desk } {
+    let now = window_state()
+    for i in 0..8 { assert now[i] == before[i] }
+}
+
+// Headless on Linux: SDL_VIDEO_DRIVER=offscreen ./host/target/probe --reload-window
+// The offscreen driver has no mouse, so only a desktop run can require relative mode.
+priv fn reload_window(desktop: bool) needs { gpu.Gpu, Events, Desk } {
+    let target = gpu.Target { width: 96, height: 64, r: 1.0, g: 0.0, b: 0.0 }
+    let larger = gpu.Target { width: 192, height: 160, r: 0.0, g: 0.0, b: 0.0 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    let none = std.bytes.Bytes.new()
+    assert gpu.Gpu.reserve(3, target, true)
+    defer gpu.Gpu.close()
+    assert gpu.Gpu.update(red_triangle())
+    assert gpu.Gpu.frame(true, mut none.slice_mut(0, 0))
+    assert Desk.fullscreen(true)
+    let relative = gpu.Gpu.relative(true)
+    assert relative || !desktop
+    let _ = gpu.Gpu.poll_input()
+    assert gpu.Gpu.frame(true, mut none.slice_mut(0, 0))
+    let before = window_state()
+    assert before[5] == 1 && (before[6] == 1) == relative
+    // Still queued while the scene changes.
+    assert Events.digit(1, false)
+
+    assert gpu.Gpu.unload()
+    same_window(before)
+    assert !gpu.Gpu.surface(3, larger, false, size, white, size, white)
+    assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+    assert gpu.Gpu.loading_paint(gpu.Rect { x: 0, y: 60, width: 48, height: 4 }, size, [255, 255, 255, 255])
+    assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+    let shadows = larger
+    shadows.shadow_size = 1
+    assert !gpu.Gpu.surface(3, shadows, true, size, white, size, white)
+    assert !gpu.error_text().is_empty()
+    same_window(before)
+    assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+    assert gpu.Gpu.surface(3, larger, true, size, white, size, white)
+    same_window(before)
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 0.0))
+    assert gpu.Gpu.frame(true, mut none.slice_mut(0, 0))
+
+    assert gpu.Gpu.poll_input() == 0
+    assert (gpu.Gpu.pressed() & gpu.KEY_1) != 0
+    same_window(before)
+
+    // A close request made while loading reaches the next poll.
+    assert gpu.Gpu.unload()
+    assert Desk.close_request()
+    assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+    assert gpu.Gpu.poll_input() == 1
+    same_window(before)
+}

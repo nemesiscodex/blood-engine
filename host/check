@@ -18,9 +18,11 @@ sh gpu/shaders.sh gpu target overlay
 probe_shader surface.vert target/surface.vert
 probe_shader surface.frag target/surface.frag
 target/probe
-# Push SDL events through a window on Linux's offscreen driver, so no desktop is needed.
+# Push SDL events through a window and reload its scene on Linux's offscreen driver,
+# so no desktop is needed.
 if [ "$(uname -s)" = Linux ]; then
     SDL_VIDEO_DRIVER=offscreen target/probe --input
+    SDL_VIDEO_DRIVER=offscreen target/probe --reload-window
 fi
 # Repeat both optional passes with the default, an odd and the largest uniform block.
 for vec4s in 8 9 16; do

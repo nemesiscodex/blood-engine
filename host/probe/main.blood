@@ -341,7 +341,13 @@ pub fn main() {
         ]
         let args = std.os.args()
         if args.len() == 1 && args[0] == "--window" {
+            // First, because window() ends offscreen and later windows would stay there.
+            provide { Events, Desk } { reload_window(true) }
             window(triangles)
+            return
+        }
+        if args.len() == 1 && args[0] == "--reload-window" {
+            provide { Events, Desk } { reload_window(false) }
             return
         }
         if args.len() == 1 && args[0] == "--input" {
@@ -404,6 +410,7 @@ pub fn main() {
         overlay_pixels(1, 0, 8)
         overlay_pixels(4, 0, 8)
         readback_sizes()
+        reload_pixels()
         reject_disabled_shadows()
         missing_shaders()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }

@@ -6,6 +6,7 @@ typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { float x, y, u, v, r, g, b, a; } OverlayVertex;
 typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post, shadow_size, uniform_vec4s, prefilter; } Target;
 typedef struct { Uint32 width, height; } ImageSize;
+typedef struct { Uint32 x, y, width, height; } Rect;
 typedef struct { Uint32 first, count, cull_back, premultiplied; } Span;
 typedef struct { Uint32 first, count, faces; } Caster;
 typedef struct { void *items; size_t count, capacity; } RangeList;
@@ -27,10 +28,18 @@ typedef struct {
 } Overlay;
 
 // One session on the main thread. No borrowed Blood storage survives a call.
-static struct {
+// release_scene lists the fields that outlive a scene. Everything else belongs to it.
+static struct Session {
     SDL_GPUDevice *device;
     SDL_Window *window;
     bool claimed;
+    bool kept;   // unload handed over this device and window. Only close releases them.
+    bool loaded; // The scene below is open.
+    bool drawn;  // color holds a frame of this scene.
+    // The loading picture: from unload until the next scene draws its first frame.
+    SDL_GPUTexture *picture;
+    SDL_GPUTransferBuffer *picture_download;
+    ImageSize picture_size;
     Target target;
     SDL_GPUTexture *color, *msaa[2], *depth;
     VertexBuffer mesh;
@@ -73,13 +82,16 @@ static void release_overlay(Overlay *overlay) {
     if (overlay->pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu.device, overlay->pipeline);
 }
 
-void gpu_close(void) {
-    if (!gpu.device) return;
+static void release_picture(void) {
+    if (gpu.picture) SDL_ReleaseGPUTexture(gpu.device, gpu.picture);
+    if (gpu.picture_download) SDL_ReleaseGPUTransferBuffer(gpu.device, gpu.picture_download);
+    gpu.picture = NULL;
+    gpu.picture_download = NULL;
+}
+
+// Release the scene. Keep the device, the window, input state and the loading picture.
+static void release_scene(void) {
     SDL_GPUDevice *dev = gpu.device;
-    if (gpu.window && SDL_GetWindowRelativeMouseMode(gpu.window))
-        SDL_SetWindowRelativeMouseMode(gpu.window, false);
-    if (gpu.claimed) SDL_ReleaseWindowFromGPUDevice(dev, gpu.window);
-    if (gpu.window) SDL_DestroyWindow(gpu.window);
     release_overlay(&gpu.overlay);
     release_vertices(&gpu.mesh);
     instances_close(&gpu.instances, dev);
@@ -112,10 +124,27 @@ void gpu_close(void) {
         if (gpu.vs[input]) SDL_ReleaseGPUShader(dev, gpu.vs[input]);
     }
     if (gpu.fs) SDL_ReleaseGPUShader(dev, gpu.fs);
-    SDL_DestroyGPUDevice(dev);
+    gpu = (struct Session){
+        .device = dev, .window = gpu.window, .claimed = gpu.claimed, .kept = gpu.kept,
+        .picture = gpu.picture, .picture_download = gpu.picture_download, .picture_size = gpu.picture_size,
+        .keys = gpu.keys, .pressed = gpu.pressed, .dx = gpu.dx, .dy = gpu.dy, .wheel = gpu.wheel,
+    };
+}
+
+void gpu_close(void) {
+    if (!gpu.device) return;
+    if (gpu.window && SDL_GetWindowRelativeMouseMode(gpu.window))
+        SDL_SetWindowRelativeMouseMode(gpu.window, false);
+    if (gpu.claimed) SDL_ReleaseWindowFromGPUDevice(gpu.device, gpu.window);
+    if (gpu.window) SDL_DestroyWindow(gpu.window);
+    release_scene();
+    release_picture();
+    SDL_DestroyGPUDevice(gpu.device);
     SDL_zero(gpu);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
+
+static void discard(void);
 
 // Load NAME.vert or NAME.frag from beside the executable. Solid Metal shaders share one file.
 static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 uniforms, Uint32 samplers,
@@ -444,7 +473,7 @@ static bool replace_vertices(VertexBuffer *buffer, const void *vertices, size_t 
 }
 
 static bool upload(const void *vertices, size_t count, bool surface) {
-    if (!gpu.device || gpu.surface != surface || !count)
+    if (!gpu.loaded || gpu.surface != surface || !count)
         return SDL_SetError("invalid GPU session or vertex list");
     if (!replace_vertices(&gpu.mesh, vertices, count, vertex_size(surface))) return false;
     gpu.use_spans = false;
@@ -615,8 +644,10 @@ static bool ensure_download(void) {
 
 static bool reserve(Uint64 capacity, const Target *target, bool window, bool surface, SDL_GPUCullMode cull) {
     Uint32 stride = vertex_size(surface);
-    if (gpu.device || !target || capacity < 3 || capacity > UINT32_MAX / stride)
+    if (gpu.loaded || !target || capacity < 3 || capacity > UINT32_MAX / stride)
         return SDL_SetError("invalid GPU session or capacity");
+    if (gpu.device && window != (gpu.window != NULL))
+        return SDL_SetError("the unloaded session %s a window", gpu.window ? "has" : "has no");
     Uint32 w = target->width, h = target->height;
     if (!w || !h || w > UINT32_MAX / 4 / h)
         return SDL_SetError("invalid GPU target dimensions");
@@ -632,23 +663,25 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         (target->uniform_vec4s != MIN_UNIFORM_VEC4S && !surface))
         return SDL_SetError("GPU target uniform_vec4s must be 8, or 8 to 16 for a surface session");
     SDL_GPUSampleCount samples = sample_count(target);
-#ifdef SDL_PLATFORM_LINUX
-    if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
-#endif
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        error("init");
-        return false;
-    }
-#ifdef SDL_PLATFORM_MACOS
-    SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_MSL;
-#else
-    SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_SPIRV;
-#endif
-    gpu.device = SDL_CreateGPUDevice(format, false, NULL);
     if (!gpu.device) {
-        error("device");
-        SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        return false;
+#ifdef SDL_PLATFORM_LINUX
+        if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+#endif
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            error("init");
+            return false;
+        }
+#ifdef SDL_PLATFORM_MACOS
+        SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_MSL;
+#else
+        SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_SPIRV;
+#endif
+        gpu.device = SDL_CreateGPUDevice(format, false, NULL);
+        if (!gpu.device) {
+            error("device");
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return false;
+        }
     }
     gpu.target = *target;
     gpu.surface = surface;
@@ -664,11 +697,12 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         SDL_SetError("GPU does not support 4x MSAA for color and depth");
         goto fail;
     }
-    if (window) {
+    // A window from an earlier scene keeps its size. Frames scale to fill it.
+    if (window && !gpu.window) {
         gpu.window = SDL_CreateWindow("Blood Engine", w, h, 0);
         if (!gpu.window || !SDL_ClaimWindowForGPUDevice(gpu.device, gpu.window)) goto fail;
         gpu.claimed = true;
-    } else if (!ensure_download()) goto fail;
+    } else if (!window && !ensure_download()) goto fail;
     SDL_GPUTextureCreateInfo texture = {
         .width = w, .height = h, .layer_count_or_depth = 1, .num_levels = 1,
         .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
@@ -699,10 +733,11 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.depth || !open_shaders(cull)) goto fail;
     if (!reserve_vertices(&gpu.mesh, (Uint32)capacity, stride)) goto fail;
+    gpu.loaded = true;
     return true;
 fail:
     error("open");
-    gpu_close();
+    discard();
     return false;
 }
 
@@ -773,7 +808,7 @@ static bool surface(Uint64 capacity, const Target *target, bool window, SDL_GPUC
 fail:
     error("surface");
     if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
-    gpu_close();
+    discard();
     return false;
 }
 
@@ -836,7 +871,7 @@ bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool w
     if (!vertices || count % 3) return SDL_SetError("invalid vertex list");
     if (!gpu_reserve(count, target, window)) return false;
     if (gpu_update(vertices, count)) return true;
-    gpu_close();
+    discard();
     return false;
 }
 
@@ -933,19 +968,20 @@ static Uint8 poll_events(bool escape_closes) {
 Uint8 gpu_poll(void) { return poll_events(true); }
 Uint8 gpu_poll_input(void) { return poll_events(false); }
 
-static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
-    Uint32 w = gpu.target.width, h = gpu.target.height;
+// Submit cmd, wait for it and copy the w by h RGBA8 image out as RGB24.
+static bool readback(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *image, SDL_GPUTransferBuffer *download,
+                     Uint32 w, Uint32 h, Uint8 *rgb) {
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
     SDL_DownloadFromGPUTexture(copy,
-        &(SDL_GPUTextureRegion){ .texture = gpu.color, .w = w, .h = h, .d = 1 },
-        &(SDL_GPUTextureTransferInfo){ .transfer_buffer = gpu.download });
+        &(SDL_GPUTextureRegion){ .texture = image, .w = w, .h = h, .d = 1 },
+        &(SDL_GPUTextureTransferInfo){ .transfer_buffer = download });
     SDL_EndGPUCopyPass(copy);
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     if (!fence) return error("submit");
     bool done = SDL_WaitForGPUFences(gpu.device, true, &fence, 1);
     SDL_ReleaseGPUFence(gpu.device, fence);
     if (!done) return error("wait");
-    const Uint8 *rgba = SDL_MapGPUTransferBuffer(gpu.device, gpu.download, false);
+    const Uint8 *rgba = SDL_MapGPUTransferBuffer(gpu.device, download, false);
     if (!rgba) return error("download");
     // Clang vectorizes these byte copies but not a 3-byte SDL_memcpy per pixel.
     for (Uint32 i = 0; i < w * h; ++i) {
@@ -953,8 +989,27 @@ static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
         rgb[3*i + 1] = rgba[4*i + 1];
         rgb[3*i + 2] = rgba[4*i + 2];
     }
-    SDL_UnmapGPUTransferBuffer(gpu.device, gpu.download);
+    SDL_UnmapGPUTransferBuffer(gpu.device, download);
     return true;
+}
+
+// Acquire this frame's window texture. NULL without a window or while it is minimized.
+static bool acquire_swapchain(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture **swap, Uint32 *w, Uint32 *h) {
+    *swap = NULL;
+    if (!gpu.window || SDL_WaitAndAcquireGPUSwapchainTexture(cmd, gpu.window, swap, w, h)) return true;
+    error("swapchain");
+    SDL_CancelGPUCommandBuffer(cmd);
+    return false;
+}
+
+// Scale a whole RGBA8 image to fill the window.
+static void present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *image, Uint32 width, Uint32 height,
+                    SDL_GPUTexture *swap, Uint32 w, Uint32 h) {
+    SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
+        .source = { .texture = image, .w = width, .h = height },
+        .destination = { .texture = swap, .w = w, .h = h },
+        .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR,
+    });
 }
 
 static SDL_GPUGraphicsPipeline **mesh_pipeline(Mesh m, bool depth) {
@@ -1118,19 +1173,13 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     }
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("command buffer");
-    SDL_GPUTexture *swap = NULL;
+    SDL_GPUTexture *swap;
     Uint32 w, h;
-    if (gpu.window) {
-        if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, gpu.window, &swap, &w, &h)) {
-            error("swapchain");
-            SDL_CancelGPUCommandBuffer(cmd);
-            return false;
-        }
-        // A minimized window can still render a fresh frame for capture.
-        if (!swap && !capture) {
-            SDL_Delay(16);
-            return SDL_SubmitGPUCommandBuffer(cmd);
-        }
+    if (!acquire_swapchain(cmd, &swap, &w, &h)) return false;
+    // A minimized window can still render a fresh frame for capture.
+    if (gpu.window && !swap && !capture) {
+        SDL_Delay(16);
+        return SDL_SubmitGPUCommandBuffer(cmd);
     }
     instances_copy(&gpu.instances, cmd);
     if (gpu.shadow) draw_shadow(cmd);
@@ -1166,16 +1215,138 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         SDL_DrawGPUPrimitives(pass, gpu.overlay.mesh.count, 1, 0, 0);
         SDL_EndGPURenderPass(pass);
     }
-    if (swap) {
-        SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
-            .source = { .texture = gpu.color, .w = t.width, .h = t.height },
-            .destination = { .texture = swap, .w = w, .h = h },
-            .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR,
-        });
-    }
+    if (swap) present(cmd, gpu.color, t.width, t.height, swap, w, h);
     if (capture) {
-        if (!readback(cmd, rgb)) return false;
+        if (!readback(cmd, gpu.color, gpu.download, t.width, t.height, rgb)) return false;
     } else if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("present");
     instances_submitted(&gpu.instances);
+    gpu.drawn = true;
+    release_picture(); // This scene has its own picture now.
+    return true;
+}
+
+// SDL frees released memory only after the GPU finishes with it. With a window, Vulkan
+// returns emptied blocks to the driver only on a submission that presents, so present the
+// loading picture, which is already on screen. Do all of it before anything allocates.
+static void reclaim(void) {
+    SDL_WaitForGPUIdle(gpu.device);
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    SDL_GPUTexture *swap;
+    Uint32 w, h;
+    if (cmd && acquire_swapchain(cmd, &swap, &w, &h)) {
+        if (swap && gpu.picture)
+            present(cmd, gpu.picture, gpu.picture_size.width, gpu.picture_size.height, swap, w, h);
+        SDL_SubmitGPUCommandBuffer(cmd);
+    }
+    SDL_WaitForGPUIdle(gpu.device);
+}
+
+// Give up on a scene that failed to open. After unload, the window stays for a retry.
+static void discard(void) {
+    if (!gpu.kept) {
+        gpu_close();
+        return;
+    }
+    char reason[1024];
+    SDL_strlcpy(reason, SDL_GetError(), sizeof(reason));
+    release_scene();
+    reclaim();
+    SDL_SetError("%s", reason);
+}
+
+// Make a loading picture of the background color, for a scene that never drew a frame.
+static bool blank_picture(void) {
+    gpu.picture_size = (ImageSize){ gpu.target.width, gpu.target.height };
+    gpu.picture = SDL_CreateGPUTexture(gpu.device, &(SDL_GPUTextureCreateInfo){
+        .width = gpu.target.width, .height = gpu.target.height, .layer_count_or_depth = 1, .num_levels = 1,
+        .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+    });
+    SDL_GPUCommandBuffer *cmd = gpu.picture ? SDL_AcquireGPUCommandBuffer(gpu.device) : NULL;
+    if (cmd) {
+        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
+            .texture = gpu.picture, .clear_color = { gpu.target.r, gpu.target.g, gpu.target.b, 1 },
+            .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
+        }, 1, NULL);
+        SDL_EndGPURenderPass(pass);
+        if (SDL_SubmitGPUCommandBuffer(cmd)) return true;
+    }
+    release_picture();
+    return false;
+}
+
+bool gpu_unload(void) {
+    if (!gpu.device) return SDL_SetError("unload requires an open session");
+    if (!gpu.loaded) return true;
+    if (gpu.drawn) {
+        release_picture();
+        gpu.picture = gpu.color;
+        gpu.picture_size = (ImageSize){ gpu.target.width, gpu.target.height };
+        gpu.color = NULL;
+    } else if (!gpu.picture && !blank_picture()) return error("loading picture");
+    gpu.kept = true;
+    release_scene();
+    reclaim();
+    return true;
+}
+
+bool gpu_loading_paint(const Rect *area, const ImageSize *size, const Uint8 *rgba, size_t len) {
+    if (!gpu.picture) return SDL_SetError("loading_paint requires unload and no frame since");
+    Uint32 width = gpu.picture_size.width, height = gpu.picture_size.height;
+    if (!area || !area->width || !area->height || area->x >= width || area->width > width - area->x ||
+        area->y >= height || area->height > height - area->y)
+        return SDL_SetError("loading area must be nonempty and within the %ux%u picture", width, height);
+    if (!size || !size->width || !size->height || size->width > 4096 || size->height > 4096 ||
+        !rgba || len != size->width * size->height * 4)
+        return SDL_SetError("invalid loading image dimensions or RGBA byte count");
+
+    SDL_GPUTextureCreateInfo info = {
+        .type = SDL_GPU_TEXTURETYPE_2D, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        .width = size->width, .height = size->height, .layer_count_or_depth = 1, .num_levels = 1,
+    };
+    SDL_GPUTextureSamplerBinding image = { 0 };
+    SDL_GPUTransferBuffer *staging = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)len,
+    });
+    bool done = false;
+    if (staging && upload_texture(&image, &info, staging, rgba)) {
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+        if (cmd) {
+            SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
+                .source = { .texture = image.texture, .w = size->width, .h = size->height },
+                .destination = {
+                    .texture = gpu.picture, .x = area->x, .y = area->y, .w = area->width, .h = area->height,
+                },
+                .load_op = SDL_GPU_LOADOP_LOAD, .filter = SDL_GPU_FILTER_LINEAR,
+            });
+            done = SDL_SubmitGPUCommandBuffer(cmd);
+        }
+    }
+    if (!done) error("loading paint");
+    if (image.texture) SDL_ReleaseGPUTexture(gpu.device, image.texture);
+    if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    return done;
+}
+
+bool gpu_loading_frame(Uint8 *rgb, size_t len) {
+    if (!gpu.picture) return SDL_SetError("loading_frame requires unload and no frame since");
+    Uint32 width = gpu.picture_size.width, height = gpu.picture_size.height;
+    bool capture = len != 0;
+    if (capture ? !rgb || len != (size_t)width * height * 3 : !gpu.window)
+        return SDL_SetError("invalid RGB buffer size for the %ux%u loading picture", width, height);
+    if (capture && !gpu.picture_download &&
+        !(gpu.picture_download = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = width * height * 4,
+        }))) return error("download buffer");
+    // Answer the desktop without taking events from the next poll.
+    if (gpu.window) SDL_PumpEvents();
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    if (!cmd) return error("command buffer");
+    SDL_GPUTexture *swap;
+    Uint32 w, h;
+    if (!acquire_swapchain(cmd, &swap, &w, &h)) return false;
+    if (swap) present(cmd, gpu.picture, width, height, swap, w, h);
+    else if (gpu.window && !capture) SDL_Delay(16);
+    if (capture) return readback(cmd, gpu.picture, gpu.picture_download, width, height, rgb);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("present");
     return true;
 }

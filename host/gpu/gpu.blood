@@ -50,6 +50,14 @@ pub struct ImageSize {
     pub width: u32, pub height: u32
 }
 
+/// A nonempty rectangle of the loading picture in pixels from the top left.
+@repr(C)
+@derive(Copy)
+pub struct Rect {
+    pub x: u32, pub y: u32
+    pub width: u32, pub height: u32
+}
+
 /// A range of uploaded surface vertices. The zero-based first vertex and
 /// positive vertex count must both be multiples of three.
 /// Set cull_back to 0 for the session's winding rule or 1 to cull clockwise
@@ -171,8 +179,19 @@ pub const MOUSE_WHEEL_UP: u32 = 134217728
 pub const MOUSE_WHEEL_DOWN: u32 = 268435456
 
 /// One main-thread session. No call retains borrowed slices.
+///
+/// A session holds a device, an optional window and one scene: the target, shaders, textures,
+/// geometry and overlay. open, reserve, surface and surface_no_cull load a scene. unload frees
+/// it and keeps the window, so that one of those calls can load the next scene into it.
 pub extern service Gpu {
-    /// Upload a nonempty triangle list. Reject an open session, invalid sizes or device errors.
+    /// Upload a nonempty triangle list. Reject a loaded scene, invalid sizes or device errors.
+    ///
+    /// After unload, this and the other three loading calls reuse the window, which keeps its
+    /// size, position, focus, fullscreen state and relative mouse mode. Frames scale to fill
+    /// it whatever the new target size. Queued events stay queued. Shaders are read again from
+    /// beside the executable. window must be true exactly when the session has a window.
+    /// A failed load after unload keeps the session, window and loading picture for a retry.
+    /// Otherwise a failed load leaves the session closed. Read error_text in both cases.
     fn open(vertices: [Vertex], target: Target, window: bool) -> bool = "gpu_open"
     /// Open without uploading. Reserve at least 3 vertices and at most 2^32 - 1 bytes.
     /// The same session, target and device checks apply as for open.
@@ -185,7 +204,7 @@ pub extern service Gpu {
     /// RGBA8 layers in order, starting at layer 0. Each buffer must fit in a u32 byte count.
     /// Generate all mip levels down to 1x1 and repeat UVs with trilinear filtering.
     /// Keep counterclockwise front faces and cull back faces.
-    /// Reject an open session, invalid sizes, missing surface shaders or device errors.
+    /// Reject a loaded scene, invalid sizes, missing surface shaders or device errors.
     fn surface(capacity: u64, target: Target, window: bool, firstSize: ImageSize, first: [u8], secondSize: ImageSize, second: [u8]) -> bool = "gpu_surface"
     /// Same inputs, copies and rejection rules as surface. Rasterize both windings.
     /// Counterclockwise faces remain front-facing. The fragment shader may discard back faces.
@@ -277,6 +296,30 @@ pub extern service Gpu {
     fn mouse_dx() -> f32 = "gpu_mouse_dx"
     /// Sum of SDL relative motion units down in the last poll. Same resets as mouse_dx.
     fn mouse_dy() -> f32 = "gpu_mouse_dy"
-    /// Release the session. Safe to call again.
+    /// Free the scene's GPU memory and keep the device and window. Waits for the GPU, so the
+    /// memory is free before the next load allocates. With a window it also presents the
+    /// loading picture. While minimized, Vulkan may hold the freed blocks until the next
+    /// presented frame, and the next load reuses them. The last frame drawn by frame stays as
+    /// the loading picture, at the target's size. A scene that drew none keeps the previous
+    /// loading picture, or starts one in the target's background color.
+    /// Until the next load, frame and every call that changes a scene return false. Poll,
+    /// input and relative work as before. Return true if already unloaded. Return false on a
+    /// closed session, or if the loading picture cannot be made, which keeps the scene.
+    fn unload() -> bool = "gpu_unload"
+    /// Copy a top-down RGBA8 image into area of the loading picture, scaled with linear
+    /// filtering. It replaces those pixels, without alpha blending, and stays until painted
+    /// over. Use it for a still picture, or a 1x1 image stretched into a progress line or a
+    /// plain background. Each side of the image is 1 to 4096 pixels.
+    /// Requires a loading picture: it lasts from unload until the next scene's first frame,
+    /// so it also works between the loading calls. Rejection changes nothing.
+    fn loading_paint(area: Rect, size: ImageSize, rgba: [u8]) -> bool = "gpu_loading_paint"
+    /// Present the loading picture and pump events without removing any. Call it between
+    /// loading steps, together with poll_input or poll to notice a close request. A single
+    /// step of several seconds can still be reported as frozen by the desktop.
+    /// Pass an empty slice to present only, or width * height * 3 bytes of the loading
+    /// picture to capture it as RGB24. Offscreen sessions must capture. Return false
+    /// without a loading picture, on a wrong length or on a device error.
+    fn loading_frame(mut rgb: [u8]) -> bool = "gpu_loading_frame"
+    /// Release the scene, the window and the device. Safe to call again.
     fn close() = "gpu_close"
 }
