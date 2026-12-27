@@ -38,8 +38,14 @@ test "output formats need post and a value their output can hold" {
     }
 }
 
-test "only surface sessions accept the pre-pass" {
+test "only surface sessions accept the pre-pass and fewer copies" {
     provide { Gpu } {
+        let copies = plain()
+        assert copies.fewer_copies == 0
+        copies.fewer_copies = 1
+        assert !Gpu.reserve(3, copies, false) && error_text().contains("fewer_copies must be 0")
+        copies.fewer_copies = 2
+        assert refused(copies, "fewer_copies must be 0, or 1")
         let target = plain()
         assert target.prepass == 0
         target.prepass = 1

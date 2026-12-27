@@ -4,8 +4,9 @@ This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood)
 a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [instancing example](instances/main.blood), a
 [scene switching example](scenes/main.blood), a
-[texture layer example](layers/main.blood) and the
-[tool that compresses layers](compress/main.blood).
+[texture layer example](layers/main.blood), the
+[tool that compresses layers](compress/main.blood) and the
+[checks and measurements of lean frames](lean/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -313,7 +314,7 @@ Patches apply in call order to later frames. Frames already submitted keep the
 old vertices. A patch copies only its own bytes and does not wait for the GPU.
 Its staging storage is created by the first patch, reused, and grown for larger
 ones. Each call submits one GPU copy, so combine neighboring triangles into one
-patch. Use `upload` to change the length or most of the list.
+patch, or [send them all with the frame](#copy-less). Use `upload` to change the length or most of the list.
 
 Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same float4 uniforms at binding 0, set 1 for vertex and
@@ -763,6 +764,7 @@ the same pixels as before.
 | `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
 | `prepass` | Shading of hidden surfaces | Desktop GPUs with costly shaders. Measure first |
 | `scale`, `upscale` | Scene pixels, at some loss of detail | Every GPU, for costly shaders |
+| `fewer_copies` | One submission per patch and a full copy of the frame to the window | Every GPU |
 | `shadow_format`, `keep_faces` | Three quarters of the shadow memory, redrawn faces | Every GPU |
 
 `./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
@@ -784,6 +786,27 @@ same way.
 
 - It measures how fast the GPU finishes frames, not how long one frame takes from start to
   end. Work of neighboring frames may overlap, as it does in a running game.
+- On a Linux desktop with a Radeon RX 6800 series GPU, one run gave these medians in
+  milliseconds. The highest and lowest of five rounds were at most 0.13 apart.
+
+  | Session | GPU ms per frame | Target memory |
+  | --- | --- | --- |
+  | Defaults, 4 samples | 3.09 | 404 MB |
+  | Small formats | 2.83 | 256 MB |
+  | 2 samples | 2.92 | 256 MB |
+  | 1 sample | 2.68 | 124 MB |
+  | Pre-pass | 1.75 | 404 MB |
+  | D16 shadows with hardware comparison | 2.65 | 366 MB |
+  | The same, five or six faces kept | 2.43 or 2.38 | 366 MB |
+  | Scale 0.67 | 1.83 | 209 MB |
+  | Scale 0.67 with the sharp upscale | 2.25 | 268 MB |
+  | Small formats, 2 samples, pre-pass, D16, five faces kept | 0.82 | 130 MB |
+  | The same without the pre-pass | 2.13 | 130 MB |
+  | The same with the pre-pass, scale and upscale | 0.85 | 95 MB |
+
+  The sharp upscale costs a fixed 0.4 ms here. Once the pre-pass has removed the hidden work, a
+  smaller scene no longer pays for it in this test. Your shaders decide. 200 patches and a tiny
+  frame took 2.67 ms, and 0.51 ms with `fewer_copies`.
 - The command prints the fixed cost of one measurement. Spread over a batch it is below 0.01 ms
   per frame. Compare the ranges of five rounds before you trust a smaller difference than that.
 - It says nothing about one pass alone. Compare two sessions that differ in one option.
@@ -940,6 +963,21 @@ reads earlier frames. It needs three things that have a place already: the secon
 motion (`TARGET_RG16F`), a sub-pixel shift per frame, which is a value in `Gpu.params` that the
 surface vertex shaders add to `gl_Position.xy`, and a history image at the target size next to
 the two images that `UPSCALE_SHARP` uses. The host has no history image yet.
+
+### Copy less
+
+`fewer_copies: 1` changes when data moves, not what you see.
+
+- **One copy pass per frame.** `patch` and `overlay` keep your data on the CPU until the next
+  `frame`, which sends it together with instances and joints. Without the option each of those
+  calls is a GPU submission of its own. Patches still apply in call order, a failed frame keeps
+  them for the next one, and `upload` still replaces the list at once and drops them.
+- **No copy to the window.** With `post`, a frame that nobody captures draws post and overlay into
+  the window's image directly. This needs a window of exactly `width` x `height` pixels, for
+  example fullscreen at the display's size. Other sizes, captures and sessions without `post`
+  copy the finished frame as before.
+- `patch` and `overlay` still check their input at once. Only a device error can surface later,
+  in `frame`.
 
 ## Draw a 2D overlay
 

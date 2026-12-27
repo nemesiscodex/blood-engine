@@ -16,6 +16,10 @@ pub fn main() -> u8 {
             "--shadow-depth" => check_shadow_depth(false),
             "--shadow-depth-third" => check_shadow_depth(true),
             "--refuse-shadow-depth" => refuse_shadow_depth(),
+            "--copies" => check_copies(0),
+            "--copies-post" => check_copies(1),
+            "--window" => window_frames(0),
+            "--window-fewer" => window_frames(1),
             "--scale" => check_scale(),
             "--scale-prefilter" => check_scale_prefilter(),
             "--measure" => {

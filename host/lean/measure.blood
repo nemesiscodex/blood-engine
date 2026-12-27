@@ -139,6 +139,29 @@ priv fn fixed_cost(scene: [f32]) -> Option<f64> needs { gpu.Gpu } {
     .Some(costs[4])
 }
 
+// Milliseconds for 200 patches of one triangle and the small frame that shows them.
+priv fn patch_cost(fewer_copies: u8) -> Option<f64> needs { gpu.Gpu, std.sys.Clock } {
+    let target = default_target()
+    target.width = 64
+    target.height = 64
+    target.shadow_size = 1
+    target.fewer_copies = fewer_copies
+    defer gpu.Gpu.close()
+    let list: Vec<f32> = []
+    scatter(mut list, 400, 3, 1.0)
+    if !open(1200, target, false) || !gpu.Gpu.upload(list) || gpu.Gpu.time_frames(true, 20) == 0 { return .None }
+    let costs: Vec<f64> = []
+    for _ in 0..25 {
+        let start = std.sys.Clock.now()
+        // Every other triangle, so that no two patches touch.
+        for i in 0u64..200 { if !gpu.Gpu.patch((6 * i).to_u32(), list[96 * i..96 * i + 48]) { return .None } }
+        if gpu.Gpu.time_frames(true, 1) == 0 { return .None }
+        costs.push((std.sys.Clock.now() - start).to_f64() / 1_000_000.0)
+    }
+    costs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    .Some(costs[12])
+}
+
 priv fn hundredths(x: f64) -> str {
     let n = std.f64.round(std.f64.abs(x) * 100.0).to_u64()
     let zero = if n % 100 < 10 { "0" } else { "" }
@@ -180,7 +203,7 @@ priv fn pictures(directory: str) -> bool needs { gpu.Gpu, std.sys.Fs } fails { s
     true
 }
 
-priv fn measure() -> bool needs { gpu.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn measure() -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let scene = heavy_scene()
     let table = choices()
     let times: Vec<Vec<f64>> = [[] for _ in 0..table.len()]
@@ -211,6 +234,9 @@ priv fn measure() -> bool needs { gpu.Gpu, std.sys.Stdio } fails { std.sys.IoErr
         std.sys.Stdio.write_out("${padded(table[i].name, 30)}${padded(spread, 44)}$megabytes\n")?
     }
     std.sys.Stdio.write_out("Each value is one fence wait after 10 to 400 equal frames, about 150 ms, divided by their number.\n")?
+    let .Some(alone) = patch_cost(0) else { return false }
+    let .Some(together) = patch_cost(1) else { return false }
+    std.sys.Stdio.write_out("200 patches and a 64 x 64 frame, CPU and GPU: ${hundredths(alone)} ms, with fewer copies ${hundredths(together)} ms.\n")?
     std.sys.Stdio.write_out("The wait itself adds ${hundredths(fixed)} ms to the whole batch, not to each frame.\n")?
     true
 }

@@ -16,7 +16,7 @@ Package {
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
         }
         common: Link {
-            c_sources: ["gpu.c", "instances.c", "layers.c", "targets.c", "facts.c"]
+            c_sources: ["gpu.c", "instances.c", "layers.c", "targets.c", "facts.c", "uploads.c"]
             libs: ["SDL3"]
         }
     }
