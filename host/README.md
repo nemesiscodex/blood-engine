@@ -602,6 +602,11 @@ sh "$src/compile.sh" "$src" shaders/surface.frag target/surface.frag
 
 On macOS it passes `-DMSL`, which selects the Metal numbers of the tables.
 
+**Never pass `-O` to `glslc` before `spirv-cross`.** Optimize SPIR-V for Vulkan only. On an M1 Max,
+one large fragment shader compiled with `-O` first gave twice as much Metal source and frames 19
+times slower, 271 instead of 14 ms. Metal's own compiler optimizes the plain translation well. No
+script here passes `-O`. If you add it for Linux, leave it out when `uname -s` prints `Darwin`.
+
 `./host/effects-check` reads every shape and format back. On a shared machine compile first
 with `--build` and then hold a lock only for `--run`.
 
