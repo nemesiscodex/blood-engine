@@ -118,7 +118,7 @@ pub extern service Gpu {
     /// more vertices than open or reserve allowed, or an upload failure.
     fn update(vertices: [Vertex]) -> bool = "gpu_update"
     /// Reserve at least 3 vertices of 64 bytes each. Copy two independent 2D arrays to
-    /// fragment slots 0 and 1. Each slice holds 2 to 64 complete, tightly packed linear
+    /// fragment slots 0 and 1. Each slice holds 2 to 128 complete, tightly packed linear
     /// RGBA8 layers in order, starting at layer 0. Each buffer must fit in a u32 byte count.
     /// Generate all mip levels down to 1x1 and repeat UVs with trilinear filtering.
     /// Keep counterclockwise front faces and cull back faces.

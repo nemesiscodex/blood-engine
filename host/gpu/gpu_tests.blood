@@ -56,23 +56,28 @@ test "surface vertex capacity and layer dimensions must fit before opening" {
         assert !Gpu.surface(3, t, false, s, pixels, bad, pixels)
         bad = ImageSize { width: std.u32.MAX, height: std.u32.MAX }
         assert !Gpu.surface(3, t, false, bad, pixels, s, pixels)
+        // A wrapping RGBA byte count would turn this into two 1x1 layers.
+        bad = ImageSize { width: std.u32.MAX / 4 + 2, height: 1 }
+        assert !Gpu.surface_no_cull(3, t, false, s, pixels, bad, pixels)
     }
 }
 
-test "each surface array requires two to 64 whole RGBA layers" {
+test "each surface array requires two to 128 whole RGBA layers" {
     provide { Gpu } {
         let t = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         let a = ImageSize { width: 1, height: 1 }
         let b = ImageSize { width: 2, height: 1 }
-        let pixels = Vec.filled<u8>(65 * 8, 255)
+        let pixels = Vec.filled<u8>(129 * 8, 255)
         assert !Gpu.surface(3, t, false, a, [], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..4], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels[..8])
         assert !Gpu.surface_no_cull(3, t, false, a, pixels[..8], b, pixels[..8])
         assert !Gpu.surface(3, t, false, a, pixels[..9], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels[..20])
-        assert !Gpu.surface(3, t, false, a, pixels[..260], b, pixels[..16])
-        assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels)
+        assert !Gpu.surface(3, t, false, a, pixels[..128 * 4 + 1], b, pixels[..16])
+        assert !Gpu.surface_no_cull(3, t, false, a, pixels[..8], b, pixels[..128 * 8 - 1])
+        assert !Gpu.surface(3, t, false, a, pixels[..129 * 4], b, pixels[..16])
+        assert !Gpu.surface_no_cull(3, t, false, a, pixels[..8], b, pixels)
     }
 }
 

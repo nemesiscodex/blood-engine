@@ -158,8 +158,11 @@ and full color inside a triangle.
 Use [the probe](probe/main.blood) and its [vertex](probe/surface.vert) and
 [fragment](probe/surface.frag) shaders as a minimal contract. Select
 `gpu.Gpu.surface` instead of `open` or `reserve`. Provide two linear RGBA8
-texture arrays. Pack each layer top to bottom without padding. All layers
-within an array share dimensions. Samplers repeat with trilinear filtering.
+texture arrays. Each array holds 2 to 128 layers of equal dimensions, packed
+top to bottom without padding. The arrays may differ in size and layer count.
+Both surface modes reject partial layers and arrays larger than 2^32 − 1 bytes.
+Samplers repeat with trilinear filtering. Run `./host/check` from the repository
+root to verify that both samplers can read layer 127 (zero-based).
 Upload triangle lists with `gpu.Gpu.upload` once, then move the camera or
 change lights with `gpu.Gpu.params` without replacing geometry.
 

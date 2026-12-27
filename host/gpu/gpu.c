@@ -596,7 +596,7 @@ static bool array_info(const ImageSize *size, size_t bytes, SDL_GPUTextureCreate
         bytes > UINT32_MAX) return false;
     Uint32 layer_bytes = size->width * size->height * 4;
     Uint32 layers = (Uint32)bytes / layer_bytes;
-    if (bytes % layer_bytes || layers < 2 || layers > 64) return false;
+    if (bytes % layer_bytes || layers < 2 || layers > 128) return false;
     *info = (SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D_ARRAY, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
         .width = size->width, .height = size->height, .layer_count_or_depth = layers,

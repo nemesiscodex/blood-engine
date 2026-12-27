@@ -110,6 +110,39 @@ priv fn block_size(arg: str) -> u32 {
     16
 }
 
+// Swap the two arrays so each sampler must reach layer 127 and layer 64.
+priv fn surface_layers(target: gpu.Target, tri: [f32]) needs { gpu.Gpu } {
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let a = Vec.filled<u8>(128 * 4, 0)
+    let b = Vec.filled<u8>(65 * 4, 0)
+    // Check rejection with the same device and shaders as the valid uploads below.
+    let extra = Vec.filled<u8>(129 * 4, 0)
+    assert !gpu.Gpu.surface(3, target, false, size, extra, size, b)
+    assert !gpu.Gpu.surface_no_cull(3, target, false, size, b, size, extra)
+    assert !gpu.Gpu.surface(3, target, false, size, a, size, extra[..128 * 4 + 1])
+
+    a[127 * 4] = 200
+    a[127 * 4 + 1] = 120
+    b[64 * 4] = 80
+    b[64 * 4 + 1] = 40
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = 1.0
+    params[2] = 1.0
+    for swap in [false, true] {
+        if swap {
+            assert gpu.Gpu.surface_no_cull(3, target, false, size, b, size, a)
+        } else {
+            assert gpu.Gpu.surface(3, target, false, size, a, size, b)
+        }
+        defer gpu.Gpu.close()
+        assert gpu.Gpu.upload(tri)
+        params[24] = if swap { 64.0 } else { 127.0 }
+        params[25] = if swap { 127.0 } else { 64.0 }
+        assert gpu.Gpu.params(params)
+        if swap { pixel(80, 120) } else { pixel(200, 40) }
+    }
+}
+
 priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     let a: [u8; 32] = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 200,0,0,255, 0,0,0,255, 0,0,0,255, 0,0,0,255]
     let b: [u8; 8] = [0,120,0,255, 0,0,0,255]
@@ -118,6 +151,7 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
          1.0, -1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
          0.0,  1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
     ]
+    if target.samples == 1 { surface_layers(target, tri) }
     assert gpu.Gpu.surface(6, target, false, gpu.ImageSize { width: 2, height: 2 }, a,
         gpu.ImageSize { width: 1, height: 1 }, b)
     defer gpu.Gpu.close()
@@ -127,6 +161,7 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     let params = Vec.filled<f32>(32, 0.0)
     params[0] = 1.0
     params[2] = 1.0
+    params[24] = 1.0
     assert gpu.Gpu.params(params)
     surface_depth()
     assert gpu.Gpu.upload(tri)
