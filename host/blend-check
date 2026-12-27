@@ -1,0 +1,23 @@
+#!/bin/sh
+# Check premultiplied spans on a native GPU. The optional argument sets the output directory.
+set -eu
+cd "$(dirname "$0")"
+out=${1:-target/blend}
+probe_shader() {
+    glslc "-DPOST=$3" "probe/$1" -o "$2.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$2.spv" --msl --msl-decoration-binding --output "$2.metal"
+    fi
+}
+mkdir -p "$out/direct" "$out/post"
+blood build probe.main --release -o "$out/direct/probe"
+cp "$out/direct/probe" "$out/post/probe"
+probe_shader surface.vert "$out/direct/surface.vert" 0
+probe_shader blend.frag "$out/direct/surface.frag" 0
+probe_shader surface.vert "$out/post/surface.vert" 1
+probe_shader blend.frag "$out/post/surface.frag" 1
+probe_shader post.vert "$out/post/post.vert" 1
+probe_shader blend_post.frag "$out/post/post.frag" 1
+"$out/direct/probe" --blend direct
+"$out/post/probe" --blend post
+echo "Premultiplied spans passed with one and two outputs."

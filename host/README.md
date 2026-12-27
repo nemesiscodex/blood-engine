@@ -191,6 +191,19 @@ must be multiples of three. Spans must be in ascending order, may touch and
 must fit within the uploaded list without overlapping. `cull_back` accepts
 0 (session default) or 1 (cull clockwise triangles).
 
+For translucent geometry, upload the opaque triangles first, then the
+transparent ones in back-to-front order. Set `premultiplied: 1` on each
+transparent span. The shader supplies RGB multiplied by opacity and the
+opacity in alpha. The GPU adds that RGB to the background scaled by
+`1 - opacity`. To add light without dimming the background, output the
+light in RGB and zero in alpha.
+
+The depth test still follows the frame setting. Blending preserves depth,
+destination alpha and all four channels of the optional second output.
+The default is `premultiplied: 0` for opaque geometry. Values above 1 are
+invalid. Each combination of blending and culling is cached on first use.
+Run `./host/blend-check` to verify the result with one or two outputs.
+
 The session copies the selection and reuses its storage. Invalid calls return
 false and preserve the selection. `gpu.Gpu.spans([])` clears the frame without
 drawing triangles. Each successful upload restores the full list and default

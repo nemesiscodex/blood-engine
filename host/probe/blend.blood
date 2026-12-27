@@ -1,0 +1,129 @@
+namespace probe
+
+// Append two triangles over one pixel column of seven. Reversed winding faces back.
+priv fn column(mut data: Vec<f32>, at: f32, z: f32, back: bool, color: [f32; 4], aux: [f32; 4]) {
+    let left = at * 2.0 / 7.0 - 1.0
+    let right = (at + 1.0) * 2.0 / 7.0 - 1.0
+    let a = if back { right } else { left }
+    let b = if back { left } else { right }
+    let xs: [f32; 6] = [a, b, b, a, b, a]
+    let ys: [f32; 6] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0]
+    for i in 0..6 {
+        let vertex: [f32; 16] = [
+            xs[i], ys[i], z, 1.0, aux[0],aux[1],aux[2],aux[3],
+            color[0],color[1],0.0,0.0, color[2],color[3],0.0,0.0,
+        ]
+        for value in vertex { data.push(value) }
+    }
+}
+
+// Halfway rounding can differ by one between devices.
+priv fn blend_row(depth: bool, expected: [u8]) needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(21, 0)
+    assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 21))
+    for i in 0..21 {
+        let got = rgb[i].to_u64()
+        let want = expected[i].to_u64()
+        assert got <= want + 1 && want <= got + 1
+    }
+}
+
+// Colors are premultiplied and chosen so that every blended result is a multiple of 51.
+priv fn blend_spans(samples: u32, noCull: bool, post: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 7, height: 1, r: 0.0, g: 0.0, b: 0.0, samples, post }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    if noCull {
+        assert gpu.Gpu.surface_no_cull(96, target, false, size, white, size, white)
+    } else {
+        assert gpu.Gpu.surface(96, target, false, size, white, size, white)
+    }
+    defer gpu.Gpu.close()
+
+    let base: [f32; 4] = [0.8, 0.4, 0.0, 0.2]
+    let baseAux: [f32; 4] = [0.2, 0.4, 0.6, 0.8]
+    let glass: [f32; 4] = [0.2, 0.0, 0.4, 0.5]
+    let ones: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let data = Vec.with_capacity<f32>(96 * 16)
+    // 0..36: opaque base everywhere except column 5, which keeps the clear color.
+    let covered: [f32; 6] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0]
+    for at in covered { column(mut data, at, 0.5, false, base, baseAux) }
+    // 36..60: the nearest layer. It must not hide later layers behind it.
+    let glazed: [f32; 4] = [1.0, 2.0, 5.0, 6.0]
+    for at in glazed { column(mut data, at, 0.25, false, glass, ones) }
+    // 60..66: alpha 0 adds light. This back face needs a two-sided session.
+    column(mut data, 2.0, 0.4, true, [0.2, 0.6, 0.0, 0.0], ones)
+    // 66..72: at the far plane, where a depth test fails even against the clear value.
+    column(mut data, 3.0, 1.0, false, [0.0, 0.6, 0.2, 0.5], ones)
+    // 72..84: cull_back drops the first face and keeps the second.
+    column(mut data, 0.0, 0.25, true, glass, ones)
+    column(mut data, 4.0, 0.25, false, [0.0, 0.4, 0.2, 0.5], ones)
+    // 84..90: an opaque span replaces RGB, alpha and the second output again.
+    column(mut data, 6.0, 0.4, false, [0.0, 0.2, 0.6, 0.4], [0.6, 0.2, 0.0, 0.4])
+    // 90..96: hidden only if that opaque span wrote its depth.
+    column(mut data, 6.0, 0.45, false, [0.4, 0.0, 0.0, 1.0], ones)
+    assert gpu.Gpu.upload(data)
+
+    // Post stores RGB above 1, which a clamped attachment or blend would lose.
+    let params = Vec.filled<f32>(32, 0.0)
+    let gain: f32 = if post == 1 { 2.0 } else { 1.0 }
+    params[0] = gain
+    params[1] = gain
+    params[2] = gain
+    params[3] = 1.0
+    assert gpu.Gpu.params(params)
+
+    assert gpu.Gpu.spans([
+        gpu.Span { first: 0, count: 36 },
+        gpu.Span { first: 36, count: 24, premultiplied: 1 },
+        gpu.Span { first: 60, count: 6, premultiplied: 1 },
+        gpu.Span { first: 66, count: 6, premultiplied: 1 },
+        gpu.Span { first: 72, count: 12, cull_back: 1, premultiplied: 1 },
+        gpu.Span { first: 84, count: 6, cull_back: 1 },
+        gpu.Span { first: 90, count: 6, premultiplied: 1 },
+    ])
+    // Rejection must leave the selection above in place.
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, premultiplied: 2 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, premultiplied: std.u32.MAX }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, cull_back: 2, premultiplied: 1 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }, gpu.Span { first: 3, count: 3, premultiplied: 2 }])
+
+    let near: [u8; 21] = [
+        204,102,0, 153,51,102, 204,204,102, 204,102,0, 102,153,51, 51,0,102, 0,51,153,
+    ]
+    let flat: [u8; 21] = [
+        204,102,0, 153,51,102, 204,204,102, 102,204,51, 102,153,51, 51,0,102, 102,0,0,
+    ]
+    if !noCull {
+        // The session culls the additive back face from column 2.
+        near[6] = 153
+        near[7] = 51
+        flat[6] = 153
+        flat[7] = 51
+    }
+    blend_row(true, near)
+    blend_row(false, flat)
+    if post == 0 { return }
+
+    // Transparent spans must keep alpha and the second output of the last opaque span.
+    let alpha: [u8; 21] = [
+        51,51,51, 51,51,51, 51,51,51, 51,51,51, 51,51,51, 255,255,255, 102,102,102,
+    ]
+    let second: [u8; 21] = [
+        51,102,153, 51,102,153, 51,102,153, 51,102,153, 51,102,153, 0,0,0, 153,51,0,
+    ]
+    let secondAlpha: [u8; 21] = [
+        204,204,204, 204,204,204, 204,204,204, 204,204,204, 204,204,204, 0,0,0, 102,102,102,
+    ]
+    for depth in [false, true] {
+        params[28] = 1.0
+        assert gpu.Gpu.params(params)
+        blend_row(depth, alpha)
+        params[28] = 2.0
+        assert gpu.Gpu.params(params)
+        blend_row(depth, second)
+        params[28] = 3.0
+        assert gpu.Gpu.params(params)
+        blend_row(depth, secondAlpha)
+    }
+}

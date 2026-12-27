@@ -367,6 +367,15 @@ pub fn main() {
             }
             return
         }
+        if args.len() == 2 && args[0] == "--blend" {
+            assert args[1] == "direct" || args[1] == "post"
+            let post: u32 = if args[1] == "post" { 1 } else { 0 }
+            for noCull in [false, true] {
+                blend_spans(1, noCull, post)
+                blend_spans(4, noCull, post)
+            }
+            return
+        }
         assert args.is_empty()
         overlay_pixels(1, 0, 8)
         overlay_pixels(4, 0, 8)
