@@ -20,6 +20,7 @@ test "pointer and movement masks do not overlap existing controls" {
     assert KEY_T == 2097152 && KEY_P == 4194304
     assert KEY_1 == 8388608 && KEY_2 == 16777216 && KEY_3 == 33554432 && KEY_4 == 67108864
     assert MOUSE_WHEEL_UP == 134217728 && MOUSE_WHEEL_DOWN == 268435456
+    assert KEY_TAB == 536870912
 }
 
 test "a closed session rejects updates and frames and has no input" {

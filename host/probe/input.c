@@ -17,6 +17,20 @@ bool probe_push_digit(Uint32 digit, bool repeat) {
     return push(&event);
 }
 
+// Queued events do not change SDL's keyboard state, so translate a local one.
+Uint32 gpu_held_keys(const bool *held);
+Uint32 probe_held_tab(bool down) {
+    bool held[SDL_SCANCODE_COUNT] = { [SDL_SCANCODE_TAB] = down };
+    return gpu_held_keys(held);
+}
+
+bool probe_push_tab(bool down, bool repeat) {
+    SDL_Event event = { .key = {
+        .type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, .scancode = SDL_SCANCODE_TAB,
+        .key = SDLK_TAB, .down = down, .repeat = repeat } };
+    return push(&event);
+}
+
 bool probe_push_wheel(float x, float y, bool flipped) {
     SDL_Event event = { .wheel = {
         .type = SDL_EVENT_MOUSE_WHEEL, .x = x, .y = y,

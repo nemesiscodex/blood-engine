@@ -113,6 +113,8 @@ pub const KEY_1: u32 = 8388608
 pub const KEY_2: u32 = 16777216
 pub const KEY_3: u32 = 33554432
 pub const KEY_4: u32 = 67108864
+/// The physical Tab key. Gpu.pressed sets it on the first down, Gpu.keys while held.
+pub const KEY_TAB: u32 = 536870912
 
 /// Left and right button masks for Gpu.keys and Gpu.pressed in either pointer mode.
 pub const MOUSE_PRIMARY: u32 = 131072

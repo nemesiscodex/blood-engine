@@ -770,6 +770,7 @@ static const struct { SDL_Scancode code; Uint32 mask; } keys[] = {
     { SDL_SCANCODE_J, 1048576 }, { SDL_SCANCODE_T, 2097152 }, { SDL_SCANCODE_P, 4194304 },
     { SDL_SCANCODE_1, 8388608 }, { SDL_SCANCODE_2, 16777216 },
     { SDL_SCANCODE_3, 33554432 }, { SDL_SCANCODE_4, 67108864 },
+    { SDL_SCANCODE_TAB, 536870912 },
 };
 
 enum { MOUSE_PRIMARY = 131072, MOUSE_SECONDARY = 262144 };
@@ -786,6 +787,14 @@ bool gpu_relative(bool enabled) {
     if (!SDL_SetWindowRelativeMouseMode(gpu.window, enabled)) return false;
     gpu.dx = gpu.dy = 0;
     return true;
+}
+
+// Pure translation from an SDL_SCANCODE_COUNT state array to key masks. Shared with the probe.
+Uint32 gpu_held_keys(const bool *held) {
+    Uint32 mask = 0;
+    for (size_t i = 0; i < SDL_arraysize(keys); ++i)
+        if (held[keys[i].code]) mask |= keys[i].mask;
+    return mask;
 }
 
 static Uint8 poll_events(bool escape_closes) {
@@ -826,10 +835,7 @@ static Uint8 poll_events(bool escape_closes) {
         if (escape_closes && e.key.key == SDLK_ESCAPE) close = true;
         if (e.key.key == SDLK_SPACE) toggle = !toggle;
     }
-    const bool *held = SDL_GetKeyboardState(NULL);
-    gpu.keys = 0;
-    for (size_t i = 0; i < SDL_arraysize(keys); ++i)
-        if (held[keys[i].code]) gpu.keys |= keys[i].mask;
+    gpu.keys = gpu_held_keys(SDL_GetKeyboardState(NULL));
     if (SDL_GetKeyboardFocus() != gpu.window) {
         gpu.dx = gpu.dy = 0;
     } else {

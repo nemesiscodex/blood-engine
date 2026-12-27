@@ -3,7 +3,7 @@ Package {
     entry: "probe.main"
     deps: [Dep { name: "gpu", allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["probe_push_digit", "probe_push_wheel"]
+        symbols: ["probe_push_digit", "probe_push_tab", "probe_held_tab", "probe_push_wheel"]
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]

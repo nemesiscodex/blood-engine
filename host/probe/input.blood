@@ -3,6 +3,9 @@ namespace probe
 /// Queue SDL events for the open window. Return false unless exactly one window is open.
 priv extern service Events {
     fn digit(digit: u32, repeat: bool) -> bool = "probe_push_digit"
+    fn tab(down: bool, repeat: bool) -> bool = "probe_push_tab"
+    /// The Gpu.keys mask for a keyboard with only Tab down, or nothing down.
+    fn held_tab(down: bool) -> u32 = "probe_held_tab"
     fn wheel(x: f32, y: f32, flipped: bool) -> bool = "probe_push_wheel"
 }
 
@@ -24,6 +27,23 @@ priv fn wheel(y: f32, flipped: bool) needs { Events } {
     assert Events.wheel(0.0, y, flipped)
 }
 
+priv fn tab_events() needs { gpu.Gpu, Events } {
+    assert Events.held_tab(true) == gpu.KEY_TAB
+    assert Events.held_tab(false) == 0
+
+    // Only the first down presses. Idle polls, repeats and the release do not.
+    assert Events.tab(true, false)
+    once(gpu.KEY_TAB)
+    assert Events.tab(true, true)
+    once(0)
+    assert Events.tab(false, false)
+    once(0)
+    // The next down is a new press, even if released before the poll.
+    assert Events.tab(true, false)
+    assert Events.tab(false, false)
+    once(gpu.KEY_TAB)
+}
+
 // Headless on Linux: SDL_VIDEO_DRIVER=offscreen ./host/target/probe --input
 priv fn input_events() needs { gpu.Gpu, Events } {
     let up = gpu.MOUSE_WHEEL_UP
@@ -41,6 +61,7 @@ priv fn input_events() needs { gpu.Gpu, Events } {
         assert Events.digit(digit, true)
         once(0)
     }
+    tab_events()
 
     wheel(1.0, false)
     once(up)
