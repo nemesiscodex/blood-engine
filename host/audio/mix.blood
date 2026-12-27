@@ -5,9 +5,12 @@ priv struct Voice {
     index: u64
     at: u64
     end: u64
+    // Bytes per frame: two for mono, four for stereo.
+    frame: u64
 }
 
-/// Four offline voices for mono 48 kHz signed 16-bit little-endian PCM.
+/// Four offline voices, each mono or stereo, for 48 kHz signed 16-bit little-endian PCM.
+/// Stereo interleaves left then right.
 /// The caller owns the bank and must keep playing cues unchanged at their indexes.
 pub struct Mix {
     priv voices: [Voice; 4]
@@ -15,44 +18,90 @@ pub struct Mix {
 
 /// Start silent. All playback state fits in the mixer.
 pub fn Mix.new() -> Mix {
-    let idle = Voice { index: 0, at: 0, end: 0 }
+    let idle = Voice { index: 0, at: 0, end: 0, frame: 2 }
     Mix { voices: [idle, idle, idle, idle] }
 }
 
-/// Start the zero-based cue at the next sample. Return false without changing
+/// Start the zero-based mono cue at the next sample. Return false without changing
 /// playback for a missing, empty, odd-sized or over-three-second cue, or four busy voices.
 pub fn Mix.play(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
+    start(mut mix, index, bank, 2)
+}
+
+/// Start the zero-based stereo cue at the next sample. It shares the four voices with
+/// play. Return false without changing playback for a missing, empty or over-three-second
+/// cue, a partial four-byte frame, or four busy voices.
+pub fn Mix.play_stereo(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
+    start(mut mix, index, bank, 4)
+}
+
+priv fn start(mut mix: Mix, index: u64, bank: [std.bytes.Bytes], frame: u64) -> bool {
     if index >= bank.len() { return false }
     let end = bank[index].len()
-    if end == 0 || end % 2 != 0 || end > 288000 { return false }
+    if end == 0 || end % frame != 0 || end > 144000 * frame { return false }
     for voice in mut mix.voices {
         if voice.at == voice.end {
-            voice = Voice { index, at: 0, end }
+            voice = Voice { index, at: 0, end, frame }
             return true
         }
     }
     false
 }
 
-/// Overwrite pcm with the next block, including silence. Apply one eighth gain
-/// to the sum, rounding toward zero. An odd output length or a missing or resized
-/// active cue returns false without writing output or advancing any voice.
+/// Overwrite pcm with the next mono block, including silence. A stereo voice adds the
+/// average of its two channels. Apply one eighth gain to the sum, rounding once toward
+/// zero. An odd output length or a missing or resized active cue returns false without
+/// writing output or advancing any voice.
 pub fn Mix.render(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -> bool {
-    if pcm.len() % 2 != 0 { return false }
+    if pcm.len() % 2 != 0 || !intact(mix, bank) { return false }
+    let at: u64 = 0
+    while at < pcm.len() {
+        let (left, right) = next(mut mix, bank)
+        // A mono voice counts once per side, so halving the total averages both kinds.
+        std.bytes.store_u16_le_slice(mut pcm, at, ((left + right) / 16).to_u16())
+        at = at + 2
+    }
+    true
+}
+
+/// Overwrite pcm with the next stereo block, including silence. A mono voice adds the
+/// same samples to both channels. Apply one eighth gain to each channel's sum, rounding
+/// toward zero. A partial four-byte output frame or a missing or resized active cue
+/// returns false without writing output or advancing any voice.
+/// Blocks from render and render_stereo can alternate. Both advance one frame per sample time.
+pub fn Mix.render_stereo(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -> bool {
+    if pcm.len() % 4 != 0 || !intact(mix, bank) { return false }
+    let at: u64 = 0
+    while at < pcm.len() {
+        let (left, right) = next(mut mix, bank)
+        std.bytes.store_u16_le_slice(mut pcm, at, (left / 8).to_u16())
+        std.bytes.store_u16_le_slice(mut pcm, at + 2, (right / 8).to_u16())
+        at = at + 4
+    }
+    true
+}
+
+/// Whether every active cue is still in the bank at the size it started with.
+priv fn intact(mix: Mix, bank: [std.bytes.Bytes]) -> bool {
     for voice in mix.voices {
         if voice.at == voice.end { continue }
         if voice.index >= bank.len() || bank[voice.index].len() != voice.end { return false }
     }
-    let at: u64 = 0
-    while at < pcm.len() {
-        let sum: i32 = 0
-        for voice in mut mix.voices {
-            if voice.at == voice.end { continue }
-            sum = sum + std.bytes.load_i16_le(bank[voice.index], voice.at).to_i32()
-            voice.at = voice.at + 2
-        }
-        std.bytes.store_u16_le_slice(mut pcm, at, (sum / 8).to_u16())
-        at = at + 2
-    }
     true
+}
+
+/// Sum the next frame of every active voice into (left, right) and advance them.
+priv fn next(mut mix: Mix, bank: [std.bytes.Bytes]) -> (i32, i32) {
+    let left: i32 = 0
+    let right: i32 = 0
+    for voice in mut mix.voices {
+        if voice.at == voice.end { continue }
+        let first = std.bytes.load_i16_le(bank[voice.index], voice.at).to_i32()
+        left = left + first
+        right = right + if voice.frame == 2 { first } else {
+            std.bytes.load_i16_le(bank[voice.index], voice.at + 2).to_i32()
+        }
+        voice.at = voice.at + voice.frame
+    }
+    (left, right)
 }

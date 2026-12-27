@@ -385,8 +385,39 @@ For sound alone, point a dependency named `audio` at `host/audio` with
 If it succeeds, use `defer audio.Output.close()`. Video and audio sessions
 can close in either order.
 
-`audio.Output.play(bytes)` copies one to 144,000 mono samples at 48 kHz.
-Supply signed 16-bit little-endian PCM without a file header. Four cues can
-overlap at one eighth gain each. The call returns false for malformed input,
-a closed device, a full mixer or a queue error. Closing discards queued sound.
-`./host/check` exercises this with a silent SDL driver.
+Supply signed 16-bit little-endian PCM at 48 kHz without a file header. A cue
+lasts up to three seconds.
+
+- `audio.Output.play(bytes)` copies one to 144,000 mono samples and plays them
+  equally in both channels.
+- `audio.Output.play_stereo(bytes)` copies one to 144,000 stereo frames. Each
+  frame is four bytes, the left sample then the right.
+
+Four cues of either kind can overlap at one eighth gain each. Both calls return
+false for malformed input, a closed device, four busy voices or a queue error.
+Closing discards queued sound. `./host/check` exercises this with a silent SDL
+driver.
+
+### Mix the same sounds offline
+
+`audio.Mix` applies the same limits and gain without a device. Keep the bank of
+cues unchanged while they play. Start each cue with the method that matches its
+data, because the bank does not record a channel count.
+
+```blood
+let mix = audio.Mix.new()
+let pcm = Vec.filled<u8>(3200, 0)
+let started = mix.play(0, bank) && mix.play_stereo(1, bank)
+let rendered = mix.render_stereo(bank, mut pcm)
+```
+
+At 60 Hz, one tick is 800 frames. That is 3,200 bytes for `render_stereo` and
+1,600 bytes for `render`. Either method accepts any mix of voices:
+
+| Voice | `render_stereo` | `render` |
+| --- | --- | --- |
+| Mono | The same samples in both channels | The samples |
+| Stereo | Left and right stay separate | The average of left and right |
+
+You can alternate the two methods. Each advances every voice by the time it
+renders. A false result leaves the output and all voices unchanged.

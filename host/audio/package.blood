@@ -2,7 +2,7 @@ Package {
     name: "audio"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["audio_open", "audio_play", "audio_close"]
+        symbols: ["audio_open", "audio_play", "audio_play_stereo", "audio_close"]
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]

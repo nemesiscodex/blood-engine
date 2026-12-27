@@ -9,6 +9,12 @@ pub extern service Output {
     /// Return false for empty input, an odd byte count, more than 288,000 bytes,
     /// a closed session, four busy voices or a queue failure.
     fn play(samples: [u8]) -> bool = "audio_play"
+    /// Copy up to three seconds of stereo 48 kHz signed 16-bit little-endian PCM,
+    /// interleaved left then right. Voices, gain and queueing are shared with play,
+    /// which centers its mono cue by sending it to both channels.
+    /// Return false for empty input, a partial four-byte frame, more than 576,000 bytes,
+    /// a closed session, four busy voices or a queue failure.
+    fn play_stereo(samples: [u8]) -> bool = "audio_play_stereo"
     /// Discard pending cues and release the session. Safe to call again.
     fn close() = "audio_close"
 }

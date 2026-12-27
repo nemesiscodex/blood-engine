@@ -1,6 +1,6 @@
 #include <SDL3/SDL.h>
 
-enum { VOICES = 4, RATE = 48000, MAX_BYTES = 3 * RATE * 2 };
+enum { VOICES = 4, RATE = 48000, MAX_FRAMES = 3 * RATE };
 
 static struct {
     SDL_AudioDeviceID device;
@@ -18,7 +18,7 @@ void audio_close(void) {
 
 bool audio_open(void) {
     if (output.device || !SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
-    const SDL_AudioSpec pcm = { .format = SDL_AUDIO_S16LE, .channels = 1, .freq = RATE };
+    const SDL_AudioSpec pcm = { .format = SDL_AUDIO_S16LE, .channels = 2, .freq = RATE };
     output.device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &pcm);
     if (!output.device) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -36,11 +36,16 @@ fail:
     return false;
 }
 
-bool audio_play(const Uint8 *samples, size_t bytes) {
-    if (!output.device || !samples || !bytes || bytes % 2 || bytes > MAX_BYTES) return false;
+static bool play(const Uint8 *samples, size_t bytes, int channels) {
+    const size_t frame = channels * sizeof(Sint16);
+    if (!output.device || !samples || !bytes || bytes % frame || bytes > MAX_FRAMES * frame)
+        return false;
+    const SDL_AudioSpec pcm = { .format = SDL_AUDIO_S16LE, .channels = channels, .freq = RATE };
     for (int i = 0; i < VOICES; ++i) {
         SDL_AudioStream *voice = output.voices[i];
         if (SDL_GetAudioStreamQueued(voice) != 0) continue;
+        // The voice's last cue may have had the other channel count.
+        if (!SDL_SetAudioStreamFormat(voice, &pcm, NULL)) return false;
         // Put copies the slice. Flush makes the last samples available when resampling.
         if (SDL_PutAudioStreamData(voice, samples, (int)bytes) && SDL_FlushAudioStream(voice))
             return true;
@@ -48,4 +53,12 @@ bool audio_play(const Uint8 *samples, size_t bytes) {
         return false;
     }
     return false;
+}
+
+bool audio_play(const Uint8 *samples, size_t bytes) {
+    return play(samples, bytes, 1);
+}
+
+bool audio_play_stereo(const Uint8 *samples, size_t bytes) {
+    return play(samples, bytes, 2);
 }

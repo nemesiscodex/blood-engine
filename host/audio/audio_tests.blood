@@ -29,3 +29,29 @@ test "dummy output bounds whole cues and frees all voices on close" {
         assert Output.play([255, 127, 0, 128, 0, 0])
     }
 }
+
+test "dummy output bounds stereo cues and shares four voices with mono" {
+    provide { std.sys.Host, Output } {
+        Output.close()
+        assert !Output.play_stereo([1, 2, 3, 4])
+        if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
+        assert Output.open()
+        defer Output.close()
+        let samples = Vec.filled<u8>(576004, 0)
+        assert !Output.play_stereo([])
+        for size in 1..4 { assert !Output.play_stereo(samples[..size]) }
+        assert !Output.play_stereo(samples[..6])
+        assert !Output.play_stereo(samples)
+        // Rejected cues took no voice, so four still fit.
+        assert Output.play_stereo(samples[..576000])
+        assert Output.play(samples[..288000])
+        assert Output.play_stereo(samples[..576000])
+        assert Output.play(samples[..288000])
+        assert !Output.play_stereo(samples[..4])
+        assert !Output.play(samples[..2])
+        Output.close()
+        assert !Output.play_stereo(samples[..4])
+        assert Output.open()
+        assert Output.play_stereo([0, 128, 255, 127])
+    }
+}

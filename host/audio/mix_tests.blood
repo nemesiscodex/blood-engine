@@ -82,3 +82,93 @@ test "invalid renders preserve output and all voice positions for retry" {
     assert mix.render(bank, mut pcm)
     assert std.bytes.eq(pcm, [3, 0])
 }
+
+test "stereo voices keep their channels and mono voices land equally in both" {
+    // Frames (800, -1600) and (-32768, 32767), then one mono sample of 80.
+    let bank: Vec<std.bytes.Bytes> = [cue([32, 3, 192, 249, 0, 128, 255, 127]), cue([80, 0])]
+    let mix = Mix.new()
+    let pcm: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    assert mix.play_stereo(0, bank)
+    assert mix.play(1, bank)
+    assert mix.render_stereo(bank, mut pcm)
+    // (100 + 10, -200 + 10), (-4096, 4095), then silence.
+    assert std.bytes.eq(pcm, [110, 0, 66, 255, 0, 240, 255, 15, 0, 0, 0, 0])
+}
+
+test "a mono block averages stereo voices and rounds the sum once" {
+    // Stereo (8, 0) averages to 4. With mono 4 the sum is 8, so one eighth is 1.
+    let bank: Vec<std.bytes.Bytes> = [cue([8, 0, 0, 0]), cue([4, 0])]
+    let mix = Mix.new()
+    let pcm: [u8; 2] = [0, 0]
+    assert mix.play_stereo(0, bank)
+    assert mix.play(1, bank)
+    assert mix.render(bank, mut pcm)
+    assert std.bytes.eq(pcm, [1, 0])
+}
+
+test "mono and stereo blocks advance every voice by the same time" {
+    let bank: Vec<std.bytes.Bytes> = [
+        cue([8, 0, 24, 0, 40, 0, 56, 0, 72, 0, 88, 0]), cue([80, 0, 160, 0, 240, 0]),
+    ]
+    let mix = Mix.new()
+    let mono: [u8; 2] = [0, 0]
+    let stereo: [u8; 4] = [0, 0, 0, 0]
+    assert mix.play_stereo(0, bank)
+    assert mix.play(1, bank)
+    assert mix.render_stereo(bank, mut stereo)
+    assert std.bytes.eq(stereo, [11, 0, 13, 0])
+    assert mix.render(bank, mut mono)
+    assert std.bytes.eq(mono, [26, 0])
+    assert mix.render_stereo(bank, mut stereo)
+    assert std.bytes.eq(stereo, [39, 0, 41, 0])
+    assert mix.render_stereo(bank, mut stereo)
+    assert std.bytes.eq(stereo, [0, 0, 0, 0])
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn three_stereo_seconds(bank: [std.bytes.Bytes], mut pcm: [u8]) {
+    let mix = Mix.new()
+    for index in 1..6 { assert !mix.play_stereo(index, bank) }
+    for _ in 0..3 { assert mix.play_stereo(0, bank) }
+    assert mix.play(5, bank)
+    assert !mix.play_stereo(0, bank)
+    assert !mix.play(5, bank)
+    assert mix.render_stereo(bank, mut pcm)
+    // The mono voice has ended, so one more stereo voice fits.
+    assert mix.play_stereo(0, bank)
+    for _ in 1..180 {
+        assert !mix.play_stereo(0, bank)
+        assert mix.render_stereo(bank, mut pcm)
+    }
+}
+
+test "mono and stereo share four voices for three seconds without allocations" {
+    let longest = std.bytes.Bytes.zeroed(576000)
+    longest.put_u16_le(575996, 32768)
+    longest.put_u16_le(575998, 32767)
+    let bank: Vec<std.bytes.Bytes> = [
+        longest, cue([]), cue([1]), cue([1, 2, 3, 4, 5, 6]), std.bytes.Bytes.zeroed(576004),
+        cue([1, 0]),
+    ]
+    let pcm = Vec.filled<u8>(3200, 1)
+    three_stereo_seconds(bank, mut pcm)
+    // Three voices end on this frame. The fourth started one block later.
+    assert std.bytes.load_i16_le(pcm, 3196) == -12288
+    assert std.bytes.load_i16_le(pcm, 3198) == 12287
+}
+
+test "invalid stereo renders preserve output and all voice positions for retry" {
+    let bank: Vec<std.bytes.Bytes> = [cue([8, 0]), cue([16, 0, 32, 0])]
+    let resized: Vec<std.bytes.Bytes> = [cue([8, 0]), cue([16, 0, 32, 0, 0, 0, 0, 0])]
+    let mix = Mix.new()
+    assert mix.play(0, bank)
+    assert mix.play_stereo(1, bank)
+    let pcm: [u8; 4] = [1, 2, 3, 4]
+    for size in 1..4 { assert !mix.render_stereo(bank, mut pcm[..size]) }
+    assert !mix.render_stereo(bank[..1], mut pcm)
+    assert !mix.render_stereo(resized, mut pcm)
+    assert !mix.render(resized, mut pcm)
+    assert std.bytes.eq(pcm, [1, 2, 3, 4])
+    assert mix.render_stereo(bank, mut pcm)
+    assert std.bytes.eq(pcm, [3, 0, 5, 0])
+}
