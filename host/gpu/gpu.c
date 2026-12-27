@@ -16,6 +16,7 @@ enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
 enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 16 };
 // Vertex inputs: the expanded triangle list, then indexed instances without and with joints.
 enum { LIST, INSTANCED, SKINNED, INPUTS };
+enum { HIDDEN_FRAMES = 3 };
 
 typedef struct {
     SDL_GPUBuffer *vertices;
@@ -69,6 +70,8 @@ static struct Session {
     bool depth_read; // Passes can sample scene_depth.
     SceneDistance distance; // Replaces depth there when depth has several samples.
     HalfLayer half;
+    SDL_GPUFence *hidden[HIDDEN_FRAMES]; // Of frames that frame_hidden submitted.
+    Uint32 next_hidden;
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
@@ -121,9 +124,18 @@ static void release_fragments(void) {
     gpu.post_fs = NULL;
 }
 
+// Wait for a hidden frame, if any. SDL reuses a released fence at once, so release it afterwards.
+static bool settle(SDL_GPUFence **fence) {
+    bool done = !*fence || SDL_WaitForGPUFences(gpu.device, true, fence, 1);
+    if (*fence) SDL_ReleaseGPUFence(gpu.device, *fence);
+    *fence = NULL;
+    return done;
+}
+
 // Release the scene. Keep the device, the window, input state and the loading picture.
 static void release_scene(void) {
     SDL_GPUDevice *dev = gpu.device;
+    for (int i = 0; i < HIDDEN_FRAMES; ++i) settle(&gpu.hidden[i]);
     release_overlay(&gpu.overlay);
     release_vertices(&gpu.mesh);
     instances_close(&gpu.instances, dev);
@@ -1380,13 +1392,14 @@ static void draw_half(SDL_GPUCommandBuffer *cmd, bool depth) {
     half_over(&gpu.half, cmd, gpu.target.post ? gpu.scene[0].texture : gpu.color, scene_depth(), averaged_depth());
 }
 
-bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
+// Draw one frame. With a fence, neither show nor capture it.
+static bool draw_frame(bool depth, Uint8 *rgb, size_t len, SDL_GPUFence **fence) {
     Target t = gpu.target;
     bool capture = len != 0;
     if (!layers_complete(&gpu.layers) || !textures_complete(&gpu.textures)) return false;
     layers_trim(&gpu.layers, gpu.device);
     textures_trim(&gpu.textures, gpu.device);
-    if ((!gpu.mesh.count && !gpu.instances.meshes) || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
+    if ((!gpu.mesh.count && !gpu.instances.meshes) || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window && !fence))
         return SDL_SetError("invalid GPU session or RGB buffer size");
     if (capture && !ensure_download()) return error("download buffer");
     // Keep completed pipelines on failure so a retry builds only missing modes.
@@ -1404,11 +1417,11 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     }
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("command buffer");
-    SDL_GPUTexture *swap;
+    SDL_GPUTexture *swap = NULL;
     Uint32 w, h;
-    if (!acquire_swapchain(cmd, &swap, &w, &h)) return false;
+    if (!fence && !acquire_swapchain(cmd, &swap, &w, &h)) return false;
     // A minimized window can still render a fresh frame for capture.
-    if (gpu.window && !swap && !capture) {
+    if (gpu.window && !swap && !capture && !fence) {
         SDL_Delay(16);
         return SDL_SubmitGPUCommandBuffer(cmd);
     }
@@ -1457,12 +1470,32 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     if (swap) present(cmd, gpu.color, t.width, t.height, swap, w, h);
     if (capture) {
         if (!readback(cmd, gpu.color, gpu.download, t.width, t.height, rgb)) return false;
+    } else if (fence) {
+        if (!(*fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd))) return error("submit");
     } else if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("present");
     instances_submitted(&gpu.instances);
     passes_submitted(&gpu.passes);
     gpu.drawn = true;
     release_picture(); // This scene has its own picture now.
     return true;
+}
+
+bool gpu_frame(bool depth, Uint8 *rgb, size_t len) { return draw_frame(depth, rgb, len, NULL); }
+
+
+bool gpu_frame_hidden(bool depth) {
+    // Wait for the oldest one, so that at most HIDDEN_FRAMES are in flight, as with a display.
+    if (!settle(&gpu.hidden[gpu.next_hidden])) return error("wait");
+    if (!draw_frame(depth, NULL, 0, &gpu.hidden[gpu.next_hidden])) return false;
+    gpu.next_hidden = (gpu.next_hidden + 1) % HIDDEN_FRAMES;
+    return true;
+}
+
+bool gpu_finish(void) {
+    if (!gpu.device) return SDL_SetError("finish requires an open session");
+    for (int i = 0; i < HIDDEN_FRAMES; ++i)
+        if (!settle(&gpu.hidden[i])) return error("wait");
+    return SDL_WaitForGPUIdle(gpu.device) || error("wait");
 }
 
 // SDL frees released memory only after the GPU finishes with it. With a window, Vulkan

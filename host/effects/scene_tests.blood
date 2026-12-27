@@ -16,7 +16,7 @@ test "the list holds whole triangles with the fire at the end" {
 
 test "the camera's rays reach the corners of the picture" {
     let s = Scene { width: 1600, height: 900, solid: 0, count: 0 }
-    let p = params(s, 2.0, true)
+    let p = params(s, 2.0, true, false)
     // A point 5 ahead of the camera and moved to the top right edge lands on clip x = y = w.
     let at: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
     for i in 0..3 { at[i] = p[16 + i] + 5.0 * (p[28 + i] + p[20 + i] + p[24 + i]) }

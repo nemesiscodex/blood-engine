@@ -11,21 +11,30 @@ void main() {
     ivec2 first = ivec2(gl_FragCoord.xy * vec2(size) / vec2((size + 1) / 2) - 0.5);
     bool far = ((at.x + at.y) & 1) == 0;
     float best = far ? 2.0 : -1.0; // Nearness, 1 - depth.
-    for (int i = 0; i < 4; ++i) {
-        ivec2 pixel = first + ivec2(i & 1, i >> 1);
-        float here = 1.0 - texelFetch(scene_depth, min(pixel, size - 1), 0).r;
-        if (settings.x > 0.0) {
-            // A pixel that averages both sides of an edge lies between its neighbors. No surface is
-            // there, so take the neighbor that this texel stands for.
-            float least = here;
-            float most = here;
-            for (int k = 0; k < 9; ++k) {
-                float there = 1.0 - texelFetch(scene_depth, clamp(pixel + ivec2(k % 3, k / 3) - 1, ivec2(0), size - 1), 0).r;
-                least = min(least, there);
-                most = max(most, there);
-            }
-            if (least < here * (1.0 - settings.y) && here < most * (1.0 - settings.y)) here = far ? least : most;
+    if (settings.x == 0.0) {
+        for (int i = 0; i < 4; ++i) {
+            float here = 1.0 - texelFetch(scene_depth, min(first + ivec2(i & 1, i >> 1), size - 1), 0).r;
+            best = far ? min(best, here) : max(best, here);
         }
+        gl_FragDepth = 1.0 - best;
+        return;
+    }
+    // A pixel that averages both sides of an edge lies between its neighbors. No surface is there,
+    // so take the neighbor that this texel stands for. Read the four pixels and all around them.
+    float block[16];
+    for (int i = 0; i < 16; ++i)
+        block[i] = 1.0 - texelFetch(scene_depth, clamp(first + ivec2(i & 3, i >> 2) - 1, ivec2(0), size - 1), 0).r;
+    for (int i = 0; i < 4; ++i) {
+        int middle = 5 + (i & 1) + 4 * (i >> 1);
+        float here = block[middle];
+        float least = here;
+        float most = here;
+        for (int y = -4; y <= 4; y += 4)
+            for (int x = -1; x <= 1; ++x) {
+                least = min(least, block[middle + x + y]);
+                most = max(most, block[middle + x + y]);
+            }
+        if (least < here * (1.0 - settings.y) && here < most * (1.0 - settings.y)) here = far ? least : most;
         best = far ? min(best, here) : max(best, here);
     }
     gl_FragDepth = 1.0 - best;

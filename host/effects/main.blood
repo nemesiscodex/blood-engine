@@ -2,7 +2,8 @@ namespace effects
 
 priv const USAGE: str = "effects [--smoke]            show the scene. 1 switches fog, 2 the fire's size, 3 bloom, Escape closes
 effects --offscreen OUT.ppm [WIDTHxHEIGHT] [PART...]
-PART: no-fog, marched-fog, no-fire, full-size-fire, no-bloom, 2-samples, 4-samples"
+PART: no-fog, marched-fog, no-fire, full-size-fire, no-bloom, close, 2-samples, 4-samples
+effects --measure WIDTHxHEIGHT   print the GPU time of each part as JSON lines, for ./host/effects-measure"
 
 priv const WIDTH: u32 = 1280
 priv const HEIGHT: u32 = 720
@@ -40,6 +41,8 @@ priv fn parts_of(names: [str]) -> Option<(Parts, u32)> {
             parts.fire = 1
         } else if name == "no-bloom" {
             parts.bloom = false
+        } else if name == "close" {
+            parts.close = true
         } else if name == "2-samples" {
             samples = 2
         } else if name == "4-samples" {
@@ -91,8 +94,16 @@ priv fn show(smoke: bool) -> bool needs { gpu.Gpu, std.sys.Clock } {
 pub fn main() -> u8 {
     provide { std.sys.Host, gpu.Gpu } {
         let args = std.os.args()
+        let measured: Option<(u32, u32)> = if args.len() == 2 && args[0] == "--measure" { size(args[1]) } else { .None }
         let done = if args.is_empty() || (args.len() == 1 && args[0] == "--smoke") {
             show(args.len() == 1)
+        } else if measured is .Some(sides) {
+            measure(sides.0, sides.1) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cannot write the measurements")
+                    return 1
+                },
+            }
         } else if args.len() >= 2 && args[0] == "--offscreen" {
             let sized: Option<(u32, u32)> = if args.len() > 2 { size(args[2]) } else { .None }
             let names: u64 = if sized is .Some(_) { 3 } else { 2 }

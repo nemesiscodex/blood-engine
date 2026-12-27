@@ -815,6 +815,51 @@ In the window, 1 switches the fog, 2 the size of the fire and 3 the bloom. Offsc
 names such as `marched-fog`, which works out the same fog in the surface shader for every pixel.
 The two pictures differ by 0.03 of 255 steps on average.
 
+### Measure GPU time
+
+`./host/effects-measure` prints what each part adds at 2560 x 1440, or at a size you pass, in about
+half a minute. SDL has no GPU timestamps, so it uses two calls that any program can use:
+
+- `frame_hidden` draws a frame without showing or capturing it.
+- `finish` waits until the GPU is done.
+
+Call `finish`, read the clock, draw many frames, call `finish` and read the clock again. Then do
+the same without the part and subtract.
+
+```blood
+assert gpu.Gpu.finish()
+let start = std.sys.Clock.now()
+for _ in 0..30 { assert gpu.Gpu.frame_hidden(true) }
+assert gpu.Gpu.finish()
+let nanoseconds = (std.sys.Clock.now() - start) / 30
+```
+
+These are medians of nine rounds in milliseconds, from one Linux desktop with a Radeon RX 6800 series GPU. The
+range within a run was mostly below 0.01, and up to 0.04 while the GPU changed its clock. Two and
+four samples came out alike.
+
+| Part at 2560 x 1440 | 1 sample | 4 samples |
+| --- | --- | --- |
+| Scene alone | 0.14 | 0.19 |
+| Fog from two passes | 0.04 | 0.04 |
+| Fog lookup while the passes rest | below 0.01 | 0.01 |
+| The same fog, 64 steps in every pixel | 5.46 | 5.54 |
+| Bloom | 0.08 | 0.08 |
+| Close fire, about half of the picture, full size | 0.69 | 0.69 |
+| Close fire, half size | 0.24 | 0.30 |
+| Distant fires, full size | 0.06 | 0.07 |
+| Distant fires, half size | 0.08 | 0.15 |
+| Depth from the second output | not needed | 0.06 |
+
+**The half-size layer has a price of its own**, about 0.06 ms here with one sample and 0.13 ms with
+more, because it reads the depth of the whole picture. It pays off for fire or smoke that covers
+much of the screen in several sheets, not for a few distant torches. A program can choose per
+frame, because `premultiplied` may change with every `spans` call.
+
+**Constants or a table.** 1024 colors cost the same per frame both ways, 0.13 ms. But the first
+frame with the constants took 100 ms and with the table 3 ms, because the driver compiles the
+constants into the shader. Compiled shaders were not kept on disk for this comparison.
+
 ## Cast shadows from a point light
 
 Set `Target.shadow_size` to the side of one square face in pixels (1 through

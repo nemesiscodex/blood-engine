@@ -1,0 +1,22 @@
+#!/bin/sh
+# Print the GPU milliseconds of fog, half-size fire, bloom and tables in the effects example.
+# The optional argument is the picture size, 2560x1440 by default. --build only compiles and
+# --run SIZE only measures, for under a minute, so a shared machine can lock the GPU for that alone.
+# The program's JSON lines are in host/target/fx/measure.json afterwards.
+set -eu
+cd "$(dirname "$0")"
+build=1
+run=1
+case "${1:-}" in
+    --build) run= ;;
+    --run) build=; shift ;;
+esac
+if [ -n "$build" ]; then sh effects/build.sh; fi
+if [ -z "$run" ]; then exit 0; fi
+size=${1:-2560x1440}
+out=target/fx/measure.json
+# Mesa and NVIDIA would load the compiled shaders of an earlier run from disk.
+MESA_SHADER_CACHE_DISABLE=true __GL_SHADER_DISK_CACHE=0 target/fx/effects --measure "$size" >"$out"
+echo "$size, median of 9 rounds (lowest to highest). A part's time is what it adds to the scene."
+jq -r 'if .first_frame_ms then "\(.part): first frame \(.first_frame_ms) ms (\(.low) to \(.high))"
+    else "\(.samples) sample\(if .samples == 1 then "" else "s" end), \(.part): \(.ms) ms (\(.low) to \(.high)), whole frame \(.frame_ms) ms" end' "$out"

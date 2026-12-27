@@ -31,6 +31,8 @@ pub struct Parts {
     /// Span.premultiplied of the fire, or 0 to leave it out.
     pub fire: u32 = gpu.BLEND_HALF
     pub bloom: bool = true
+    /// Look into the near fire from so close that its sheets fill the picture.
+    pub close: bool = false
 }
 
 @derive(Copy)
@@ -182,16 +184,17 @@ pub fn open(width: u32, height: u32, samples: u32, window: bool) -> Option<Scene
     let list = textures(width, height)
     let count = built.0.len() / 16
     let opened = gpu.Gpu.surface_no_cull(count, target, window, one, white, one, white) && gpu.Gpu.upload(built.0) &&
-        gpu.Gpu.textures(list) && gpu.Gpu.tables([16]) && gpu.Gpu.depth_source(gpu.DepthSource { near: NEAR, far: FAR }) &&
+        // Table 0 holds the lights. Only the measuring command fills table 1.
+        gpu.Gpu.textures(list) && gpu.Gpu.tables([16, 4096]) && gpu.Gpu.depth_source(gpu.DepthSource { near: NEAR, far: FAR }) &&
         gpu.Gpu.half_layer(gpu.HALF_EDGE) && add_passes(list)
     if !opened { return .None }
     .Some(Scene { width, height, solid: built.1, count: count.to_u32() })
 }
 
 // The view matrix in rows, then what fog.glsl names. The camera sways from side to side.
-priv fn params(s: Scene, seconds: f32, bloom: bool) -> Vec<f32> {
-    let eye: [f32; 3] = [0.9 * std.f32.sin(seconds * 0.35), 1.75, 7.2]
-    let forward = unit([-eye[0] * 0.6, -0.12, -7.2])
+priv fn params(s: Scene, seconds: f32, bloom: bool, close: bool) -> Vec<f32> {
+    let eye: [f32; 3] = if close { [-1.0, 1.4, 4.0] } else { [0.9 * std.f32.sin(seconds * 0.35), 1.75, 7.2] }
+    let forward = if close { [0.0f32, 0.0, -1.0] } else { unit([-eye[0] * 0.6, -0.12, -7.2]) }
     let right = unit(cross(forward, [0.0, 1.0, 0.0]))
     let up = cross(right, forward)
     let tall: f32 = 0.52 // Tangent of half the vertical field of view.
@@ -241,7 +244,7 @@ pub fn prepare(s: Scene, parts: Parts, seconds: f32) -> bool needs { gpu.Gpu } {
     let solid = gpu.Span { first: 0, count: s.solid }
     let flames = gpu.Span { first: s.solid, count: s.count - s.solid, premultiplied: parts.fire, shader: FLAME_SHADER }
     let chosen = if parts.fire == 0 { gpu.Gpu.spans([solid]) } else { gpu.Gpu.spans([solid, flames]) }
-    if !chosen || !gpu.Gpu.shade(parts.shader) || !gpu.Gpu.params(params(s, seconds, parts.bloom)) ||
+    if !chosen || !gpu.Gpu.shade(parts.shader) || !gpu.Gpu.params(params(s, seconds, parts.bloom, parts.close)) ||
         !gpu.Gpu.table(0, 0, lights(seconds)) { return false }
     for pass in 0..PASSES {
         if (if pass < 2 { parts.fog_passes } else { parts.bloom }) && !gpu.Gpu.run(pass) { return false }

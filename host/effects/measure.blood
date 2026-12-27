@@ -1,0 +1,150 @@
+namespace effects
+
+// GPU milliseconds of each part at one picture size. SDL has no timestamps, so this times many
+// frames between two waits for the GPU and subtracts the same frames without the part.
+
+priv const ROUNDS: u64 = 9
+priv const FRAMES: u64 = 30
+
+// surface_4.frag keeps 1024 colors as constants and surface_5.frag reads them from table 1.
+priv const CONSTANT_SHADER: u32 = 4
+priv const TABLE_SHADER: u32 = 5
+
+/// One picture to time. Its cost is the difference to the case with number base.
+priv struct Case {
+    name: str
+    parts: Parts
+    base: u64 = 0
+    depth: bool = false // Run a tiny pass that reads SCENE_DEPTH.
+}
+
+priv const BARE: Parts = Parts { shader: 2, fog_passes: false, fire: 0, bloom: false }
+priv const CLOSE: Parts = Parts { shader: 2, fog_passes: false, fire: 0, bloom: false, close: true }
+
+priv fn cases(samples: u32) -> Vec<Case> {
+    let list = [
+        Case { name: "scene without effects", parts: BARE },
+        Case { name: "fog: two passes and one lookup", parts: Parts { shader: 0, fog_passes: true, fire: 0, bloom: false } },
+        Case { name: "fog: lookup alone, passes idle", parts: Parts { shader: 0, fog_passes: false, fire: 0, bloom: false } },
+        Case { name: "fog: 64 steps in every pixel", parts: Parts { shader: 3, fog_passes: false, fire: 0, bloom: false } },
+        Case { name: "fire: half size", parts: Parts { shader: 2, fog_passes: false, fire: gpu.BLEND_HALF, bloom: false } },
+        Case { name: "fire: full size", parts: Parts { shader: 2, fog_passes: false, fire: 1, bloom: false } },
+        Case { name: "close fire: none", parts: CLOSE },
+        Case { name: "close fire: half size", parts: Parts { shader: 2, fog_passes: false, fire: gpu.BLEND_HALF, bloom: false, close: true }, base: 6 },
+        Case { name: "close fire: full size", parts: Parts { shader: 2, fog_passes: false, fire: 1, bloom: false, close: true }, base: 6 },
+        Case { name: "bloom: nine passes", parts: Parts { shader: 2, fog_passes: false, fire: 0 } },
+        Case { name: "all: passes and half size", parts: Parts {} },
+        Case { name: "all: per pixel and full size", parts: Parts { shader: 3, fog_passes: false, fire: 1 } },
+    ]
+    if samples == 1 {
+        list.push(Case { name: "1024 colors as constants", parts: Parts { shader: CONSTANT_SHADER, fog_passes: false, fire: 0, bloom: false } })
+        list.push(Case { name: "1024 colors in a table", parts: Parts { shader: TABLE_SHADER, fog_passes: false, fire: 0, bloom: false } })
+    } else {
+        list.push(Case { name: "depth from the second output", parts: BARE, depth: true })
+    }
+    list
+}
+
+// The colors that table.frag computes for its constants.
+priv fn colors() -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(4096)
+    for i in 0..1024 {
+        for step in [0.618034f32, 0.414214, 0.732051] {
+            let value = i.to_f32() * step
+            out.push(value - std.f32.floor(value))
+        }
+        out.push(1.0)
+    }
+    out
+}
+
+priv fn draw(s: Scene, one: Case, count: u64) -> bool needs { gpu.Gpu } {
+    for i in 0..count {
+        if !prepare(s, one.parts, 2.0 + i.to_f32() / 60.0) { return false }
+        if one.depth && !gpu.Gpu.run(PASSES) { return false }
+        if !gpu.Gpu.frame_hidden(true) { return false }
+    }
+    gpu.Gpu.finish()
+}
+
+priv fn sorted(values: [f64]) -> Vec<f64> {
+    let out = values.to_vec()
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+priv fn number(x: f64) -> str {
+    let thousandths = std.f64.round(std.f64.abs(x) * 1000.0).to_u64()
+    let sign = if x < 0.0 && thousandths > 0 { "-" } else { "" }
+    let zeros = if thousandths % 1000 < 10 { "00" } else if thousandths % 1000 < 100 { "0" } else { "" }
+    "$sign${thousandths / 1000}.$zeros${thousandths % 1000}"
+}
+
+// One JSON line: the median and the range of the rounds.
+priv fn row(samples: u32, name: str, unit: str, values: [f64], frame: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = sorted(values)
+    std.sys.Stdio.write_out("{\"samples\":$samples,\"part\":\"$name\",\"$unit\":${number(s[s.len() / 2])},\"low\":${number(s[0])},\"high\":${number(s[s.len() - 1])}$frame}\n")?
+}
+
+// The time of a first frame with a new fragment shader, most of which compiles the shader. Drivers
+// keep compiled shaders on disk, so effects-measure turns that off where it can.
+priv fn measure_first_frames() -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let first: Vec<Vec<f64>> = [[], []]
+    for _ in 0..5 {
+        let .Some(s) = open(64, 64, 1, false) else { return false }
+        defer gpu.Gpu.close()
+        if !draw(s, Case { name: "", parts: BARE }, 1) { return false }
+        for i in 0..2 {
+            let parts = BARE
+            parts.shader = if i == 0 { CONSTANT_SHADER } else { TABLE_SHADER }
+            let start = std.sys.Clock.now()
+            if !draw(s, Case { name: "", parts }, 1) { return false }
+            first[i].push((std.sys.Clock.now() - start).to_f64() / 1_000_000.0)
+        }
+    }
+    row(1, "1024 colors as constants", "first_frame_ms", first[0], "")?
+    row(1, "1024 colors in a table", "first_frame_ms", first[1], "")?
+    true
+}
+
+priv fn measure_parts(width: u32, height: u32, samples: u32) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    defer gpu.Gpu.close()
+    let .Some(s) = open(width, height, samples, false) else { return false }
+    if !gpu.Gpu.table(1, 0, colors()) { return false }
+    if samples > 1 {
+        // One group of 64 threads costs nothing itself, but makes the frame convert the depth.
+        let touch = gpu.Pass { groups: [1, 1, 1], group_size: [8, 8, 1], every_frame: 0, after: 1, vec4s: 1 }
+        if !gpu.Gpu.pass("bloom_down", touch, [gpu.SCENE_DEPTH], [gpu.Output { texture: DOWN + DOWNS - 1 }]) { return false }
+    }
+    let list = cases(samples)
+    let times: Vec<Vec<f64>> = [[] for _ in list]
+    // The first round builds pipelines and lets the GPU raise its clock.
+    for round in 0..ROUNDS + 1 {
+        for i in 0..list.len() {
+            if !draw(s, list[i], 2) { return false }
+            let start = std.sys.Clock.now()
+            if !draw(s, list[i], FRAMES) { return false }
+            let ms = (std.sys.Clock.now() - start).to_f64() / 1_000_000.0 / FRAMES.to_f64()
+            if round > 0 { times[i].push(ms) }
+        }
+    }
+    for i in 0..list.len() {
+        // Subtract within a round, because the clock drifts between rounds.
+        let base = list[i].base
+        let added = if i == 0 { times[0].clone() } else { [times[i][round] - times[base][round] for round in 0..ROUNDS] }
+        let whole = sorted(times[i])
+        row(samples, list[i].name, "ms", added, ",\"frame_ms\":${number(whole[ROUNDS / 2])}")?
+    }
+    true
+}
+
+// Print one JSON line per part. Leave out 2 samples where the GPU lacks them.
+priv fn measure(width: u32, height: u32) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if !measure_first_frames()? { return false }
+    for samples in [1u32, 2, 4] {
+        if measure_parts(width, height, samples)? { continue }
+        if samples == 2 && gpu.error_text().starts_with("GPU does not support 2x") { continue }
+        return false
+    }
+    true
+}

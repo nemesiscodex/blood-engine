@@ -423,6 +423,13 @@ pub extern service Gpu {
     /// Cache pipelines on first use of each depth, blend and culling combination.
     /// Pipeline creation failure returns false and preserves the selection for retry.
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
+    /// Draw the same frame as frame would, but neither show nor capture it. With finish this
+    /// measures GPU time: call finish, read the clock, draw many frames, call finish and read the
+    /// clock again. Works with and without a window. Waits while three earlier ones are in flight.
+    /// Same checks as frame.
+    fn frame_hidden(depth: bool) -> bool = "gpu_frame_hidden"
+    /// Wait until the GPU has done everything submitted so far. Reject a closed session.
+    fn finish() -> bool = "gpu_finish"
     /// Drain events. Return 1 for close or Escape, 2 for odd Space presses, otherwise 0.
     fn poll() -> u8 = "gpu_poll"
     /// Drain events like poll, but leave Escape to the caller via KEY_ESCAPE.
