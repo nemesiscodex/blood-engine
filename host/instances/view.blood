@@ -1,0 +1,76 @@
+namespace instances
+
+/// A perspective camera and one point light with a finite range, all in world units.
+pub struct View {
+    /// Rows of the view-projection matrix, then the light position and range.
+    pub params: [f32; 32]
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
+}
+
+priv fn unit(a: [f32; 3]) -> [f32; 3] {
+    let scale = 1.0 / std.f32.sqrt(dot(a, a))
+    [a[0] * scale, a[1] * scale, a[2] * scale]
+}
+
+/// Look from eye to target with a 60 degree vertical field, y up and depth from 0 to 1.
+pub fn view(eye: [f32; 3], target: [f32; 3], aspect: f32, far: f32, light: [f32; 4]) -> View {
+    let near: f32 = 0.1
+    let forward = unit([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]])
+    let right = unit(cross(forward, [0.0, 1.0, 0.0]))
+    let up = cross(right, forward)
+    let zoom: f32 = 1.7320508
+    let out = View { params: [0.0; 32] }
+    for i in 0..3 {
+        out.params[i] = right[i] * zoom / aspect
+        out.params[4 + i] = up[i] * zoom
+        out.params[8 + i] = forward[i] * far / (far - near)
+        out.params[12 + i] = forward[i]
+    }
+    out.params[3] = -dot(right, eye) * zoom / aspect
+    out.params[7] = -dot(up, eye) * zoom
+    out.params[11] = -(dot(forward, eye) + near) * far / (far - near)
+    out.params[15] = -dot(forward, eye)
+    for i in 0..4 { out.params[16 + i] = light[i] }
+    out
+}
+
+/// Whether a sphere can touch the camera's view. May keep a few that miss it near corners.
+pub fn camera_sees(v: View, center: [f32; 3], radius: f32) -> bool {
+    let p = v.params
+    for plane in 0..6 {
+        // The sides are w + x, w - x, w + y and w - y. Depth adds z and w - z.
+        let row = plane / 2
+        let sign: f32 = if plane % 2 == 0 { 1.0 } else { -1.0 }
+        let base: f32 = if plane == 4 { 0.0 } else { 1.0 }
+        let q: [f32; 4] = [0.0; 4]
+        for i in 0..4 { q[i] = base * p[12 + i] + sign * p[4 * row + i] }
+        let normal: [f32; 3] = [q[0], q[1], q[2]]
+        let size = std.f32.sqrt(dot(normal, normal))
+        // Skip a plane without direction, which rounding can leave when far is large.
+        if size > 0.000001 && dot(normal, center) + q[3] < -radius * size { return false }
+    }
+    true
+}
+
+/// The faces of the light's shadow atlas that a sphere can touch, as bits 0 to 5 for
+/// +x, -x, +y, -y, +z and -z. Zero when the sphere is out of range.
+pub fn light_faces(v: View, center: [f32; 3], radius: f32) -> u32 {
+    let d: [f32; 3] = [center[0] - v.params[16], center[1] - v.params[17], center[2] - v.params[18]]
+    let reach = v.params[19] + radius
+    if dot(d, d) > reach * reach { return 0 }
+    let faces: u32 = 0
+    let slack = radius * 1.4142137
+    for axis in 0..3 {
+        let a = std.f32.abs(d[(axis + 1) % 3])
+        let b = std.f32.abs(d[(axis + 2) % 3])
+        let side = std.num.max(a, b) - slack
+        if d[axis] >= side { faces |= 1u32 << (2 * axis).to_u32() }
+        if -d[axis] >= side { faces |= 2u32 << (2 * axis).to_u32() }
+    }
+    faces
+}

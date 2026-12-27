@@ -1,0 +1,201 @@
+namespace instances
+
+priv const ROUNDS: u64 = 150
+priv const WARMUP: u64 = 6
+
+// Draw nothing, one expanded list, or instances. Every round draws one frame of each.
+priv const EMPTY: u64 = 0
+priv const BEFORE: u64 = 1
+priv const AFTER: u64 = 2
+
+// Milliseconds per counted round, indexed by configuration.
+priv struct Timings {
+    calls: Vec<Vec<f64>> // From posing or culling up to the frame call.
+    total: Vec<Vec<f64>> // Until the GPU finished and the picture was copied back.
+}
+
+priv fn timings() -> Timings { Timings { calls: [[], [], []], total: [[], [], []] } }
+
+// Capture one frame and record both times. Skip the warmup rounds.
+priv fn finish(mut t: Timings, round: u64, mode: u64, start: u64, mut rgb: Vec<u8>) -> bool needs { gpu.Gpu, std.sys.Clock } {
+    let called = std.sys.Clock.now()
+    let size = rgb.len()
+    if !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, size)) { return false }
+    let done = std.sys.Clock.now()
+    if round >= WARMUP {
+        t.calls[mode].push((called - start).to_f64() / 1_000_000.0)
+        t.total[mode].push((done - start).to_f64() / 1_000_000.0)
+    }
+    true
+}
+
+priv fn number(x: f64) -> str {
+    let hundredths = std.f64.round(std.f64.abs(x) * 100.0).to_u64()
+    let sign = if x < 0.0 && hundredths > 0 { "-" } else { "" }
+    let zero = if hundredths % 100 < 10 { "0" } else { "" }
+    "$sign${hundredths / 100}.$zero${hundredths % 100}"
+}
+
+priv fn percentile(values: Vec<f64>, percent: u64) -> f64 {
+    let sorted = values.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted[(sorted.len() - 1) * percent / 100]
+}
+
+priv fn spread(values: Vec<f64>) -> str {
+    "${number(percentile(values, 50))} (${number(percentile(values, 10))} to ${number(percentile(values, 90))})"
+}
+
+// Time beyond the empty frame, between medians and between the 10% values.
+priv fn added(t: Timings, mode: u64) -> str {
+    let median = percentile(t.total[mode], 50) - percentile(t.total[EMPTY], 50)
+    let quiet = percentile(t.total[mode], 10) - percentile(t.total[EMPTY], 10)
+    "${number(median)} (${number(quiet)} quiet)"
+}
+
+priv fn report(name: str, t: Timings) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  $name, CPU ms before frame:  before ${spread(t.calls[BEFORE])}, after ${spread(t.calls[AFTER])}\n")?
+    std.sys.Stdio.write_out("  $name, whole frame ms:       before ${spread(t.total[BEFORE])}, after ${spread(t.total[AFTER])}, empty ${spread(t.total[EMPTY])}\n")?
+    std.sys.Stdio.write_out("  $name, added CPU + GPU ms:   before ${added(t, BEFORE)}, after ${added(t, AFTER)}\n")?
+}
+
+// Compare the last frames of both paths, which show the same round.
+priv fn compare(a: [u8], b: [u8]) -> str {
+    let differing: u64 = 0
+    for i in 0..a.len() / 3 {
+        if a[3*i] != b[3*i] || a[3*i + 1] != b[3*i + 1] || a[3*i + 2] != b[3*i + 2] { differing += 1 }
+    }
+    "  pixels that differ between before and after: $differing of ${a.len() / 3}\n"
+}
+
+priv fn megabytes(bytes: u64) -> str { number(bytes.to_f64() / 1_000_000.0) }
+
+priv fn clear() -> bool needs { gpu.Gpu } {
+    gpu.Gpu.spans([]) && gpu.Gpu.casters([]) && gpu.Gpu.visible([]) && gpu.Gpu.visible_casters([])
+}
+
+priv fn frames() -> Vec<Vec<u8>> {
+    let size = 3 * WIDTH.to_u64() * HEIGHT.to_u64()
+    [Vec.filled<u8>(size, 0) for _ in 0..3]
+}
+
+// Four eels in the main pass and in all six shadow faces, posed again for every frame.
+priv fn measure_eels(s: Shapes) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let placed = eels()
+    let corners = s.meshes[0].index_count.to_u64()
+    let list = Vec.filled<f32>(4 * 16 * corners, 0.0)
+    if !open_session(4 * corners, false) { return false }
+    defer gpu.Gpu.close()
+    if !gpu.Gpu.params(eel_view().params) || !gpu.Gpu.upload(list) { return false }
+    if !gpu.Gpu.meshes(s.meshes[..1], s.vertices, s.indices, s.skins, 4, 4 * EEL_JOINTS.to_u32()) { return false }
+    if !gpu.Gpu.instances(placed) { return false }
+
+    let joints = Vec.filled<f32>(4 * 12 * EEL_JOINTS, 0.0)
+    let scratch = Vec.filled<f32>(6 * s.skins.len(), 0.0)
+    let all = (4 * corners).to_u32()
+    let shown = frames()
+    let t = timings()
+    for round in 0..WARMUP + ROUNDS {
+        for k in 0..3 {
+            // Rotate the order so no configuration always follows the slowest one.
+            let mode = (round + k) % 3
+            if !clear() { return false }
+            let start = std.sys.Clock.now()
+            if mode != EMPTY { pose_all(round, mut joints) }
+            if mode == BEFORE {
+                for i in 0..4 {
+                    let first = 12 * EEL_JOINTS * i
+                    expand(s, placed[i], joints[first..first + 12 * EEL_JOINTS], mut scratch,
+                        mut list.items.slice_mut(16 * corners * i, 16 * corners * (i + 1)))
+                }
+                if !gpu.Gpu.patch(0, list) || !gpu.Gpu.spans([gpu.Span { first: 0, count: all }]) ||
+                    !gpu.Gpu.casters([gpu.Caster { first: 0, count: all }]) { return false }
+            }
+            if mode == AFTER && (!gpu.Gpu.joints(0, joints) || !gpu.Gpu.visible([0, 1, 2, 3]) ||
+                !gpu.Gpu.visible_casters([gpu.InstanceCaster { instance: i } for i in 0u32..4])) { return false }
+            if !finish(mut t, round, mode, start, mut shown[mode]) { return false }
+        }
+    }
+    report("figures", t)?
+    std.sys.Stdio.write_out(compare(shown[BEFORE], shown[AFTER]))?
+    true
+}
+
+// Every copy of the field as one list. firsts holds the first vertex of each copy, then the end.
+priv fn expand_field(s: Shapes, placed: [gpu.Instance], firsts: [u32]) -> Vec<f32> {
+    let list = Vec.filled<f32>(16 * firsts[placed.len()].to_u64(), 0.0)
+    let scratch = Vec.filled<f32>(6 * s.skins.len(), 0.0)
+    for i in 0..placed.len() {
+        expand(s, placed[i], [], mut scratch, mut list.items.slice_mut(16 * firsts[i].to_u64(), 16 * firsts[i + 1].to_u64()))
+    }
+    list
+}
+
+// The field through spans and through instances, culled the same way for every frame.
+priv fn measure_field(s: Shapes) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let placed = field(35)
+    let firsts = Vec.with_capacity<u32>(placed.len() + 1)
+    let corners: u32 = 0
+    for copy in placed {
+        firsts.push(corners)
+        corners += s.meshes[copy.mesh.to_u64()].index_count
+    }
+    firsts.push(corners)
+    if !open_session(corners.to_u64(), false) { return false }
+    defer gpu.Gpu.close()
+    let v = field_view()
+    if !gpu.Gpu.params(v.params) || !gpu.Gpu.upload(expand_field(s, placed, firsts)) { return false }
+    if !gpu.Gpu.meshes(s.meshes, s.vertices, s.indices, s.skins, placed.len().to_u32(), EEL_JOINTS.to_u32()) { return false }
+    if !gpu.Gpu.instances(placed) { return false }
+
+    let chosen = Selection { visible: [], casters: [] }
+    let spans: Vec<gpu.Span> = []
+    let casters: Vec<gpu.Caster> = []
+    let shown = frames()
+    let t = timings()
+    for round in 0..WARMUP + ROUNDS {
+        for k in 0..3 {
+            let mode = (round + k) % 3
+            if !clear() { return false }
+            let start = std.sys.Clock.now()
+            if mode != EMPTY { choose(v, placed, mut chosen) }
+            if mode == BEFORE {
+                spans.clear()
+                casters.clear()
+                for i in chosen.visible {
+                    let first = firsts[i.to_u64()]
+                    spans.push(gpu.Span { first, count: firsts[i.to_u64() + 1] - first })
+                }
+                for c in chosen.casters {
+                    let first = firsts[c.instance.to_u64()]
+                    casters.push(gpu.Caster { first, count: firsts[c.instance.to_u64() + 1] - first, faces: c.faces })
+                }
+                if !gpu.Gpu.spans(spans) || !gpu.Gpu.casters(casters) { return false }
+            }
+            if mode == AFTER && (!gpu.Gpu.visible(chosen.visible) || !gpu.Gpu.visible_casters(chosen.casters)) { return false }
+            if !finish(mut t, round, mode, start, mut shown[mode]) { return false }
+        }
+    }
+    let list_bytes = 64 * corners.to_u64()
+    let mesh_bytes = 4 * s.vertices.len() + 4 * s.indices.len() + 12 * s.skins.len()
+    // An instance takes 72 bytes and seven u32 entries, for the main pass and six faces.
+    let instance_bytes = placed.len() * (72 + 7 * 4) + 48 * EEL_JOINTS
+    std.sys.Stdio.write_out("  scenery: $corners expanded vertices, ${chosen.visible.len()} copies in view, ${chosen.casters.len()} casting\n")?
+    std.sys.Stdio.write_out("  scenery, vertex memory MB:   before ${megabytes(list_bytes)}, after ${megabytes(mesh_bytes + instance_bytes)}. The host keeps staging of ${megabytes(list_bytes)} and ${megabytes(instance_bytes)}\n")?
+    report("scenery", t)?
+    std.sys.Stdio.write_out(compare(shown[BEFORE], shown[AFTER]))?
+    true
+}
+
+priv fn measure() -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let s = shapes()?
+    std.sys.Stdio.write_out("$WIDTH x $HEIGHT, $ROUNDS rounds per pass, each value is median (10% to 90%)\n")?
+    std.sys.Stdio.write_out("quiet compares the 10% values. Trust it when other GPU programs widen the empty frame's range\n")?
+    std.sys.Stdio.write_out("figures: 4 of ${s.meshes[0].index_count} expanded vertices and $EEL_JOINTS joints, main pass and all six shadow faces\n")?
+    std.sys.Stdio.write_out("scenery: 7000 copies of $RING_MESHES meshes\n")?
+    for pass in 1..4 {
+        std.sys.Stdio.write_out("pass $pass\n")?
+        if !measure_eels(s)? || !measure_field(s)? { return false }
+    }
+    true
+}

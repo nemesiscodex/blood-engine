@@ -51,8 +51,8 @@ priv fn capture(target: gpu.Target, depth: bool) -> Vec<u8> needs { gpu.Gpu } {
 }
 
 // The same rigid and skinned scene through upload and through instances, byte for byte.
-priv fn equal_pixels(samples: u32, noCull: bool) needs { gpu.Gpu } {
-    let target = gpu.Target { width: 96, height: 64, r: 0.0, g: 0.0, b: 0.25, samples }
+priv fn equal_pixels(samples: u32, noCull: bool, post: u32, vec4s: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 96, height: 64, r: 0.0, g: 0.0, b: 0.25, samples, post, uniform_vec4s: vec4s }
     let size = gpu.ImageSize { width: 1, height: 1 }
     let white = Vec.filled<u8>(8, 255)
     if noCull {
@@ -61,7 +61,7 @@ priv fn equal_pixels(samples: u32, noCull: bool) needs { gpu.Gpu } {
         assert gpu.Gpu.surface(20_000, target, false, size, white, size, white)
     }
     defer gpu.Gpu.close()
-    let params = Vec.filled<f32>(32, 0.0)
+    let params = Vec.filled<f32>(4 * vec4s.to_u64(), 0.0)
     params[0] = 1.0
     params[2] = 1.0
     assert gpu.Gpu.params(params)
@@ -140,6 +140,23 @@ priv fn equal_pixels(samples: u32, noCull: bool) needs { gpu.Gpu } {
 priv fn cell(pixel: u32, red: f32) -> gpu.Instance {
     let x = (pixel.to_f32() - 1.0) * 0.67
     gpu.Instance { transform: place(1.0, x, 0.0, 0.0), values: [red, 0.0, 0.0, 0.0], mesh: 0 }
+}
+
+// No instanced.vert lies beside this copy of the probe. The session must survive that.
+priv fn missing_shaders() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 1.0, g: 0.0, b: 0.0 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    defer gpu.Gpu.close()
+    let mesh = gpu.Mesh { first_index: 0, index_count: 3, first_vertex: 0, vertex_count: 1 }
+    let corner = Vec.filled<f32>(16, 2.0)
+    assert !gpu.Gpu.meshes([mesh], corner, [0, 0, 0], [], 1, 0)
+    assert gpu.error_text().contains("instanced.vert")
+    let rgb = Vec.filled<u8>(3, 0)
+    assert !gpu.Gpu.instances([]) && !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3))
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 2.0))
+    pixel(255, 0)
 }
 
 priv fn failed_with(ok: bool, message: str) -> bool needs { gpu.Gpu } {

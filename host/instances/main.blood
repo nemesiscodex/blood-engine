@@ -1,0 +1,107 @@
+namespace instances
+
+priv const WIDTH: u32 = 1920
+priv const HEIGHT: u32 = 1080
+
+priv fn open_session(capacity: u64, window: bool) -> bool needs { gpu.Gpu } {
+    let target = gpu.Target { width: WIDTH, height: HEIGHT, r: 0.05, g: 0.08, b: 0.12, shadow_size: 512 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    gpu.Gpu.surface(capacity, target, window, size, white, size, white)
+}
+
+priv fn aspect() -> f32 { WIDTH.to_f32() / HEIGHT.to_f32() }
+
+// Close to the four eels, which fill most of the frame.
+priv fn eel_view() -> View { view([0.0, 6.0, 8.0], [0.0, 1.5, 0.0], aspect(), 60.0, [0.5, 5.5, 1.0, 14.0]) }
+
+// Above the field, with about half of it in view.
+priv fn field_view() -> View { view([0.0, 14.0, 60.0], [0.0, 0.0, 10.0], aspect(), 200.0, [0.0, 7.0, 25.0, 30.0]) }
+
+priv struct Selection {
+    visible: Vec<u32>
+    casters: Vec<gpu.InstanceCaster>
+}
+
+// Test a sphere around each copy once per frame. Mesh 0 is the eel, which stays within
+// its length of the first joint.
+priv fn choose(v: View, placed: [gpu.Instance], mut out: Selection) {
+    out.visible.clear()
+    out.casters.clear()
+    for i in 0..placed.len() {
+        let t = placed[i].transform
+        let center: [f32; 3] = [t[3], t[7], t[11]]
+        let radius: f32 = if placed[i].mesh == 0 { 9.5 } else { 1.8 }
+        if camera_sees(v, center, radius) { out.visible.push(i.to_u32()) }
+        let faces = light_faces(v, center, radius)
+        if faces != 0 { out.casters.push(gpu.InstanceCaster { instance: i.to_u32(), faces }) }
+    }
+}
+
+priv fn pose_all(tick: u64, mut joints: Vec<f32>) {
+    for i in 0..4 {
+        let first = 12 * EEL_JOINTS * i
+        pose_eel(tick, i.to_f32() * 1.7, mut joints.items.slice_mut(first, first + 12 * EEL_JOINTS))
+    }
+}
+
+// The whole scene through instances: upload once, then send joints and two selections a frame.
+priv fn show(output: str, smoke: bool) -> bool needs { gpu.Gpu, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let s = shapes()?
+    let placed = eels()
+    for copy in field(35) { placed.push(copy.clone()) }
+    let window = output.is_empty()
+    // No vertex goes through upload, so reserve the least the session accepts.
+    if !open_session(3, window) { return false }
+    defer gpu.Gpu.close()
+    let v = view([0.0, 6.0, 13.0], [0.0, 1.0, 0.0], aspect(), 200.0, [0.5, 5.5, 1.0, 25.0])
+    if !gpu.Gpu.params(v.params) { return false }
+    let joints = Vec.filled<f32>(4 * 12 * EEL_JOINTS, 0.0)
+    if !gpu.Gpu.meshes(s.meshes, s.vertices, s.indices, s.skins, placed.len().to_u32(), 4 * EEL_JOINTS.to_u32()) { return false }
+    if !gpu.Gpu.instances(placed) { return false }
+
+    let chosen = Selection { visible: [], casters: [] }
+    let image = std.bytes.Bytes.new()
+    image.push_str("P6\n$WIDTH $HEIGHT\n255\n")
+    let start = image.len()
+    let end = if window { start } else { start + 3 * WIDTH.to_u64() * HEIGHT.to_u64() }
+    image.resize(end, 0)
+    let frames: u64 = if smoke { 3 } else if window { std.u64.MAX } else { 1 }
+    for tick in 0..frames {
+        if gpu.Gpu.poll() == 1 { break }
+        pose_all(tick, mut joints)
+        choose(v, placed, mut chosen)
+        if !gpu.Gpu.joints(0, joints) || !gpu.Gpu.visible(chosen.visible) ||
+            !gpu.Gpu.visible_casters(chosen.casters) { return false }
+        if !gpu.Gpu.frame(true, mut image.slice_mut(start, end)) { return false }
+    }
+    if !window { std.sys.Fs.write(output, std.bytes.Bytes.into_vec(move image))? }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gpu.Gpu } {
+        let args = std.os.args()
+        let one = args.len() == 1
+        let offscreen = args.len() == 2 && args[0] == "--offscreen" && !args[1].is_empty()
+        if !args.is_empty() && !offscreen && !(one && (args[0] == "--smoke" || args[0] == "--measure")) {
+            std.sys.Stdio.eprintln("instances [--offscreen FILE | --smoke | --measure]\nEscape closes the window.")
+            return if one && args[0] == "--help" { 0 } else { 2 }
+        }
+        let done = try {
+            if one && args[0] == "--measure" { measure()? } else { show(if offscreen { args[1].clone() } else { "" }, one)? }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot write output")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid built-in shape")
+                return 1
+            },
+        }
+        if done { return 0 }
+        std.sys.Stdio.eprintln("GPU call failed: ${gpu.error_text()}")
+        1
+    }
+}

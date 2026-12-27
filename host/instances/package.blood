@@ -1,0 +1,5 @@
+Package {
+    name: "instances"
+    entry: "instances.main"
+    deps: [Dep { name: "gpu", allow_ffi: true }]
+}

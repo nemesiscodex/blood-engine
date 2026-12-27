@@ -1173,7 +1173,9 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
             .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR,
         });
     }
-    if (capture ? !readback(cmd, rgb) : !SDL_SubmitGPUCommandBuffer(cmd)) return capture ? false : error("present");
+    if (capture) {
+        if (!readback(cmd, rgb)) return false;
+    } else if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("present");
     instances_submitted(&gpu.instances);
     return true;
 }

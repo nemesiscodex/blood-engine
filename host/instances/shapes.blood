@@ -1,0 +1,157 @@
+namespace instances
+
+pub const RING_MESHES: u64 = 200
+pub const EEL_JOINTS: u64 = 57
+pub const EEL_RINGS: u64 = 450
+pub const EEL_SIDES: u64 = 100
+/// Distance between neighboring joints along the straight bind pose, in world units.
+pub const EEL_STEP: f32 = 0.16
+
+/// Every mesh of the scene in one vertex and one index list. The skinned eel comes first
+/// because skins cover the first vertices.
+pub struct Shapes {
+    pub meshes: Vec<gpu.Mesh>
+    pub vertices: Vec<f32>
+    pub indices: Vec<u32>
+    pub skins: Vec<gpu.Skin>
+    /// Unrounded weights, four per skin, for skinning on the CPU.
+    pub weights: Vec<f32>
+}
+
+priv fn push_vertex(mut out: Vec<f32>, p: [f32; 3], n: [f32; 3], color: [f32; 3]) {
+    let vertex: [f32; 16] = [
+        p[0], p[1], p[2], 1.0, n[0], n[1], n[2], 0.0, color[0], color[1], color[2], 1.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    for value in vertex { out.push(value) }
+}
+
+// Join a grid of vertices with counterclockwise quads. The second direction always wraps.
+priv fn push_grid(mut out: Vec<u32>, rows: u64, sides: u64, wrap: bool) {
+    let last = if wrap { rows } else { rows - 1 }
+    for i in 0..last {
+        for j in 0..sides {
+            let a = i * sides + j
+            let b = i * sides + (j + 1) % sides
+            let c = (i + 1) % rows * sides + j
+            let d = (i + 1) % rows * sides + (j + 1) % sides
+            for index in [a, c, b, b, c, d] { out.push(index.to_u32()) }
+        }
+    }
+}
+
+// Weights of a point on a uniform cubic curve through four neighboring joints.
+priv fn curve_weights(t: f32) -> [f32; 4] {
+    let u = 1.0 - t
+    [u*u*u / 6.0, (3.0*t*t*t - 6.0*t*t + 4.0) / 6.0, (3.0*u*u*u - 6.0*u*u + 4.0) / 6.0, t*t*t / 6.0]
+}
+
+// A tapered tube along x with 57 joints. It has 450 x 100 quads, or 270,000 expanded vertices.
+priv fn push_eel(mut out: Shapes) fails { std.Malformed } {
+    let length = EEL_STEP * (EEL_JOINTS - 1).to_f32()
+    let last = EEL_JOINTS - 1
+    for i in 0..=EEL_RINGS {
+        let along = i.to_f32() / EEL_RINGS.to_f32()
+        let radius = 0.45 * std.f32.sqrt(along * (1.0 - along) * 4.0) * (1.0 - 0.6 * along) + 0.01
+        let at = along * last.to_f32()
+        let joint = std.num.min(at.to_u64(), last - 1)
+        let weights = curve_weights(at - joint.to_f32())
+        let joints: [u8; 4] = [
+            if joint == 0 { 0 } else { (joint - 1).to_u8() }, joint.to_u8(), (joint + 1).to_u8(),
+            std.num.min(joint + 2, last).to_u8(),
+        ]
+        let skin = gpu.skin(joints, weights)?
+        let band: f32 = if i / 15 % 2 == 0 { 0.55 } else { 1.0 }
+        for j in 0..EEL_SIDES {
+            let (s, c) = std.f32.sin_cos(j.to_f32() * std.f32.TAU / EEL_SIDES.to_f32())
+            push_vertex(mut out.vertices, [along * length, radius * c, radius * s], [0.0, c, s], [0.95 * band, 0.6 * band, 0.2])
+            out.skins.push(skin)
+            for weight in weights { out.weights.push(weight) }
+        }
+    }
+    push_grid(mut out.indices, EEL_RINGS + 1, EEL_SIDES, false)
+    out.meshes.push(gpu.Mesh {
+        first_index: 0, index_count: out.indices.len().to_u32(),
+        first_vertex: 0, vertex_count: out.skins.len().to_u32(), joints: EEL_JOINTS.to_u32(),
+    })
+}
+
+// A lumpy closed ring lying flat. Sizes vary per mesh and average 240 quads.
+priv fn push_ring(mut out: Shapes, kind: u64) {
+    let rows = 16 + kind % 9
+    let sides = 10 + kind % 5
+    let first_vertex = out.vertices.len() / 16
+    let first_index = out.indices.len()
+    let lumps = (2 + kind % 6).to_f32()
+    let depth = 0.04 + (kind % 7).to_f32() * 0.03
+    let color: [f32; 3] = [
+        0.35 + (kind % 4).to_f32() * 0.12, 0.45 + (kind % 11).to_f32() * 0.04, 0.4 + (kind % 3).to_f32() * 0.15,
+    ]
+    for i in 0..rows {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / rows.to_f32())
+        let tube = 0.3 + depth * std.f32.sin(lumps * i.to_f32() * std.f32.TAU / rows.to_f32())
+        for j in 0..sides {
+            let (t, k) = std.f32.sin_cos(j.to_f32() * std.f32.TAU / sides.to_f32())
+            let reach = 0.7 + tube * k
+            push_vertex(mut out.vertices, [reach * c, tube * t + 0.35, reach * s], [k * c, t, k * s], color)
+        }
+    }
+    push_grid(mut out.indices, rows, sides, true)
+    out.meshes.push(gpu.Mesh {
+        first_index: first_index.to_u32(), index_count: (6 * rows * sides).to_u32(),
+        first_vertex: first_vertex.to_u32(), vertex_count: (rows * sides).to_u32(),
+    })
+}
+
+/// Mesh 0 is the eel. Meshes 1 to 200 are rings.
+pub fn shapes() -> Shapes fails { std.Malformed } {
+    let out = Shapes { meshes: [], vertices: [], indices: [], skins: [], weights: [] }
+    push_eel(mut out)?
+    for kind in 0..RING_MESHES { push_ring(mut out, kind) }
+    out
+}
+
+/// Write the 57 joint matrices of one swimming eel at tick, 12 floats each.
+pub fn pose_eel(tick: u64, phase: f32, mut out: [f32]) {
+    let x: f32 = 0.0
+    let z: f32 = 0.0
+    for i in 0..EEL_JOINTS {
+        let (s, c) = std.f32.sin_cos(0.7 * std.f32.sin(0.11 * tick.to_f32() + phase - 0.22 * i.to_f32()))
+        // Turn about y at the joint after undoing its straight bind position.
+        let bind = EEL_STEP * i.to_f32()
+        let rows: [f32; 12] = [c,0.0,s,x - c * bind, 0.0,1.0,0.0,0.0, -s,0.0,c,z + s * bind]
+        for k in 0..12 { out[12 * i + k] = rows[k] }
+        x += EEL_STEP * c
+        z -= EEL_STEP * s
+    }
+}
+
+/// 35 copies of each ring on a square field, two units apart. Copies of one mesh are
+/// neighbors in the list, so a culled selection in list order keeps them in one draw.
+pub fn field(copies: u64) -> Vec<gpu.Instance> {
+    let count = RING_MESHES * copies
+    let side = std.u64.isqrt(count - 1) + 1
+    let out = Vec.with_capacity<gpu.Instance>(count)
+    for i in 0..count {
+        // 1,000,003 is prime, so every copy gets its own cell while neighbors differ.
+        let cell = i * 1_000_003 % count
+        let x = 2.0 * (cell % side).to_f32() - side.to_f32()
+        let z = 2.0 * (cell / side).to_f32() - side.to_f32()
+        let (s, c) = std.f32.sin_cos(i.to_f32())
+        let size = 0.7 + (i % 13).to_f32() * 0.03
+        let shade = 0.7 + (i % 5).to_f32() * 0.1
+        out.push(gpu.Instance {
+            transform: [size*c,0.0,size*s,x, 0.0,size,0.0,0.0, -size*s,0.0,size*c,z],
+            values: [shade, shade, shade, 0.0], mesh: (1 + i / copies).to_u32(),
+        })
+    }
+    out
+}
+
+/// Four eels side by side in front of the camera, each with its own 57 joints.
+pub fn eels() -> Vec<gpu.Instance> {
+    [gpu.Instance {
+        transform: [1.0,0.0,0.0,-4.5, 0.0,1.0,0.0,1.3 + (i % 2).to_f32() * 0.9, 0.0,0.0,1.0,3.0 - i.to_f32() * 2.2],
+        values: [1.0, 1.0 - 0.2 * i.to_f32(), 0.7 + 0.1 * i.to_f32(), 0.0],
+        mesh: 0, first_joint: (EEL_JOINTS * i).to_u32(),
+    } for i in 0..4]
+}

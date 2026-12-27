@@ -373,10 +373,15 @@ pub fn main() {
         }
         if args.len() == 1 && args[0] == "--instances" {
             for noCull in [false, true] {
-                equal_pixels(1, noCull)
-                equal_pixels(4, noCull)
+                equal_pixels(1, noCull, 0, 8)
+                equal_pixels(4, noCull, 0, 8)
             }
             selections()
+            return
+        }
+        if args.len() == 2 && args[0] == "--post-instances" {
+            let vec4s = block_size(args[1])
+            for samples in [1u32, 4] { equal_pixels(samples, false, 1, vec4s) }
             return
         }
         if args.len() == 1 && args[0] == "--instance-shadows" {
@@ -400,6 +405,7 @@ pub fn main() {
         overlay_pixels(4, 0, 8)
         readback_sizes()
         reject_disabled_shadows()
+        missing_shaders()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1
         reject_samples(target)

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Compare one expanded vertex list with instances on this GPU: time, memory and pixels.
+# Needs about 2 GB of free memory and takes about half a minute after the build.
+set -eu
+cd "$(dirname "$0")"
+sh instances/build.sh
+target/scene/instances --measure
