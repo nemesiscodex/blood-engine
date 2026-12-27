@@ -7,6 +7,8 @@ layout(set=3,binding=0) uniform Params { vec4 data[8]; };
 layout(location=0) out vec4 color;
 
 void main() {
+    bool oneSided = gains.y > 0.5;
+    if (oneSided && !gl_FrontFacing) discard;
     float r = textureLod(a, vec3(coords.xy, 1), data[7].x).r;
     float g = textureLod(b, vec3(coords.zw, 0), data[7].x).g;
     color = vec4(r * gains.x, g * gains.z, 0, 1);

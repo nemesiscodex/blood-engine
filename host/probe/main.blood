@@ -99,6 +99,46 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     pixel(50, 120)
 }
 
+// Each triangle covers one pixel center. A negative half width reverses the winding.
+priv fn face(mut data: Vec<f32>, x: f32, halfWidth: f32, oneSided: bool) {
+    let flag: f32 = if oneSided { 1.0 } else { 0.0 }
+    for dx in [-halfWidth, halfWidth, 0.0] {
+        let y: f32 = if dx == 0.0 { 1.0 } else { -1.0 }
+        let vertex: [f32; 16] = [
+            x + dx, y, 0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,flag,0.0,0.0, 0.0,0.0,0.0,0.0,
+        ]
+        for value in vertex { data.push(value) }
+    }
+}
+
+priv fn winding(noCull: bool) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 3, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    if noCull {
+        assert gpu.Gpu.surface_no_cull(9, target, false, size, white, size, white)
+    } else {
+        assert gpu.Gpu.surface(9, target, false, size, white, size, white)
+    }
+    defer gpu.Gpu.close()
+    let data = Vec.with_capacity<f32>(9 * 16)
+    face(mut data, -0.67,  0.3, true)  // front
+    face(mut data,  0.0,  -0.3, false) // two-sided back
+    face(mut data,  0.67, -0.3, true)  // one-sided back
+    assert gpu.Gpu.upload(data)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = 1.0
+    params[1] = 1.0
+    assert gpu.Gpu.params(params)
+    let middle: u8 = if noCull { 255 } else { 0 }
+    let expected: [u8; 9] = [255,0,0, middle,0,0, 0,0,0]
+    let rgb = Vec.filled<u8>(9, 0)
+    for depth in [false, true] {
+        assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 9))
+        assert std.bytes.eq(rgb, expected)
+    }
+}
+
 pub fn main() {
     provide { std.sys.Host, gpu.Gpu } {
         let triangles = [
@@ -114,6 +154,8 @@ pub fn main() {
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1
         reject_samples(target)
+        winding(true)
+        winding(false)
         surface(target)
         let red = [
             vertex(-1.0, -1.0, 1.0, 0.0), vertex(1.0, -1.0, 1.0, 0.0), vertex(0.0, 1.0, 1.0, 0.0),

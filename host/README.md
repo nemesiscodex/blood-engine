@@ -158,6 +158,14 @@ within an array share dimensions. Samplers repeat with trilinear filtering.
 Upload triangle lists with `gpu.Gpu.upload` once, then move the camera or
 change lights with `gpu.Gpu.params` without replacing geometry.
 
+`gpu.Gpu.surface` culls clockwise triangles. To draw both windings, call
+`gpu.Gpu.surface_no_cull` with the same arguments. Counterclockwise triangles
+remain front-facing. For mixed materials, pass a one-sided flag to the
+fragment shader and use `if (oneSided && !gl_FrontFacing) discard;`.
+Run `./host/check` to compare three pixels with depth on and off. The front
+face stays red, the two-sided back face turns red only with culling disabled,
+and the one-sided back face stays black.
+
 Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same eight float4 uniforms at binding 0, set 1 for
 vertex and set 3 for fragment. Fragment samplers occupy set 2, bindings 0 and 1.

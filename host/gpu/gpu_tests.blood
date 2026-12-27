@@ -38,6 +38,7 @@ test "surface vertex capacity and layer dimensions must fit before opening" {
         let s = ImageSize { width: 1, height: 1 }
         let pixels = Vec.filled<u8>(8, 255)
         assert !Gpu.surface(2, t, false, s, pixels, s, pixels)
+        assert !Gpu.surface_no_cull(2, t, false, s, pixels, s, pixels)
         assert !Gpu.surface(std.u32.MAX.to_u64() / 64 + 1, t, false, s, pixels, s, pixels)
         assert !Gpu.surface(std.u64.MAX, t, false, s, pixels, s, pixels)
         let bad = ImageSize { width: 0, height: 1 }
@@ -58,6 +59,7 @@ test "each surface array requires two to 64 whole RGBA layers" {
         assert !Gpu.surface(3, t, false, a, [], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..4], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels[..8])
+        assert !Gpu.surface_no_cull(3, t, false, a, pixels[..8], b, pixels[..8])
         assert !Gpu.surface(3, t, false, a, pixels[..9], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels[..20])
         assert !Gpu.surface(3, t, false, a, pixels[..260], b, pixels[..16])

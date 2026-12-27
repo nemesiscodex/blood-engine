@@ -86,7 +86,7 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
 #define DEPTH SDL_GPU_TEXTUREFORMAT_D16_UNORM
 
-static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples) {
+static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode cull) {
     SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX);
     if (!vs) return false;
     SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT);
@@ -108,7 +108,7 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples) {
             .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
             .multisample_state = { .sample_count = samples },
             .rasterizer_state = {
-                .cull_mode = SDL_GPU_CULLMODE_BACK, .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+                .cull_mode = cull, .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
                 .enable_depth_clip = true,
             },
             .target_info = {
@@ -187,7 +187,7 @@ static bool ensure_download(void) {
     return gpu.download != NULL;
 }
 
-static bool reserve(Uint64 capacity, const Target *target, bool window, bool surface) {
+static bool reserve(Uint64 capacity, const Target *target, bool window, bool surface, SDL_GPUCullMode cull) {
     Uint32 stride = vertex_size(surface);
     if (gpu.device || !target || capacity < 3 || capacity > UINT32_MAX / stride)
         return SDL_SetError("invalid GPU session or capacity");
@@ -245,7 +245,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     texture.format = DEPTH;
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
-    if (!gpu.depth || !pipelines(stride, samples)) goto fail;
+    if (!gpu.depth || !pipelines(stride, samples, cull)) goto fail;
     Uint32 bytes = (Uint32)capacity * stride;
     gpu.vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
         .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
@@ -263,7 +263,7 @@ fail:
 }
 
 bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
-    return reserve(capacity, target, window, false);
+    return reserve(capacity, target, window, false, SDL_GPU_CULLMODE_BACK);
 }
 
 static bool array_info(const ImageSize *size, size_t bytes, SDL_GPUTextureCreateInfo *info) {
@@ -281,15 +281,15 @@ static bool array_info(const ImageSize *size, size_t bytes, SDL_GPUTextureCreate
     return true;
 }
 
-bool gpu_surface(Uint64 capacity, const Target *target, bool window,
-                 const ImageSize *first_size, const Uint8 *first, size_t first_len,
-                 const ImageSize *second_size, const Uint8 *second, size_t second_len) {
+static bool surface(Uint64 capacity, const Target *target, bool window, SDL_GPUCullMode cull,
+                    const ImageSize *first_size, const Uint8 *first, size_t first_len,
+                    const ImageSize *second_size, const Uint8 *second, size_t second_len) {
     SDL_GPUTextureCreateInfo arrays[2];
     if (!first || !array_info(first_size, first_len, &arrays[0]))
         return SDL_SetError("invalid first surface array dimensions or RGBA layer count");
     if (!second || !array_info(second_size, second_len, &arrays[1]))
         return SDL_SetError("invalid second surface array dimensions or RGBA layer count");
-    if (!reserve(capacity, target, window, true)) return false;
+    if (!reserve(capacity, target, window, true, cull)) return false;
 
     Uint32 levels = SDL_max(arrays[0].num_levels, arrays[1].num_levels);
     SDL_GPUSampler *sampler = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
@@ -334,6 +334,20 @@ fail:
     if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
     gpu_close();
     return false;
+}
+
+bool gpu_surface(Uint64 capacity, const Target *target, bool window,
+                 const ImageSize *first_size, const Uint8 *first, size_t first_len,
+                 const ImageSize *second_size, const Uint8 *second, size_t second_len) {
+    return surface(capacity, target, window, SDL_GPU_CULLMODE_BACK,
+                   first_size, first, first_len, second_size, second, second_len);
+}
+
+bool gpu_surface_no_cull(Uint64 capacity, const Target *target, bool window,
+                         const ImageSize *first_size, const Uint8 *first, size_t first_len,
+                         const ImageSize *second_size, const Uint8 *second, size_t second_len) {
+    return surface(capacity, target, window, SDL_GPU_CULLMODE_NONE,
+                   first_size, first, first_len, second_size, second, second_len);
 }
 
 bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool window) {

@@ -64,8 +64,12 @@ pub extern service Gpu {
     /// fragment slots 0 and 1. Each slice holds 2 to 64 complete, tightly packed linear
     /// RGBA8 layers in order, starting at layer 0. Each buffer must fit in a u32 byte count.
     /// Generate all mip levels down to 1x1 and repeat UVs with trilinear filtering.
+    /// Keep counterclockwise front faces and cull back faces.
     /// Reject an open session, invalid sizes, missing surface shaders or device errors.
     fn surface(capacity: u64, target: Target, window: bool, firstSize: ImageSize, first: [u8], secondSize: ImageSize, second: [u8]) -> bool = "gpu_surface"
+    /// Same inputs, copies and rejection rules as surface. Rasterize both windings.
+    /// Counterclockwise faces remain front-facing. The fragment shader may discard back faces.
+    fn surface_no_cull(capacity: u64, target: Target, window: bool, firstSize: ImageSize, first: [u8], secondSize: ImageSize, second: [u8]) -> bool = "gpu_surface_no_cull"
     /// Replace surface triangles. Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.
     fn upload(data: [f32]) -> bool = "gpu_upload"

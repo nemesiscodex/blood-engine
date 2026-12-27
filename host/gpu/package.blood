@@ -3,7 +3,8 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: [
-            "gpu_open", "gpu_reserve", "gpu_update", "gpu_surface", "gpu_upload", "gpu_params",
+            "gpu_open", "gpu_reserve", "gpu_update",
+            "gpu_surface", "gpu_surface_no_cull", "gpu_upload", "gpu_params",
             "gpu_frame", "gpu_poll", "gpu_keys", "gpu_pressed",
             "gpu_relative", "gpu_mouse_dx", "gpu_mouse_dy", "gpu_close"
         ]
