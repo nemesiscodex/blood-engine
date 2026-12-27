@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ RECORD = Path(__file__).resolve().with_name("gpu") / "record.py"
 WIDTH, HEIGHT = 160, 90
 COLORS = [(200, 40, 40), (40, 200, 40), (40, 40, 200), (200, 200, 40)]
 FLASH = 20
+RIGHT = 30
 
 
 def emit(*parts):
@@ -23,12 +25,14 @@ def emit(*parts):
         sys.stdout.buffer.write(part)
 
 
-def square_wave(samples):
-    return array.array("h", (8000 if i // 24 % 2 else -8000 for i in range(samples))).tobytes()
+def square_wave(samples, *levels):
+    frame = struct.Struct("<" + "h" * len(levels))
+    period = frame.pack(*(-v for v in levels)) * 24 + frame.pack(*levels) * 24
+    return (period * (samples // 48 + 1))[: samples * frame.size]
 
 
 def fixture(name, *args):
-    """Produce one named packet stream. Frame FLASH is white and carries the only sound."""
+    """Flash white with the first sound. Stereo plays the right channel later."""
     if name == "bench":
         width, height, fps, frames = map(int, args)
         # Scrolling noise over a gradient gives the encoder motion and texture.
@@ -38,7 +42,7 @@ def fixture(name, *args):
             row = bytes([y * 255 // (height * 2), 90, 160]) * width
             at = y % 64 * width * 3
             image += noise[at : at + width * 3] if y // 64 % 4 == 0 else row
-        image, stride, tone = memoryview(image), width * 3, square_wave(48000 // fps)
+        image, stride, tone = memoryview(image), width * 3, square_wave(48000 // fps, 8000)
         for index in range(frames):
             top = index * 2 % height * stride
             emit(image[top : top + stride * height], tone)
@@ -46,13 +50,18 @@ def fixture(name, *args):
     # A dash reads the frame count from stdin, as a scripted playback would.
     frames = int(sys.stdin.readline() if args[0] == "-" else args[0])
     fps = int(args[1])
-    silence, tone = bytes(48000 // fps * 2), square_wave(48000 // fps)
+    samples = 48000 // fps
+    if name in ("stereo", "short-stereo"):
+        sounds = {FLASH: square_wave(samples, 8000, 0), RIGHT: square_wave(samples, 0, 8000)}
+    else:
+        sounds = {FLASH: square_wave(samples, 8000)}
+    silence = bytes(len(sounds[FLASH]))
     for index in range(frames):
         color = (255, 255, 255) if index == FLASH else COLORS[index % len(COLORS)]
-        emit(bytes(color) * (WIDTH * HEIGHT), tone if index == FLASH else silence)
+        emit(bytes(color) * (WIDTH * HEIGHT), sounds.get(index, silence))
     if name == "short-video":
         emit(bytes(100))
-    elif name == "short-audio":
+    elif name in ("short-audio", "short-stereo"):
         emit(bytes(WIDTH * HEIGHT * 3), silence[:-2])
     elif name == "hang":
         sys.stdout.flush()
@@ -80,8 +89,10 @@ class RecordTest(unittest.TestCase):
         self.out = self.root / "movies" / "out.mp4"
         self.out.parent.mkdir()
 
-    def command(self, *command, size=f"{WIDTH}x{HEIGHT}", fps=30):
+    def command(self, *command, size=f"{WIDTH}x{HEIGHT}", fps=30, channels=None):
         options = ["--size", size, "--fps", str(fps), "--out", str(self.out)]
+        if channels is not None:
+            options.extend(["--channels", str(channels)])
         return [sys.executable, str(RECORD), *options, "--", *command]
 
     def run_record(self, *command, script=None, **options):
@@ -109,8 +120,15 @@ class RecordTest(unittest.TestCase):
 
     def test_records_every_frame_in_order_and_in_sync(self):
         self.out.write_bytes(b"previous")
-        for fps, frames, script in ((30, 45, None), (48, "-", "45\n")):
-            result = self.run_record(*producer("good", frames, fps), fps=fps, script=script)
+        for fps, frames, script, channels in (
+            (30, 45, None, None),
+            (48, "-", "45\n", 1),
+            (30, 45, None, 2),
+        ):
+            name = "stereo" if channels == 2 else "good"
+            result = self.run_record(
+                *producer(name, frames, fps), fps=fps, script=script, channels=channels
+            )
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             self.assertEqual(result.stdout.count("\n"), 1)
             report = json.loads(result.stdout)
@@ -129,9 +147,15 @@ class RecordTest(unittest.TestCase):
                     self.assertAlmostEqual(got, expected, delta=6, msg=f"frame {index}")
 
             samples = array.array("h", decode(self.out, "-map", "0:a", "-f", "s16le"))
-            self.assertAlmostEqual(len(samples), 45 * 48000 // fps, delta=1024)
-            onset = next(i for i, sample in enumerate(samples) if abs(sample) > 4000)
-            self.assertAlmostEqual(onset, FLASH * 48000 // fps, delta=240)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            count = channels or 1
+            self.assertAlmostEqual(len(samples) // count, 45 * 48000 // fps, delta=1024)
+            for side, start in enumerate((FLASH, RIGHT)[:count]):
+                loud = [i for i, sample in enumerate(samples[side::count]) if abs(sample) > 4000]
+                self.assertTrue(loud, f"silent channel {side}")
+                self.assertAlmostEqual(loud[0], start * 48000 // fps, delta=240)
+                self.assertAlmostEqual(loud[-1], (start + 1) * 48000 // fps, delta=240)
 
     def test_failed_input_keeps_the_previous_file(self):
         self.out.write_bytes(b"previous")
@@ -146,6 +170,35 @@ class RecordTest(unittest.TestCase):
             with self.subTest(name=name, frames=frames):
                 self.assert_rejected(self.run_record(*producer(name, frames, 30)), message)
         self.assert_rejected(self.run_record("./missing-producer"), "cannot run ./missing-producer")
+
+    def test_stereo_requires_complete_pairs(self):
+        self.out.write_bytes(b"previous")
+        packet = WIDTH * HEIGHT * 3 + 6400
+        result = self.run_record(*producer("short-stereo", 5, 30), channels=2)
+        self.assert_rejected(result, f"packet 5 is truncated: got {packet - 2} of {packet} bytes")
+        result = self.run_record(*producer("good", 1, 30), channels=2)
+        self.assert_rejected(result, f"packet 0 is truncated: got {packet - 3200} of {packet} bytes")
+        result = self.run_record(*producer("stereo", 1, 30))
+        self.assert_rejected(result, f"packet 1 is truncated: got 3200 of {packet - 3200} bytes")
+
+    def test_rejects_wrong_encoded_audio(self):
+        self.out.write_bytes(b"previous")
+        real = shutil.which("ffmpeg")
+        for channels, rate, seconds, message in (
+            (1, 48000, 1, "expected 2-channel AAC at 48000 Hz"),
+            (2, 44100, 1, "expected 2-channel AAC at 48000 Hz"),
+            (2, 48000, 0.5, "encoded audio does not match 1.0 seconds"),
+        ):
+            # Preserve the video but substitute a valid AAC track with one wrong property.
+            self.fake_ffmpeg(
+                f'case " $* " in *" aac "*) ;; *) exec "{real}" "$@";; esac\n'
+                'for out; do :; done\n'
+                'while [ "$1" != "-i" ]; do shift; done\n'
+                f'exec "{real}" -v error -i "$2" -f lavfi -i anullsrc=r={rate}:d={seconds} '
+                f'-c:v copy -c:a aac -ac {channels} "$out"'
+            )
+            result = self.run_record(*producer("stereo", 30, 30), channels=2)
+            self.assert_rejected(result, message)
 
     def test_failed_encoders_keep_the_previous_file(self):
         self.out.write_bytes(b"previous")
@@ -191,6 +244,8 @@ class RecordTest(unittest.TestCase):
             self.assert_rejected(self.run_record(*good, size=size), "--size", 2)
         for fps in (0, 29, "29.97", -30):
             self.assert_rejected(self.run_record(*good, fps=fps), "--fps", 2)
+        for channels in (0, 3, "stereo", -1):
+            self.assert_rejected(self.run_record(*good, channels=channels), "--channels", 2)
         self.assert_rejected(self.run_record(), "expected -- COMMAND", 2)
         for out in ("out.mov", "missing/out.mp4"):
             command = self.command(*good)

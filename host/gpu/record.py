@@ -49,11 +49,15 @@ def parse(argv):
     split = argv.index("--") if "--" in argv else len(argv)
     parser = argparse.ArgumentParser(
         prog="record.py",
-        usage="python3 record.py --size WIDTHxHEIGHT --fps FPS --out FILE.mp4 -- COMMAND [ARGS ...]",
+        usage="python3 record.py --size WIDTHxHEIGHT --fps FPS [--channels {1,2}] --out FILE.mp4 -- COMMAND [ARGS ...]",
         allow_abbrev=False,
     )
     parser.add_argument("--size", type=frame_size, required=True, help="even pixel dimensions")
     parser.add_argument("--fps", type=frame_rate, required=True, help="divisor of 48000")
+    parser.add_argument(
+        "--channels", type=int, choices=(1, 2), default=1,
+        help="48 kHz s16le audio: 1 for mono (default), 2 for interleaved left/right",
+    )
     parser.add_argument("--out", type=output_path, required=True, help="replaced on success only")
     options = parser.parse_args(argv[:split])
     options.command = argv[split + 1 :]
@@ -110,7 +114,7 @@ def encode(options, video, audio):
     """Stream video to the encoder, spool audio and return the frame count."""
     width, height = options.size
     video_bytes = width * height * 3
-    audio_bytes = SAMPLE_RATE // options.fps * 2
+    audio_bytes = SAMPLE_RATE // options.fps * options.channels * 2
     encoder = start(
         # fmt: off
         FFMPEG + [
@@ -160,12 +164,13 @@ def encode(options, video, audio):
     return frames
 
 
-def mux(video, audio, movie, limit):
+def mux(video, audio, movie, channels, limit):
     # FFmpeg 9.1's other AAC coders can loop forever at this rate on a sound after silence.
     muxer = start(
         # fmt: off
         FFMPEG + [
-            "-i", str(video), "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", str(audio),
+            "-i", str(video),
+            "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", str(channels), "-i", str(audio),
             "-map", "0:v", "-map", "1:a", "-c:v", "copy",
             "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k",
             "-movflags", "+faststart", str(movie),
@@ -179,9 +184,9 @@ def mux(video, audio, movie, limit):
         stop(muxer)
 
 
-def verify(movie, size, frames, limit):
+def verify(movie, options, frames, limit):
     """Reject a movie whose streams differ from what the producer sent."""
-    entries = "stream=codec_name,width,height,pix_fmt,nb_frames"
+    entries = "stream=codec_name,width,height,pix_fmt,nb_frames,sample_rate,channels,duration"
     probe = start(
         ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "json", str(movie)],
         stdin=subprocess.DEVNULL,
@@ -193,12 +198,20 @@ def verify(movie, size, frames, limit):
         report = probe.stdout.read()
     finally:
         stop(probe)
-    video, audio = json.loads(report)["streams"]
-    found = (video["codec_name"], video["pix_fmt"], video["width"], video["height"])
-    if found != ("h264", "yuv420p", *size) or int(video["nb_frames"]) != frames:
+    streams = json.loads(report)["streams"]
+    if len(streams) != 2:
+        raise RecordError(f"expected one video and one audio stream: {streams}")
+    video, audio = streams
+    found = (video.get("codec_name"), video.get("pix_fmt"), video.get("width"), video.get("height"))
+    if found != ("h264", "yuv420p", *options.size) or int(video.get("nb_frames", 0)) != frames:
         raise RecordError(f"encoded video does not match {frames} input frames: {video}")
-    if audio["codec_name"] != "aac" or int(audio["nb_frames"]) < 1:
-        raise RecordError(f"encoded audio is missing: {audio}")
+    found = (audio.get("codec_name"), audio.get("sample_rate"), audio.get("channels"))
+    if found != ("aac", str(SAMPLE_RATE), options.channels) or int(audio.get("nb_frames", 0)) < 1:
+        raise RecordError(f"expected {options.channels}-channel AAC at {SAMPLE_RATE} Hz: {audio}")
+    # MP4 edit lists can round to the nearest millisecond.
+    seconds = frames / options.fps
+    if abs(float(audio.get("duration", -1)) - seconds) > 0.001:
+        raise RecordError(f"encoded audio does not match {seconds} seconds: {audio}")
 
 
 def record(options):
@@ -209,8 +222,8 @@ def record(options):
         video, audio, movie = (Path(scratch, name) for name in names)
         frames = encode(options, video, audio)
         limit = wait_limit(options, frames)
-        mux(video, audio, movie, limit)
-        verify(movie, options.size, frames, limit)
+        mux(video, audio, movie, options.channels, limit)
+        verify(movie, options, frames, limit)
         os.replace(movie, options.out)
     return {
         "path": str(options.out),

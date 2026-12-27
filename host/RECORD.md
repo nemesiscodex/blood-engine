@@ -21,27 +21,52 @@ python3 "$src/record.py" --size 1280x720 --fps 30 --out play.mp4 -- target/app -
 `target/app --record` stands for your own command. It inherits stdin, so you can
 pipe a playback script to it. Its stderr passes through.
 
+For stereo, pass `--channels 2` before `--` and have the command write interleaved
+left and right samples. The recorder defaults to mono.
+
+```sh
+python3 host/gpu/record.py --size 1280x720 --fps 30 --channels 2 --out play.mp4 -- target/app --record
+```
+
 ## Write packets to stdout
 
 Write one packet per frame and nothing else. Exit with status 0 after the last one.
 
 1. `width * height * 3` bytes of packed RGB, 8 bits per channel, top row first.
    This is the layout that `gpu.Gpu.frame` reads back.
-2. `48000 / fps` mono samples at 48 kHz, signed 16-bit little-endian. Send
-   zeros for silence. To mix short cues, create one `audio.Mix.new()` and keep a
-   bank of PCM byte buffers unchanged. At each tick call `mix.play(index, bank)`
-   for each cue, then `mix.render(bank, mut pcm)` for that tick. Check both
-   results. At 60 Hz, render 800 samples per tick. At 30 fps, concatenate two
-   ticks of sound after each image.
+2. `48000 / fps` samples **per channel** at 48 kHz, signed 16-bit little-endian
+   PCM. Send zeros for silence. Mono takes two bytes per sample. Stereo takes
+   four bytes per pair in the order `L0 R0 L1 R1 …`.
 
-At 1280 × 720 and 30 fps a packet is 2,764,800 + 3,200 bytes. Step the game by
-`1 / fps` seconds per packet instead of reading a clock. The movie then plays at
-the right speed however fast the command runs.
+At 1280 × 720 and 30 fps, each packet has 2,764,800 image bytes followed by
+3,200 mono or 6,400 stereo bytes. The stream has no headers, so the producer
+and recorder must agree on the channel count. Step the game by `1 / fps`
+seconds per packet so playback speed stays independent of rendering time.
+
+## Mix short cues
+
+Create one `audio.Mix.new()` and keep the bank of PCM byte buffers unchanged
+while cues play. Choose the play method by cue format and the render method
+by recorder output. Check the result of every call.
+
+| Format | Start a cue | Render one tick |
+| --- | --- | --- |
+| Mono | `mix.play(index, bank)` | `mix.render(bank, mut pcm)` |
+| Stereo | `mix.play_stereo(index, bank)` | `mix.render_stereo(bank, mut pcm)` |
+
+`audio.Mix.play_stereo` shares four voices with `play`. Mono output averages
+each stereo cue's channels. `audio.Mix.render_stereo` sends mono cues to both
+channels.
+
+At 60 Hz each tick needs 800 samples per channel. Give the mixer a 1,600-byte
+mono buffer or a 3,200-byte stereo buffer. At 30 fps, concatenate two ticks
+of sound after each image.
 
 ## Options and results
 
 - `--size` takes even dimensions, because the video stores color at half resolution.
 - `--fps` takes a whole number that divides 48000, such as 24, 30, 48, 50 or 60.
+- `--channels` takes `1` for mono by default or `2` for stereo.
 - `--out` names an `.mp4` file in an existing directory.
 
 Success atomically replaces the destination. The recorder prints one JSON line to stdout and returns 0. `seconds` is the movie
@@ -58,7 +83,8 @@ remaining step may take 10 seconds plus the movie length before it counts as fai
 
 ## Check it
 
-`./host/record-check` records small synthetic clips. It checks frame order, color,
-sound timing and every failure above. `./host/record-check --bench` times 30-second
+`./host/record-check` records and decodes synthetic clips. It checks frame order,
+color, audio duration, left and right timing and the failures above.
+`./host/record-check --bench` times 30-second
 720p recordings at 30 and 60 fps. Its producer sends prepared images, so the
 result excludes the cost of rendering a game.
