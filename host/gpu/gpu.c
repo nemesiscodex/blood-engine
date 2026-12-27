@@ -1,11 +1,11 @@
 #include "instances.h"
+#include "layers.h"
 #include <stddef.h>
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { float x, y, u, v, r, g, b, a; } OverlayVertex;
 typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post, shadow_size, uniform_vec4s, prefilter; } Target;
-typedef struct { Uint32 width, height; } ImageSize;
 typedef struct { Uint32 x, y, width, height; } Rect;
 typedef struct { Uint32 first, count, cull_back, premultiplied; } Span;
 typedef struct { Uint32 first, count, faces; } Caster;
@@ -36,7 +36,7 @@ static struct Session {
     bool kept;   // unload handed over this device and window. Only close releases them.
     bool loaded; // The scene below is open.
     bool drawn;  // color holds a frame of this scene.
-    // The loading picture: from unload until the next scene draws its first frame.
+    // The loading picture: from unload or surface_layers until the scene draws its first frame.
     SDL_GPUTexture *picture;
     SDL_GPUTransferBuffer *picture_download;
     ImageSize picture_size;
@@ -57,7 +57,9 @@ static struct Session {
     Uint32 patch_bytes;
     bool surface, use_spans;
     RangeList spans, casters;
-    SDL_GPUTextureSamplerBinding images[2];
+    // The surface arrays in the caller's order. All share one sampler.
+    SDL_GPUTextureSamplerBinding images[MAX_ARRAYS];
+    Layers layers; // Unused after surface and surface_no_cull, which fill every layer themselves.
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
@@ -95,6 +97,7 @@ static void release_scene(void) {
     release_overlay(&gpu.overlay);
     release_vertices(&gpu.mesh);
     instances_close(&gpu.instances, dev);
+    layers_close(&gpu.layers, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     SDL_free(gpu.spans.items);
@@ -103,15 +106,16 @@ static void release_scene(void) {
     if (gpu.depth) SDL_ReleaseGPUTexture(dev, gpu.depth);
     if (gpu.shadow) SDL_ReleaseGPUTexture(dev, gpu.shadow);
     if (gpu.shadow_depth) SDL_ReleaseGPUTexture(dev, gpu.shadow_depth);
-    // Both image bindings share one sampler. The scene and shadow bindings share nearest.
+    // The image bindings share one sampler. The scene and shadow bindings share nearest.
     if (gpu.images[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.images[0].sampler);
     if (gpu.nearest) SDL_ReleaseGPUSampler(dev, gpu.nearest);
     if (gpu.scene[2].sampler) SDL_ReleaseGPUSampler(dev, gpu.scene[2].sampler);
     if (gpu.scene[2].texture) SDL_ReleaseGPUTexture(dev, gpu.scene[2].texture);
     if (gpu.prefilter) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.prefilter);
     if (gpu.post) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.post);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < MAX_ARRAYS; ++i)
         if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
+    for (int i = 0; i < 2; ++i) {
         if (gpu.scene[i].texture) SDL_ReleaseGPUTexture(dev, gpu.scene[i].texture);
         if (gpu.msaa[i]) SDL_ReleaseGPUTexture(dev, gpu.msaa[i]);
     }
@@ -277,10 +281,11 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, bool premultiplied, boo
     return SDL_CreateGPUGraphicsPipeline(gpu.device, &info);
 }
 
-static bool open_shaders(SDL_GPUCullMode cull) {
+static bool open_shaders(SDL_GPUCullMode cull, Uint32 arrays) {
     const char *name = gpu.surface ? "surface" : "solid";
     Uint32 uniforms = gpu.surface ? 1 : 0;
-    Uint32 samplers = !gpu.surface ? 0 : gpu.target.shadow_size ? 3 : 2;
+    // A third array always sits behind the shadow slot, so its binding never moves.
+    Uint32 samplers = arrays == 3 ? 4 : arrays && gpu.target.shadow_size ? 3 : arrays;
     gpu.cull_back = cull == SDL_GPU_CULLMODE_BACK;
     gpu.vs[LIST] = shader(name, SDL_GPU_SHADERSTAGE_VERTEX, uniforms, 0, 0);
     if (!gpu.vs[LIST]) return false;
@@ -305,12 +310,6 @@ static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *vs, const char *nam
         SDL_ReleaseGPUShader(gpu.device, fs);
     }
     return pipeline;
-}
-
-static Uint32 mip_levels(Uint32 width, Uint32 height) {
-    Uint32 levels = 1;
-    for (Uint32 n = SDL_max(width, height); n > 1; n >>= 1) ++levels;
-    return levels;
 }
 
 static SDL_GPUSampler *trilinear(Uint32 levels, SDL_GPUSamplerAddressMode address) {
@@ -642,7 +641,10 @@ static bool ensure_download(void) {
     return gpu.download != NULL;
 }
 
-static bool reserve(Uint64 capacity, const Target *target, bool window, bool surface, SDL_GPUCullMode cull) {
+// Open a solid session with no arrays or a surface session with two or three.
+static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUCullMode cull,
+                    const TextureArray *arrays, Uint32 array_count) {
+    bool surface = array_count != 0;
     Uint32 stride = vertex_size(surface);
     if (gpu.loaded || !target || capacity < 3 || capacity > UINT32_MAX / stride)
         return SDL_SetError("invalid GPU session or capacity");
@@ -690,6 +692,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         SDL_SetError("GPU does not support %s depth", surface ? "D32_FLOAT" : "D16_UNORM");
         goto fail;
     }
+    if (!layers_supported(gpu.device, arrays, array_count)) goto fail;
     SDL_GPUTextureFormat output = target->post ? SCENE : COLOR;
     if (samples == SDL_GPU_SAMPLECOUNT_4 &&
         (!SDL_GPUTextureSupportsSampleCount(gpu.device, output, samples) ||
@@ -731,7 +734,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     texture.format = depth_format();
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
-    if (!gpu.depth || !open_shaders(cull)) goto fail;
+    if (!gpu.depth || !open_shaders(cull, array_count)) goto fail;
     if (!reserve_vertices(&gpu.mesh, (Uint32)capacity, stride)) goto fail;
     gpu.loaded = true;
     return true;
@@ -742,20 +745,16 @@ fail:
 }
 
 bool gpu_reserve(Uint64 capacity, const Target *target, bool window) {
-    return reserve(capacity, target, window, false, SDL_GPU_CULLMODE_BACK);
+    return reserve(capacity, target, window, SDL_GPU_CULLMODE_BACK, NULL, 0);
 }
 
-static bool array_info(const ImageSize *size, size_t bytes, SDL_GPUTextureCreateInfo *info) {
+static bool rgba_array(const ImageSize *size, size_t bytes, TextureArray *array) {
     if (!size || !size->width || !size->height || size->width > UINT32_MAX / 4 / size->height ||
         bytes > UINT32_MAX) return false;
     Uint32 layer_bytes = size->width * size->height * 4;
     Uint32 layers = (Uint32)bytes / layer_bytes;
     if (bytes % layer_bytes || layers < 2 || layers > 128) return false;
-    *info = (SDL_GPUTextureCreateInfo){
-        .type = SDL_GPU_TEXTURETYPE_2D_ARRAY, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
-        .width = size->width, .height = size->height, .layer_count_or_depth = layers,
-        .num_levels = mip_levels(size->width, size->height),
-    };
+    *array = (TextureArray){ .size = *size, .layers = layers };
     return true;
 }
 
@@ -782,27 +781,34 @@ static bool upload_texture(SDL_GPUTextureSamplerBinding *binding, const SDL_GPUT
     return SDL_SubmitGPUCommandBuffer(cmd);
 }
 
+// Give the surface arrays one sampler that reaches the smallest level of each.
+static bool image_sampler(const SDL_GPUTextureCreateInfo *textures, Uint32 count) {
+    Uint32 levels = 1;
+    for (Uint32 i = 0; i < count; ++i) levels = SDL_max(levels, textures[i].num_levels);
+    SDL_GPUSampler *sampler = trilinear(levels, SDL_GPU_SAMPLERADDRESSMODE_REPEAT);
+    for (Uint32 i = 0; i < count; ++i) gpu.images[i].sampler = sampler;
+    return sampler != NULL;
+}
+
 static bool surface(Uint64 capacity, const Target *target, bool window, SDL_GPUCullMode cull,
                     const ImageSize *first_size, const Uint8 *first, size_t first_len,
                     const ImageSize *second_size, const Uint8 *second, size_t second_len) {
-    SDL_GPUTextureCreateInfo arrays[2];
-    if (!first || !array_info(first_size, first_len, &arrays[0]))
+    TextureArray arrays[2];
+    if (!first || !rgba_array(first_size, first_len, &arrays[0]))
         return SDL_SetError("invalid first surface array dimensions or RGBA layer count");
-    if (!second || !array_info(second_size, second_len, &arrays[1]))
+    if (!second || !rgba_array(second_size, second_len, &arrays[1]))
         return SDL_SetError("invalid second surface array dimensions or RGBA layer count");
-    if (!reserve(capacity, target, window, true, cull)) return false;
+    if (!reserve(capacity, target, window, cull, arrays, 2)) return false;
 
-    Uint32 levels = SDL_max(arrays[0].num_levels, arrays[1].num_levels);
-    SDL_GPUSampler *sampler = trilinear(levels, SDL_GPU_SAMPLERADDRESSMODE_REPEAT);
+    SDL_GPUTextureCreateInfo textures[2] = { layers_info(&arrays[0]), layers_info(&arrays[1]) };
     SDL_GPUTransferBuffer *staging = NULL;
-    if (!sampler) goto fail;
-    gpu.images[0].sampler = gpu.images[1].sampler = sampler;
+    if (!image_sampler(textures, 2)) goto fail;
     staging = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
         .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)SDL_max(first_len, second_len),
     });
     if (!staging) goto fail;
-    if (!upload_texture(&gpu.images[0], &arrays[0], staging, first) ||
-        !upload_texture(&gpu.images[1], &arrays[1], staging, second)) goto fail;
+    if (!upload_texture(&gpu.images[0], &textures[0], staging, first) ||
+        !upload_texture(&gpu.images[1], &textures[1], staging, second)) goto fail;
     SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
     return true;
 fail:
@@ -824,6 +830,34 @@ bool gpu_surface_no_cull(Uint64 capacity, const Target *target, bool window,
                          const ImageSize *second_size, const Uint8 *second, size_t second_len) {
     return surface(capacity, target, window, SDL_GPU_CULLMODE_NONE,
                    first_size, first, first_len, second_size, second, second_len);
+}
+
+static bool blank_picture(void);
+
+bool gpu_surface_layers(Uint64 capacity, const Target *target, bool window, bool cull_back,
+                        const TextureArray *arrays, size_t count) {
+    if (!layers_valid(arrays, count)) return false;
+    if (!reserve(capacity, target, window, cull_back ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE,
+                 arrays, (Uint32)count)) return false;
+    SDL_GPUTextureCreateInfo info[MAX_ARRAYS];
+    SDL_GPUTexture *textures[MAX_ARRAYS];
+    for (Uint32 i = 0; i < count; ++i) {
+        info[i] = layers_info(&arrays[i]);
+        if (!(textures[i] = gpu.images[i].texture = SDL_CreateGPUTexture(gpu.device, &info[i]))) goto fail;
+    }
+    if (!image_sampler(info, (Uint32)count)) goto fail;
+    if (!layers_open(&gpu.layers, gpu.device, arrays, (Uint32)count, textures)) goto fail;
+    // A first scene has no earlier picture to show between its layers.
+    if (!gpu.picture && !blank_picture()) goto fail;
+    return true;
+fail:
+    error("surface layers");
+    discard();
+    return false;
+}
+
+bool gpu_layer(Uint32 array, Uint32 layer, const Uint8 *data, size_t bytes) {
+    return layers_fill(&gpu.layers, gpu.device, array, layer, data, bytes);
 }
 
 bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capacity) {
@@ -1136,6 +1170,11 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
         if (gpu.shadow)
             SDL_BindGPUFragmentSamplers(pass, 2,
                 &(SDL_GPUTextureSamplerBinding){ .texture = gpu.shadow, .sampler = gpu.nearest }, 1);
+        if (gpu.images[2].texture) {
+            // Shaders of a session without shadows ignore slot 2, but every slot needs a texture.
+            if (!gpu.shadow) SDL_BindGPUFragmentSamplers(pass, 2, &gpu.images[2], 1);
+            SDL_BindGPUFragmentSamplers(pass, 3, &gpu.images[2], 1);
+        }
         SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, params_bytes());
         SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, params_bytes());
     }
@@ -1151,6 +1190,8 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     Target t = gpu.target;
     bool capture = len != 0;
+    if (!layers_complete(&gpu.layers)) return false;
+    layers_trim(&gpu.layers, gpu.device);
     if ((!gpu.mesh.count && !gpu.instances.meshes) || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
         return SDL_SetError("invalid GPU session or RGB buffer size");
     if (capture && !ensure_download()) return error("download buffer");
@@ -1243,14 +1284,15 @@ static void reclaim(void) {
 
 // Give up on a scene that failed to open. After unload, the window stays for a retry.
 static void discard(void) {
-    if (!gpu.kept) {
-        gpu_close();
-        return;
-    }
+    // Closing and reclaiming can replace the message that the caller should read.
     char reason[1024];
     SDL_strlcpy(reason, SDL_GetError(), sizeof(reason));
-    release_scene();
-    reclaim();
+    if (gpu.kept) {
+        release_scene();
+        reclaim();
+    } else {
+        gpu_close();
+    }
     SDL_SetError("%s", reason);
 }
 
@@ -1290,7 +1332,7 @@ bool gpu_unload(void) {
 }
 
 bool gpu_loading_paint(const Rect *area, const ImageSize *size, const Uint8 *rgba, size_t len) {
-    if (!gpu.picture) return SDL_SetError("loading_paint requires unload and no frame since");
+    if (!gpu.picture) return SDL_SetError("loading_paint requires unload or surface_layers and no frame since");
     Uint32 width = gpu.picture_size.width, height = gpu.picture_size.height;
     if (!area || !area->width || !area->height || area->x >= width || area->width > width - area->x ||
         area->y >= height || area->height > height - area->y)
@@ -1328,7 +1370,7 @@ bool gpu_loading_paint(const Rect *area, const ImageSize *size, const Uint8 *rgb
 }
 
 bool gpu_loading_frame(Uint8 *rgb, size_t len) {
-    if (!gpu.picture) return SDL_SetError("loading_frame requires unload and no frame since");
+    if (!gpu.picture) return SDL_SetError("loading_frame requires unload or surface_layers and no frame since");
     Uint32 width = gpu.picture_size.width, height = gpu.picture_size.height;
     bool capture = len != 0;
     if (capture ? !rgb || len != (size_t)width * height * 3 : !gpu.window)

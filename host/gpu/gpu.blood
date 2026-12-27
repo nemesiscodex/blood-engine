@@ -50,6 +50,30 @@ pub struct ImageSize {
     pub width: u32, pub height: u32
 }
 
+/// Four bytes per pixel in RGBA order, stored exactly.
+pub const FORMAT_RGBA8: u32 = 0
+/// Block compression to one byte per pixel for RGBA. Lossy. The compress tool prints the error.
+pub const FORMAT_BC7: u32 = 1
+/// Block compression to one byte per pixel for two independent channels, read as red and
+/// green. Blue reads 0 and alpha 1. For normal maps, let the shader compute z from x and y.
+pub const FORMAT_BC5: u32 = 2
+
+/// One texture array of a surface_layers session. All its layers share this description.
+@repr(C)
+@derive(Copy)
+pub struct TextureArray {
+    /// Size of level zero, 1 to 16384 pixels per side. BC7 and BC5 need multiples of four.
+    pub size: ImageSize
+    /// 1 to 128.
+    pub layers: u32
+    /// One of the FORMAT constants. All are linear: shaders read the stored values unchanged.
+    pub format: u32 = FORMAT_RGBA8
+    /// Mip levels that every Gpu.layer call supplies, from 1 for no smaller levels up to a full
+    /// chain down to 1x1. Default 0 supplies level zero only and lets the host make the full
+    /// chain, exactly as surface does. Only RGBA8 accepts 0.
+    pub levels: u32 = 0
+}
+
 /// A nonempty rectangle of the loading picture in pixels from the top left.
 @repr(C)
 @derive(Copy)
@@ -181,12 +205,12 @@ pub const MOUSE_WHEEL_DOWN: u32 = 268435456
 /// One main-thread session. No call retains borrowed slices.
 ///
 /// A session holds a device, an optional window and one scene: the target, shaders, textures,
-/// geometry and overlay. open, reserve, surface and surface_no_cull load a scene. unload frees
+/// geometry and overlay. open, reserve, surface, surface_no_cull and surface_layers load a scene. unload frees
 /// it and keeps the window, so that one of those calls can load the next scene into it.
 pub extern service Gpu {
     /// Upload a nonempty triangle list. Reject a loaded scene, invalid sizes or device errors.
     ///
-    /// After unload, this and the other three loading calls reuse the window, which keeps its
+    /// After unload, this and the other loading calls reuse the window, which keeps its
     /// size, position, focus, fullscreen state and relative mouse mode. Frames scale to fill
     /// it whatever the new target size. Queued events stay queued. Shaders are read again from
     /// beside the executable. window must be true exactly when the session has a window.
@@ -209,6 +233,32 @@ pub extern service Gpu {
     /// Same inputs, copies and rejection rules as surface. Rasterize both windings.
     /// Counterclockwise faces remain front-facing. The fragment shader may discard back faces.
     fn surface_no_cull(capacity: u64, target: Target, window: bool, firstSize: ImageSize, first: [u8], secondSize: ImageSize, second: [u8]) -> bool = "gpu_surface_no_cull"
+    /// Open a surface session with two or three described texture arrays and every layer empty.
+    /// Fill each one with layer before the first frame. Set cull_back for the winding rule of
+    /// surface, or clear it for that of surface_no_cull. Everything else works as after surface.
+    ///
+    /// The fragment shader reads arrays 0, 1 and 2 at slots 0, 1 and 3. Slot 2 stays reserved for
+    /// the shadow atlas, with or without shadows. Shaders for two arrays need no change. On Vulkan
+    /// a slot is the binding in set 2, on Metal the texture and sampler index. All arrays share
+    /// one repeating, trilinear sampler. Read exact data, such as depths packed into colors, from
+    /// an RGBA8 array with levels: 1 and texelFetch, which never blends texels.
+    ///
+    /// The loading picture exists from this call until the first frame, also in a new session,
+    /// so call loading_frame and poll_input between layers.
+    ///
+    /// Reject a loaded scene, invalid descriptions, missing surface shaders or device errors.
+    /// Reject a format that the device cannot sample before opening a window. To fall back, call
+    /// this again with RGBA8 for that array. error_text names the array and the reason.
+    fn surface_layers(capacity: u64, target: Target, window: bool, cull_back: bool, arrays: [TextureArray]) -> bool = "gpu_surface_layers"
+    /// Fill one empty layer. Both indices count from zero. Any order works. Data holds the
+    /// levels in TextureArray.levels, largest first, without padding. layer_bytes gives the length.
+    ///
+    /// Copies the data and returns while the GPU still reads the copy. At most three layers are in
+    /// flight, so a call can wait for an earlier one. The last layer of an array with levels 0 also
+    /// starts making its mip levels. The first frames free the staging memory.
+    /// Reject other sessions, unknown or filled layers and wrong byte counts. Rejection
+    /// changes nothing, so the layer can be filled again.
+    fn layer(array: u32, layer: u32, data: [u8]) -> bool = "gpu_layer"
     /// Replace surface triangles and select all of them with the session's winding rule.
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.
@@ -273,6 +323,7 @@ pub extern service Gpu {
     /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.
     /// Capture waits for the same resolved frame before window scaling, even when minimized.
     /// Return false without an uploaded list or meshes, on wrong length or on device error.
+    /// After surface_layers, also return false until every layer is filled.
     /// Cache pipelines on first use of each depth, blend and culling combination.
     /// Pipeline creation failure returns false and preserves the selection for retry.
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
@@ -310,8 +361,8 @@ pub extern service Gpu {
     /// filtering. It replaces those pixels, without alpha blending, and stays until painted
     /// over. Use it for a still picture, or a 1x1 image stretched into a progress line or a
     /// plain background. Each side of the image is 1 to 4096 pixels.
-    /// Requires a loading picture: it lasts from unload until the next scene's first frame,
-    /// so it also works between the loading calls. Rejection changes nothing.
+    /// Requires a loading picture: it lasts from unload or surface_layers until the scene's
+    /// first frame, so it also works between the loading calls. Rejection changes nothing.
     fn loading_paint(area: Rect, size: ImageSize, rgba: [u8]) -> bool = "gpu_loading_paint"
     /// Present the loading picture and pump events without removing any. Call it between
     /// loading steps, together with poll_input or poll to notice a close request. A single

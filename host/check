@@ -76,6 +76,40 @@ probe_shader shadow.frag "$out/shadow.frag"
 sh gpu/instance.sh gpu surface probe/placed.vert "$out"
 sh gpu/instance.sh gpu shadow probe/shadow_placed.vert "$out"
 "$out/probe" --instance-shadows
+# Layers filled one by one must match surface, and wrong or missing ones must be refused.
+layers_dir() {
+    mkdir -p "$1"
+    cp target/probe "$1/probe"
+    probe_shader surface.vert "$1/surface.vert"
+    glslc $2 probe/layers.frag -o "$1/surface.frag.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$1/surface.frag.spv" --msl --msl-decoration-binding --output "$1/surface.frag.metal"
+    fi
+}
+layers_dir target/layers2 ""
+target/layers2/probe --layers
+# A library that hides BC7 and BC5 checks the fallback. macOS has no simple way to load one.
+if [ "$(uname -s)" = Linux ]; then
+    clang -shared -fPIC probe/no_blocks.c -o target/layers2/no_blocks.so
+    LD_PRELOAD=target/layers2/no_blocks.so target/layers2/probe --layers-fallback
+fi
+# Encode one picture, then compare what the GPU reads with the source and the tool's decoder.
+blood build compress.main --release -o target/compress
+layers_dir target/layers3 -DTHIRD
+target/layers3/probe --layer-picture target/layers3
+for format in bc7 bc5 rgba8; do
+    out=target/layers3/$format
+    target/compress --size 64x64 --format "$format" target/layers3/picture.rgba "$out.dds"
+    target/compress --size 64x64 --format "$format" target/layers3/picture.rgba "$out-repeat.dds"
+    cmp "$out.dds" "$out-repeat.dds"
+    target/compress --decode "$out.dds" "$out.rgba"
+done
+cmp target/layers3/picture.rgba target/layers3/rgba8.rgba
+target/layers3/probe --compressed-layers target/layers3 0
+layers_dir target/layers3-shadow "-DTHIRD -DSHADOW"
+probe_shader shadow.vert target/layers3-shadow/shadow.vert
+probe_shader shadow.frag target/layers3-shadow/shadow.frag
+target/layers3-shadow/probe --compressed-layers target/layers3 1
 # The example must draw the same picture from two fresh processes.
 sh instances/build.sh
 target/scene/instances --offscreen target/scene/first.ppm

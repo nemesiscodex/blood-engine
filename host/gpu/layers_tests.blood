@@ -1,0 +1,106 @@
+namespace gpu
+
+priv fn described(width: u32, height: u32, format: u32, levels: u32) -> TextureArray {
+    TextureArray { size: ImageSize { width, height }, layers: 1, format, levels }
+}
+
+test "layer bytes cover the supplied mip levels" {
+    assert layer_bytes(described(2048, 2048, FORMAT_RGBA8, 0)) == 16_777_216
+    assert layer_bytes(described(2048, 2048, FORMAT_RGBA8, 1)) == 16_777_216
+    assert layer_bytes(described(5, 3, FORMAT_RGBA8, 3)) == 4 * (15 + 2 + 1)
+    // Levels below 4x4 still take one whole block each: 4 blocks, then three single ones.
+    assert layer_bytes(described(8, 8, FORMAT_BC7, 4)) == 16 * 7
+    assert layer_bytes(described(2048, 2048, FORMAT_BC5, 12)) == 5_592_432
+    // The largest chain still fits in the u32 that the host uses.
+    assert layer_bytes(described(16384, 16384, FORMAT_RGBA8, 15)) == 1_431_655_764
+}
+
+test "layer bytes are zero for descriptions that cannot open" {
+    assert layer_bytes(described(0, 4, FORMAT_RGBA8, 0)) == 0
+    assert layer_bytes(described(16385, 4, FORMAT_RGBA8, 0)) == 0
+    assert layer_bytes(described(4, 4, 3, 1)) == 0
+    assert layer_bytes(described(4, 4, FORMAT_BC7, 0)) == 0
+    assert layer_bytes(described(6, 4, FORMAT_BC7, 1)) == 0
+    assert layer_bytes(described(4, 4, FORMAT_BC7, 4)) == 0
+    assert layer_bytes(described(4, 4, FORMAT_RGBA8, std.u32.MAX)) == 0
+}
+
+// A 4x4 BC7 file with three levels. The fields match the public DDS layout.
+priv fn small_file() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(148 + 3 * 16, 0)
+    let fields: [(u64, u32); 9] = [
+        (0, 0x20534444), (4, 124), (12, 4), (16, 4), (28, 3), (84, 0x30315844), (128, 98), (132, 3), (140, 1),
+    ]
+    for field in fields {
+        for i in 0..4 { bytes[field.0 + i] = (field.1.to_u64() >> (8 * i) & 255).to_u8() }
+    }
+    bytes
+}
+
+priv fn bad_field(bytes: [u8]) -> Option<u64> {
+    match try layer_file(bytes) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.at),
+    }
+}
+
+test "a layer file describes its bytes" {
+    let bytes = small_file()
+    let file = layer_file(bytes)?
+    assert file.size.width == 4 && file.size.height == 4
+    assert file.format == FORMAT_BC7 && file.levels == 3 && file.first == 148
+    let array = TextureArray { size: file.size, layers: 1, format: file.format, levels: file.levels }
+    assert layer_bytes(array) == bytes.len() - file.first
+}
+
+test "a layer file is rejected at its first wrong field" {
+    let good = small_file()
+    assert bad_field(good) is .None
+    assert bad_field([]) == .Some(0)
+    assert bad_field(good[..147]) == .Some(147)
+    assert bad_field(good[..good.len() - 1]) == .Some(good.len() - 1)
+    let offsets: [u64; 8] = [0, 4, 28, 84, 128, 132, 136, 140]
+    for at in offsets {
+        let bad = good.clone()
+        bad[at] = if at == 28 { 0 } else { 77 }
+        assert bad_field(bad) == .Some(at)
+    }
+    // Six pixels are not a whole number of blocks, and 4x4 has no fourth level.
+    let bad = good.clone()
+    bad[16] = 6
+    assert bad_field(bad) == .Some(12)
+    bad = good.clone()
+    bad[28] = 4
+    assert bad_field(bad) == .Some(12)
+}
+
+// These calls fail before a device opens, so they run without a GPU.
+priv fn refusal(arrays: [TextureArray]) -> str needs { Gpu } {
+    let target = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+    assert !Gpu.surface_layers(3, target, false, true, arrays)
+    error_text()
+}
+
+test "array descriptions are checked before opening" {
+    provide { Gpu } {
+        Gpu.close()
+        let good = described(4, 4, FORMAT_RGBA8, 0)
+        assert refusal([]) == "surface_layers takes 2 or 3 texture arrays, not 0"
+        assert refusal([good]) == "surface_layers takes 2 or 3 texture arrays, not 1"
+        assert refusal([good, good, good, good]) == "surface_layers takes 2 or 3 texture arrays, not 4"
+        assert refusal([good, described(4, 4, 3, 1)]) == "array 1 has unknown texture format 3"
+        assert refusal([described(0, 4, 0, 0), good]) == "array 0 is 0x4, but each side must be 1 to 16384"
+        assert refusal([good, good, described(4, 16385, 0, 0)]) == "array 2 is 4x16385, but each side must be 1 to 16384"
+        assert refusal([good, described(6, 4, FORMAT_BC7, 1)]) == "array 1 is 6x4, but BC7 sides must be multiples of 4"
+        assert refusal([good, described(4, 4, FORMAT_BC5, 0)]) ==
+            "array 1 needs levels from the caller: the host cannot make BC5 mip levels"
+        assert refusal([described(4, 4, FORMAT_RGBA8, 4), good]) == "array 0 has 4 levels, but 4x4 allows at most 3"
+        let layers = good
+        layers.layers = 0
+        assert refusal([layers, good]) == "array 0 has 0 layers, but must have 1 to 128"
+        layers.layers = 129
+        assert refusal([good, layers]) == "array 1 has 129 layers, but must have 1 to 128"
+        assert !Gpu.layer(0, 0, [0, 0, 0, 0])
+        assert error_text() == "layer requires a session from surface_layers"
+    }
+}

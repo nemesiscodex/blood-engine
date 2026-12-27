@@ -1,0 +1,64 @@
+namespace gpu
+
+/// Bytes that Gpu.layer takes for one layer of this array. Zero for a description that
+/// Gpu.surface_layers rejects because of its size, format or levels.
+pub fn layer_bytes(array: TextureArray) -> u64 {
+    let width = array.size.width.to_u64()
+    let height = array.size.height.to_u64()
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || array.format > FORMAT_BC5 { return 0 }
+    let blocks = array.format != FORMAT_RGBA8
+    if blocks && (array.levels == 0 || width % 4 != 0 || height % 4 != 0) { return 0 }
+    let supplied = std.num.max(array.levels, 1)
+    // A full chain halves the longer side down to 1.
+    if supplied > 15 || std.num.max(width, height) >> (supplied - 1).to_u64() == 0 { return 0 }
+    let bytes: u64 = 0
+    for level in 0..supplied.to_u64() {
+        let w = std.num.max(width >> level, 1)
+        let h = std.num.max(height >> level, 1)
+        bytes += if blocks { (w + 3) / 4 * ((h + 3) / 4) * 16 } else { w * h * 4 }
+    }
+    bytes
+}
+
+/// What layer_file found: one layer and where its bytes start.
+@derive(Copy)
+pub struct LayerFile {
+    pub size: ImageSize
+    /// One of the FORMAT constants.
+    pub format: u32
+    /// Stored mip levels, at least 1.
+    pub levels: u32
+    /// Offset of level zero. Pass the file's bytes from here to its end to Gpu.layer.
+    pub first: u64
+}
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+/// Read the header of a DDS file as written by the compress tool: one 2D layer with a DX10
+/// header in linear RGBA8, BC7 or BC5. Fail with at = the offset of the first field that does
+/// not match, or at = the file length when the pixel bytes do not fill the file exactly.
+pub fn layer_file(bytes: [u8]) -> LayerFile fails { std.Malformed } {
+    if bytes.len() < 148 { fail std.Malformed { at: bytes.len() } }
+    if u32_at(bytes, 0) != 0x20534444 { fail std.Malformed { at: 0 } } // "DDS "
+    if u32_at(bytes, 4) != 124 { fail std.Malformed { at: 4 } }
+    if u32_at(bytes, 84) != 0x30315844 { fail std.Malformed { at: 84 } } // "DX10"
+    // DXGI format numbers.
+    let format = match u32_at(bytes, 128) {
+        28 => FORMAT_RGBA8,
+        98 => FORMAT_BC7,
+        83 => FORMAT_BC5,
+        _ => { fail std.Malformed { at: 128 } },
+    }
+    if u32_at(bytes, 132) != 3 { fail std.Malformed { at: 132 } } // A 2D texture.
+    if u32_at(bytes, 136) != 0 { fail std.Malformed { at: 136 } } // Not a cube map.
+    if u32_at(bytes, 140) != 1 { fail std.Malformed { at: 140 } } // One layer.
+    let size = ImageSize { width: u32_at(bytes, 16), height: u32_at(bytes, 12) }
+    let levels = u32_at(bytes, 28)
+    if levels == 0 { fail std.Malformed { at: 28 } }
+    let expected = layer_bytes(TextureArray { size, layers: 1, format, levels })
+    if expected == 0 { fail std.Malformed { at: 12 } }
+    if bytes.len() - 148 != expected { fail std.Malformed { at: bytes.len() } }
+    LayerFile { size, format, levels, first: 148 }
+}

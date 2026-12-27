@@ -333,7 +333,7 @@ priv fn winding(noCull: bool) needs { gpu.Gpu } {
     }
 }
 
-pub fn main() {
+pub fn main() fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host, gpu.Gpu } {
         let triangles = [
             vertex(-1.0, -1.0, 1.0, 1.0), vertex(1.0, -1.0, 1.0, 1.0), vertex(0.0, 1.0, 1.0, 1.0),
@@ -393,6 +393,24 @@ pub fn main() {
         if args.len() == 1 && args[0] == "--instance-shadows" {
             instance_shadows(1)
             instance_shadows(4)
+            return
+        }
+        if args.len() == 1 && args[0] == "--layers" {
+            for cull_back in [true, false] { equal_layers(cull_back) }
+            refused_layers()
+            return
+        }
+        if args.len() == 1 && args[0] == "--layers-fallback" {
+            fall_back()
+            return
+        }
+        if args.len() == 2 && args[0] == "--layer-picture" {
+            write_layer_picture(args[1])?
+            return
+        }
+        if args.len() == 3 && args[0] == "--compressed-layers" {
+            assert args[2] == "0" || args[2] == "1"
+            compressed_layers(args[1], if args[2] == "1" { 1 } else { 0 })?
             return
         }
         if args.len() == 2 && args[0] == "--blend" {
