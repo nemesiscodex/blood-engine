@@ -1,0 +1,80 @@
+namespace gpu
+
+priv fn plain() -> Target { Target { width: 4, height: 4, r: 0.0, g: 0.0, b: 0.0 } }
+
+// Refused for the stated reason before any device opens.
+priv fn refused(target: Target, reason: str) -> bool needs { Gpu } {
+    let size = ImageSize { width: 1, height: 1 }
+    let pixels = Vec.filled<u8>(8, 255)
+    let first = !Gpu.surface(3, target, false, size, pixels, size, pixels) && error_text().contains(reason)
+    first && !Gpu.surface_no_cull(3, target, false, size, pixels, size, pixels) && error_text().contains(reason)
+}
+
+test "output formats need post and a value their output can hold" {
+    provide { Gpu } {
+        let target = plain()
+        assert target.scene_format == TARGET_RGBA16F && target.second_format == TARGET_RGBA16F
+        target.scene_format = TARGET_RG11B10F
+        assert refused(target, "scene_format requires post")
+        assert !Gpu.reserve(3, target, false)
+        target = plain()
+        target.second_format = TARGET_RGBA8
+        assert refused(target, "second_format requires post")
+        target = plain()
+        target.post = 1
+        for format in [TARGET_RGBA8, TARGET_RG16F] {
+            target.scene_format = format
+            assert refused(target, "scene_format cannot be")
+        }
+        for format in [4u32, std.u32.MAX] {
+            target.scene_format = format
+            assert refused(target, "is unknown")
+        }
+        target.scene_format = TARGET_RG11B10F
+        target.second_format = TARGET_RG11B10F
+        assert refused(target, "second_format cannot be RG11B10F")
+        target.second_format = 4
+        assert refused(target, "second_format 4 is unknown")
+    }
+}
+
+test "only surface sessions accept the pre-pass" {
+    provide { Gpu } {
+        let target = plain()
+        assert target.prepass == 0
+        target.prepass = 1
+        assert !Gpu.reserve(3, target, false) && error_text().contains("prepass must be 0")
+        for value in [2u32, std.u32.MAX] {
+            target.prepass = value
+            assert refused(target, "prepass must be 0, or 1")
+        }
+    }
+}
+
+test "depth-only shadow faces need a shadow size, and kept faces need them" {
+    provide { Gpu } {
+        let target = plain()
+        assert target.shadow_format == SHADOW_R32F
+        target.shadow_format = SHADOW_D16
+        assert refused(target, "shadow_format requires shadow_size")
+        assert !Gpu.reserve(3, target, false)
+        target.shadow_size = 16
+        for format in [2u32, std.u32.MAX] {
+            target.shadow_format = format
+            assert refused(target, "is unknown")
+        }
+        Gpu.close()
+        assert !Gpu.keep_faces(0) && error_text().contains("keep_faces requires")
+        assert Gpu.time_frames(true, 1) == 0
+    }
+}
+
+test "sessions take 1, 2 or 4 samples" {
+    provide { Gpu } {
+        for samples in [0u32, 3, 5, 8, std.u32.MAX] {
+            let target = plain()
+            target.samples = samples
+            assert refused(target, "samples must be 1, 2 or 4")
+        }
+    }
+}

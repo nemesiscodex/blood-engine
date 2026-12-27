@@ -9,7 +9,11 @@ layout(set=2,binding=EXTRA(3)) uniform samplerCube t3;
 layout(set=2,binding=EXTRA(4)) uniform sampler2D t4;
 layout(set=2,binding=EXTRA(5)) uniform sampler2D t5;
 layout(set=2,binding=EXTRA(6)) uniform sampler2DArray t6;
+#ifdef COMPARED
+layout(set=2,binding=SHADOW_COMPARE) uniform sampler2DShadow compared;
+#else
 layout(set=2,binding=EXTRA(7)) uniform sampler2D t7;
+#endif
 layout(set=3,binding=0) uniform Params { vec4 data[8]; };
 #ifdef POST
 layout(set=2,binding=0) uniform sampler2D scene;
@@ -39,14 +43,22 @@ vec4 texel(int which, ivec2 at, int layer, int level) {
     if (which == 4) return texelFetch(t4, at, level);
     if (which == 5) return texelFetch(t5, at, level);
     if (which == 6) return texelFetch(t6, ivec3(at, layer), level);
+#ifdef COMPARED
+    return vec4(0);
+#else
     return texelFetch(t7, at, level);
+#endif
 }
 
 vec4 filtered(int which, vec2 at) {
     if (which == 0) return textureLod(t0, at, 0);
     if (which == 4) return textureLod(t4, at, 0);
     if (which == 5) return textureLod(t5, at, 0);
+#ifdef COMPARED
+    return vec4(0);
+#else
     return textureLod(t7, at, 0);
+#endif
 }
 
 void main() {
@@ -61,6 +73,9 @@ void main() {
     color.b += texelFetch(a, ivec3(0), 0).r * texelFetch(b, ivec3(0), 0).g;
 #ifdef SHADOW
     color.b *= texelFetch(shadow, ivec2(0), 0).r;
+#endif
+#ifdef COMPARED
+    color.b *= textureLod(compared, vec3(0.1, 0.1, 0.5), 0); // Nothing casts, so everything is lit.
 #endif
 #ifdef THIRD
     color.b *= texelFetch(c, ivec3(0), 0).b;

@@ -8,9 +8,11 @@ enum { SHAPE_2D, SHAPE_ARRAY, SHAPE_3D, SHAPE_CUBE, SHAPES };
 enum { MAX_TEXTURES = 24, SURFACE_TEXTURES = 8 };
 // Fragment sampler slots before the extra ones: three arrays and the shadow atlas, or the post inputs.
 enum { FIRST_TEXTURE_SLOT = 4, FRAGMENT_SLOTS = FIRST_TEXTURE_SLOT + SURFACE_TEXTURES };
+// The comparison sampler of D16 shadow faces takes the last slot, and with it EXTRA(7).
+enum { COMPARE_SLOT = FRAGMENT_SLOTS - 1 };
 
 // Matches the @repr(C) struct of the same name in textures.blood.
-typedef struct { ImageSize size; Uint32 layers, shape, format, levels, filter, wrap, written; } ExtraTexture;
+typedef struct { ImageSize size; Uint32 layers, shape, format, levels, filter, wrap, written, compute_only; } ExtraTexture;
 
 typedef struct {
     ExtraTexture items[MAX_TEXTURES];
@@ -24,7 +26,8 @@ typedef struct {
 // Every false result sets SDL_GetError and leaves the previous state in place.
 
 // Create every texture. Those that compute passes write start as zeros, the others empty.
-bool textures_open(Textures *s, SDL_GPUDevice *device, const ExtraTexture *items, size_t count);
+// compared tells that COMPARE_SLOT is taken, so its texture must be for compute passes alone.
+bool textures_open(Textures *s, SDL_GPUDevice *device, const ExtraTexture *items, size_t count, bool compared);
 void textures_close(Textures *s, SDL_GPUDevice *device);
 bool textures_fill(Textures *s, SDL_GPUDevice *device, Uint32 texture, Uint32 layer, const Uint8 *data, size_t bytes);
 // True when nothing is left to fill. Otherwise name the first empty layer.

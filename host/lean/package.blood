@@ -1,0 +1,5 @@
+Package {
+    name: "lean"
+    entry: "lean.main"
+    deps: [Dep { name: "gpu", allow_ffi: true }]
+}

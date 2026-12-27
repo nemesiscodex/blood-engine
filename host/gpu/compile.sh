@@ -11,8 +11,13 @@ source=$2
 out=$3
 shift 3
 mkdir -p "$(dirname "$out")"
-if [ "$(uname -s)" = Darwin ]; then set -- "$@" -DMSL; fi
+msl=
+if [ "$(uname -s)" = Darwin ]; then
+    set -- "$@" -DMSL
+    # An invariant position needs a newer Metal language than spirv-cross assumes.
+    if grep -q '^ *invariant gl_Position' "$source"; then msl="--msl-version 20100"; fi
+fi
 glslc -I "$src" "$@" "$source" -o "$out.spv"
 if [ "$(uname -s)" = Darwin ]; then
-    spirv-cross "$out.spv" --msl --msl-decoration-binding --output "$out.metal"
+    spirv-cross "$out.spv" --msl $msl --msl-decoration-binding --output "$out.metal"
 fi

@@ -235,8 +235,8 @@ from SDL's queue. On Linux, `./host/check` runs it without a desktop.
 ## Smooth edges
 
 Set `samples: 4` in `gpu.Target` for four coverage samples per pixel, or 2 for
-two. The host resolves the result before presentation or RGB readback. The default
-is 1. Opening a session fails for other counts or if the requested count
+half the memory and rougher edges. The host resolves the result before
+presentation or RGB readback. The default is 1. Opening a session fails for other counts or if the requested count
 is unavailable for color or depth. The probe checks partial edge coverage
 and full color inside a triangle.
 
@@ -581,10 +581,17 @@ layout(set=2, binding=EXTRA(1)) uniform samplerCube sky;
 | | GLSL and Vulkan | Metal |
 | --- | --- | --- |
 | `EXTRA(n)`, n from 0 to 7 | `set=2, binding=4+n` | `texture(4+n)`, `sampler(4+n)` |
+| `SHADOW_COMPARE`, instead of `EXTRA(7)` | `set=2, binding=11` | `texture(11)`, `sampler(11)` |
 
 | `TABLE(n)`, n from 0 to 3 | `set=2, binding=12+n` | `buffer(1+n)` |
 
 The numbers stay the same with and without shadows, a third array, post or prefilter.
+
+**With `SHADOW_D16`** the [comparison sampler](#draw-shadow-faces-as-depth-only) takes the slot of
+`EXTRA(7)`, so fragment shaders can read seven extra textures. `textures` refuses a list whose
+texture 7 does not say `compute_only: 1`, the promise that no fragment shader reads it. Compute
+passes can use it as before, and all later ones without the promise.
+
 [compile.sh](gpu/compile.sh) compiles one shader for the current platform and finds the
 include file.
 
@@ -790,7 +797,8 @@ an edge crosses:
 | The outermost row or column | The same, because the other side is off the screen |
 
 `SCENE_DEPTH` holds the same average, so an edge pixel reads a distance between both surfaces.
-In an RGBA16F output a distance is exact to about 0.1%.
+The channel must hold floats: any of `TARGET_RGBA16F`, or red and green of `TARGET_RG16F`, exact
+to about 0.1%. `TARGET_RGBA8` cannot carry a distance.
 
 ### See the parts together
 
@@ -824,7 +832,9 @@ half a minute. SDL has no GPU timestamps, so it uses two calls that any program 
 - `finish` waits until the GPU is done.
 
 Call `finish`, read the clock, draw many frames, call `finish` and read the clock again. Then do
-the same without the part and subtract.
+the same without the part and subtract. To repeat one unchanged frame,
+[`time_frames`](#measure-before-you-choose) is a single call. These two let the program run passes
+or change uniforms between frames.
 
 ```blood
 assert gpu.Gpu.finish()
@@ -890,7 +900,8 @@ assert gpu.Gpu.casters([gpu.Caster { first: 0, count: 3, faces: 5 }])
 Omit `faces` for all six. Ranges must be ascending, disjoint whole triangles.
 An invalid selection leaves the previous one intact. A patch preserves it.
 A full upload or `Gpu.casters([])` leaves the atlas clear (1) on the next frame.
-See `probe/shadow.blood` for a complete readback test.
+See `probe/shadow.blood` for a complete readback test. For a quarter of the memory and faces
+that stay from the last frame, see [Draw shadow faces as depth only](#draw-shadow-faces-as-depth-only).
 
 ## Draw many copies and skinned figures
 
@@ -1093,6 +1104,152 @@ The session reuses one texture, sampler and pipeline. At 1920×1080 the mip
 chain takes about 5.3 MiB before driver padding. Each frame adds one
 half-resolution draw and mip generation. Run `./host/check` to verify the
 [pixel values](probe/prefilter.blood) with 1 and 4 samples per pixel.
+
+## Draw with less memory traffic and hidden work
+
+These options of `gpu.Target` are all off by default. Leave them out and a session draws
+the same pixels as before.
+
+| Option | What it saves | Worth it on |
+| --- | --- | --- |
+| `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
+| `prepass` | Shading of hidden surfaces | Desktop GPUs with costly shaders. Measure first |
+| `shadow_format`, `keep_faces` | Three quarters of the shadow memory, redrawn faces | Every GPU |
+
+`./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
+
+### Measure before you choose
+
+```sh
+./host/lean-measure
+./host/lean-measure --pictures
+```
+
+This draws one heavy scene at 2560 x 1440 with each option and prints GPU milliseconds per
+frame: eight covered layers with a costly shader, 8,000 blades about a pixel wide, and six
+shadow faces. The pictures let you compare edges by eye.
+
+SDL's GPU API has no timestamps. `gpu.Gpu.time_frames(depth, frames)` submits equal frames
+back to back, waits for one fence and returns nanoseconds. Use it on your own scene in the
+same way.
+
+- It measures how fast the GPU finishes frames, not how long one frame takes from start to
+  end. Work of neighboring frames may overlap, as it does in a running game.
+- The command prints the fixed cost of one measurement. Spread over a batch it is below 0.01 ms
+  per frame. Compare the ranges of five rounds before you trust a smaller difference than that.
+- It says nothing about one pass alone. Compare two sessions that differ in one option.
+- When frames cost less than about 0.1 ms, recording them on the CPU can take longer than
+  drawing them, and the result is CPU time.
+- Showing the frame in a window is not included.
+
+### Choose smaller targets
+
+A session with `post` draws into two outputs and depth. With the defaults and four samples
+that is 80 bytes per pixel, or 295 MB at 2560 x 1440. This takes 48 bytes, or 177 MB:
+
+```blood
+let target = gpu.Target {
+    width: 2560, height: 1440, r: 0.0, g: 0.0, b: 0.0, post: 1, samples: 4,
+    scene_format: gpu.TARGET_RG11B10F, second_format: gpu.TARGET_RGBA8,
+}
+```
+
+| `samples` | Defaults | RG11B10F and a 4-byte second output |
+| --- | --- | --- |
+| 1 | 20 bytes | 12 bytes |
+| 2 | 40 bytes | 24 bytes |
+| 4 | 80 bytes | 48 bytes |
+
+With 2 or 4 samples, the two resolved images that post reads add 16 bytes per pixel with the
+defaults and 8 with the small formats.
+
+- `TARGET_RG11B10F` keeps values above 1 up to about 65,000, but no alpha and nothing below 0.
+  It holds about 64 steps per doubling of brightness in red and green and 32 in blue. Dither in
+  post if a dark gradient shows bands.
+- `second_format` can be `TARGET_RGBA8` for four values from 0 to 1, or `TARGET_RG16F` for two
+  floats such as motion. `TARGET_RG16F` reads blue 0 and alpha 1.
+- No shader changes. Post reads both outputs at the same bindings.
+- The host always resolves inside the render pass and discards the samples. A tile GPU
+  therefore never writes them out. SDL has no memoryless textures, so they still take memory there.
+
+### Draw depth first
+
+A desktop GPU shades every opaque surface that is nearest so far, so a scene drawn back to
+front shades each pixel many times. `prepass: 1` draws all opaque triangles into depth first,
+without color, and then shades only the visible ones.
+
+1. Add `invariant gl_Position;` to every surface vertex shader, also to the one you give to
+   `instance.sh`. Both passes must compute the same depth to the last bit. The host reads the
+   shader and refuses the session without it.
+2. Compile the empty fragment shader: `sh "$src/shaders.sh" "$src" target depth`.
+3. On macOS pass `--msl-version 20100` to SPIRV-Cross for those vertex shaders.
+   `instance.sh` does that by itself.
+4. Set `prepass: 1`.
+
+- **Holes stay out.** The host looks for `discard`, `gl_FragDepth` and `gl_SampleMask` in each
+  fragment shader. Spans and meshes with such a shader draw as before, after the pre-pass. One
+  `discard` in the main shader keeps the whole scene out, even in a branch that never runs.
+  [Give holes their own shader](#keep-the-main-shader-small) and use `#if` for the variants.
+- **Blending** stays out too and sees the finished depth.
+- **Equal depths.** Without the pre-pass the first of two surfaces at the same depth shows,
+  with it the last.
+- **Cost.** All opaque vertices run twice. A tile GPU already hides covered surfaces by itself,
+  so expect a loss there.
+- **Metal.** SDL compiles shaders without the option that makes `invariant` binding there. Run
+  `./host/lean-check` on the Mac you target. If its pre-pass step fails, leave this off.
+
+### Draw shadow faces as depth only
+
+By default `shadow.frag` writes a number into an R32_FLOAT atlas with a D32_FLOAT depth buffer
+beside it, eight bytes per texel. With `shadow_format: gpu.SHADOW_D16` the atlas is the depth
+buffer itself, two bytes per texel, and no shadow fragment shader runs.
+
+1. Compile `depth.frag` and `cover.vert`: `sh "$src/shaders.sh" "$src" target depth`. Keep your
+   shadow vertex shaders. `shadow.frag` is no longer read.
+2. Change what the receiver compares. The atlas now holds `gl_Position.z / gl_Position.w` of the
+   shadow vertex shader. For a face with near distance `n` and far distance `f`, that is
+
+   ```glsl
+   float stored_depth(float along_axis) { return f / (f - n) * (1.0 - n / along_axis); }
+   ```
+
+   where `along_axis` is the receiver's distance along the axis of the face, not the length of the
+   light vector. Subtract a small bias as before. D16 has 65,535 steps, most of them near the
+   light, so choose `n` as large as the scene allows.
+3. Read plain depth at binding 2 as before, or let the hardware compare and blend 2 x 2 texels:
+
+   ```glsl
+   #include "bindings.glsl"
+   layout(set=2, binding=SHADOW_COMPARE) uniform sampler2DShadow compared;
+   // ...
+   float light = textureLod(compared, vec3(atlas_uv, stored_depth(d) - bias), 0);
+   ```
+
+   Compile it with [compile.sh](#read-more-textures), which finds the include file.
+
+| Binding in set 2 | `SHADOW_R32F` | `SHADOW_D16` |
+| --- | --- | --- |
+| 2 | `sampler2D`, the number from `shadow.frag` | `sampler2D`, stored depth |
+| 3 | Third texture array, if any | The same |
+| 11, `SHADOW_COMPARE` | [Extra texture 7](#read-more-textures), if any | `sampler2DShadow` on the same atlas |
+
+On Metal these are the same texture and sampler indices.
+
+The comparison clamps to the whole atlas, not to one face. Keep its footprint half a texel
+inside the tile.
+
+**Keep faces.** `gpu.Gpu.keep_faces(mask)` leaves faces as the last frame drew them, with the
+same bits as `Caster.faces`. This redraws only faces 1 and 4:
+
+```blood
+assert gpu.Gpu.keep_faces(63 & ~((1 << 1) | (1 << 4)))
+```
+
+- The mask stays until you change it. The host cannot see that a caster, joint, light or
+  uniform moved, so clear the bit of every face such a change can reach.
+- `keep_faces(63)` skips the shadow pass. Any other nonzero mask makes a tile GPU read the whole
+  atlas and write it back, 12 MB each at 1024. That still saves the vertex work.
+- `upload`, `meshes` and `instances` replace the casters and set the mask to 0.
 
 ## Draw a 2D overlay
 

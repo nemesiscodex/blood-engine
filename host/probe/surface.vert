@@ -9,6 +9,9 @@ layout(location=3) in vec4 second;
 layout(set=1,binding=0) uniform Params { vec4 data[VEC4S]; };
 layout(location=0) out vec4 coords;
 layout(location=1) out vec4 gains;
+#ifdef INVARIANT
+invariant gl_Position; // For Target.prepass.
+#endif
 
 void main() {
     gl_Position = position;

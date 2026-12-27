@@ -57,8 +57,7 @@ priv fn quads(first: u32, count: u32, premultiplied: u32) -> gpu.Span {
 
 // A flame between a wall and something in front of it must look the same at half size, down to
 // poles one pixel wide, because every pixel finds a texel from its side of the edge.
-priv fn silhouettes(post: u32) needs { gpu.Gpu } {
-    let target = half_target(post)
+priv fn silhouettes(target: gpu.Target) needs { gpu.Gpu } {
     open_half(target)
     defer gpu.Gpu.close()
     let solid: [f32; 4] = [0.0, 0.5, 0.0, 1.0]
@@ -95,9 +94,9 @@ priv fn silhouettes(post: u32) needs { gpu.Gpu } {
     }
 }
 
-// Color that changes across a wall comes back smooth, not in blocks of two pixels.
-priv fn gradient(post: u32) needs { gpu.Gpu } {
-    let target = half_target(post)
+// Color that changes across a wall comes back smooth, not in blocks of two pixels. rounding is what
+// the scene's format may add to a step.
+priv fn gradient(target: gpu.Target, rounding: u64) needs { gpu.Gpu } {
     open_half(target)
     defer gpu.Gpu.close()
     assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
@@ -112,15 +111,14 @@ priv fn gradient(post: u32) needs { gpu.Gpu } {
     // The outer columns have no neighbor to blend with.
     for y in 0..HALF_HEIGHT.to_u64() {
         let row = 3 * HALF_WIDTH.to_u64() * y
-        assert largest_step(half[row + 3..row + 3 * 31], whole[row + 3..row + 3 * 31]) <= 1
+        assert largest_step(half[row + 3..row + 3 * 31], whole[row + 3..row + 3 * 31]) <= 1 + rounding
     }
     // Two pixels of one texel still differ.
     assert half[3 * 11] > half[3 * 10]
 }
 
 // Meshes reach the layer too, with their own shader, and leave the full-size order alone.
-priv fn half_meshes(post: u32) needs { gpu.Gpu } {
-    let target = half_target(post)
+priv fn half_meshes(target: gpu.Target) needs { gpu.Gpu } {
     open_half(target)
     defer gpu.Gpu.close()
     let model: Vec<f32> = []
@@ -213,23 +211,23 @@ priv fn strip_error(target: gpu.Target, upright: bool, from: f32, to: f32, sky: 
 
 // With several samples the depth is an average, yet every pixel on one side of an edge must match
 // full size, and the average must tell how much of a split pixel the flame may cover.
-priv fn sampled_edges(linear: u32) needs { gpu.Gpu } {
+priv fn sampled_edges(base: gpu.Target, channel: u32, linear: u32) needs { gpu.Gpu } {
     let glow: [f32; 4] = [0.5, 0.25, 0.0, 0.0]
     let flame: [f32; 4] = [0.5, 0.25, 0.0, 0.5]
     for samples in [2u32, 4] {
-        let target = half_target(1)
+        let target = base
         target.samples = samples
         let one = gpu.ImageSize { width: 1, height: 1 }
         let white = Vec.filled<u8>(8, 255)
         // Software Vulkan and some GPUs have four samples but not two.
         if samples == 2 && !gpu.Gpu.surface(3, target, false, one, white, one, white) {
-            assert gpu.error_text() == "GPU does not support 2x MSAA for color and depth"
+            assert gpu.error_text().starts_with("GPU does not support 2x MSAA")
             continue
         }
         gpu.Gpu.close()
         open_half(target)
         defer gpu.Gpu.close()
-        assert gpu.Gpu.depth_source(gpu.DepthSource { linear, near: NEAR, far: FAR })
+        assert gpu.Gpu.depth_source(gpu.DepthSource { channel, linear, near: NEAR, far: FAR })
         assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
         for upright in [true, false] {
             for sky in [false, true] {
@@ -251,7 +249,28 @@ priv fn sampled_edges(linear: u32) needs { gpu.Gpu } {
     }
 }
 
+// The smaller scene formats and the pre-pass draw the same scene.
+priv fn lean_target() -> gpu.Target {
+    let target = half_target(1)
+    target.prepass = 1
+    target.second_format = gpu.TARGET_RG16F
+    target
+}
+
 priv fn refused_sources() needs { gpu.Gpu } {
+    // A distance needs a float channel of the second output.
+    open_half(lean_target())
+    refused(gpu.Gpu.depth_source(gpu.DepthSource { channel: 2, near: NEAR, far: FAR }),
+        "depth_source channel 2 of this second_format cannot hold a distance")
+    assert gpu.Gpu.depth_source(gpu.DepthSource { channel: 1, near: NEAR, far: FAR })
+    gpu.Gpu.close()
+    let bytes = half_target(1)
+    bytes.second_format = gpu.TARGET_RGBA8
+    open_half(bytes)
+    refused(gpu.Gpu.depth_source(gpu.DepthSource { channel: 0, near: NEAR, far: FAR }),
+        "depth_source channel 0 of this second_format cannot hold a distance")
+    gpu.Gpu.close()
+
     open_half(half_target(1))
     defer gpu.Gpu.close()
     let bad = [

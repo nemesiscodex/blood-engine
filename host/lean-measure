@@ -1,0 +1,33 @@
+#!/bin/sh
+# Print GPU milliseconds per frame for each option on one heavy scene at 2560 x 1440.
+# Takes about half a minute after the build. Close other programs that use the GPU.
+# With --pictures it writes one picture per line of the table instead, numbered from 0.
+set -eu
+cd "$(dirname "$0")"
+out=target/lean-measure
+mkdir -p "$out"
+blood build lean.main --release -o "$out/lean"
+# Compile lean/SOURCE as NAME. Further arguments go to glslc.
+compile() {
+    source=$1
+    name=$2
+    shift 2
+    glslc "$@" "lean/$source" -o "$out/$name.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$out/$name.spv" --msl --msl-version 20100 --msl-decoration-binding --output "$out/$name.metal"
+    fi
+}
+compile heavy.vert surface.vert
+compile heavy.frag surface.frag
+compile heavy.frag surface_1.frag -DCOMPARED
+compile heavy.vert shadow.vert -DSHADOW
+compile heavy_shadow.frag shadow.frag
+compile ../probe/post.vert post.vert
+compile heavy_post.frag post.frag
+sh gpu/shaders.sh gpu "$out" depth
+if [ "${1:-}" = --pictures ]; then
+    "$out/lean" --pictures "$out"
+    echo "Pictures: host/$out/0.ppm and up, in the order of the table."
+else
+    "$out/lean" --measure
+fi

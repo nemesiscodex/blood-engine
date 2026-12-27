@@ -9,14 +9,31 @@ pub struct Vertex {
     pub r: f32, pub g: f32, pub b: f32
 }
 
+/// Red, green, blue and alpha as 16-bit floats. Eight bytes per sample.
+pub const TARGET_RGBA16F: u32 = 0
+/// Red and green as 11-bit and blue as 10-bit floats. Four bytes per sample. No alpha (reads 1)
+/// and no sign: negative values become 0. Red and green keep 6 bits of mantissa, blue 5.
+pub const TARGET_RG11B10F: u32 = 1
+/// Four values from 0 to 1 in steps of 1/255, clamped. Four bytes per sample.
+pub const TARGET_RGBA8: u32 = 2
+/// Red and green as 16-bit floats. Four bytes per sample. Blue reads 0 and alpha 1.
+pub const TARGET_RG16F: u32 = 3
+
+/// Shadow faces hold the number that shadow.frag writes, in R32_FLOAT beside a D32_FLOAT depth
+/// buffer. Eight bytes per texel.
+pub const SHADOW_R32F: u32 = 0
+/// Shadow faces hold the depth from gl_Position, z / w from 0 to 1 in steps of 1/65535, and
+/// nothing else. Two bytes per texel and no color output.
+pub const SHADOW_D16: u32 = 1
+
 /// Pixel dimensions, clear color in [0, 1] and samples per pixel.
 /// Sessions accept 1 (default), 2 or 4 (MSAA) and reject unsupported counts.
 /// Surface sessions require D32_FLOAT depth. Solid sessions require D16_UNORM.
 /// Set post to 1 on either surface session to add a fullscreen pass. Default 0 draws
 /// directly. Reject other values, and any nonzero value on open or reserve.
 ///
-/// With post, the surface fragment shader writes two RGBA16_FLOAT outputs at locations
-/// 0 and 1. They clear to the target color with alpha 1 and to all zeros. Both resolve
+/// With post, the surface fragment shader writes two outputs at locations 0 and 1, both
+/// RGBA16_FLOAT unless scene_format and second_format say otherwise. They clear to the target color with alpha 1 and to all zeros. Both resolve
 /// to one sample. The final pass draws three vertices into the RGBA8 frame used by
 /// capture and presentation. It loads post.vert and post.frag beside the executable,
 /// with the same extensions and entry points as the surface shaders. The vertex shader
@@ -41,6 +58,31 @@ pub struct Target {
     /// post.frag reads this image and its mip levels down to 1x1 at sampler slot 2
     /// (trilinear, clamp to edge).
     pub prefilter: u32 = 0
+    /// Format of output 0 with post: TARGET_RGBA16F or TARGET_RG11B10F. Other values fail to
+    /// open. So does anything but the default without post, or a format the GPU cannot draw into.
+    /// Shaders need no change. The prefilter pyramid stays RGBA16_FLOAT.
+    pub scene_format: u32 = TARGET_RGBA16F
+    /// Format of output 1 with post: TARGET_RGBA16F, TARGET_RGBA8 or TARGET_RG16F. The same
+    /// checks apply.
+    pub second_format: u32 = TARGET_RGBA16F
+    /// 1 draws opaque spans and meshes into depth first, then shades only what stays visible with
+    /// an equal test. Default 0 shades in submission order. Reject other values, and 1 on solid
+    /// sessions. Frames without depth ignore it.
+    ///
+    /// Loads depth.frag from beside the executable. Every surface vertex shader must declare
+    /// `invariant gl_Position;`, or opening it fails. Spans and meshes whose fragment shader
+    /// contains discard, writes depth or uses the sample mask stay out and draw as before. The host
+    /// reads that from the shader. Of two opaque surfaces at exactly equal depth the last one shows.
+    pub prepass: u32 = 0
+    /// SHADOW_R32F (default) or SHADOW_D16. Reject other values, and SHADOW_D16 without shadow_size.
+    ///
+    /// SHADOW_D16 loads depth.frag from beside the executable instead of shadow.frag. The shadow
+    /// vertex shaders stay the same. The surface fragment shader reads plain depth at slot 2 as
+    /// before (nearest, clamp to edge) and can also declare a sampler2DShadow at slot 11, SHADOW_COMPARE in
+    /// bindings.glsl. That one returns how much of a 2x2 texel footprint is at the given depth or
+    /// farther, from 0 for full shadow to 1 for full light (linear, clamp to edge). It takes the
+    /// slot of the eighth extra texture, see ExtraTexture.compute_only.
+    pub shadow_format: u32 = SHADOW_R32F
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.
@@ -366,6 +408,14 @@ pub extern service Gpu {
     /// Copy ascending, disjoint ranges after upload on a surface with shadows.
     /// Empty clears all faces. Upload resets the list. Patch and rejection preserve it.
     fn casters(casters: [Caster]) -> bool = "gpu_casters"
+    /// Leave these shadow faces as the last frame drew them, with the same bits as Caster.faces, for
+    /// every later frame until the next call. Casters of a kept face are not drawn. With all six
+    /// (63) the shadow pass is skipped. A face that no frame has drawn yet is drawn anyway.
+    /// The host does not notice moved casters, joints, lights or params, so pass 0 or fewer bits
+    /// then. upload, meshes and instances set it back to 0.
+    /// Requires SHADOW_D16. The first nonzero mask loads cover.vert from beside the executable.
+    /// Reject larger masks. Rejection changes nothing.
+    fn keep_faces(faces: u32) -> bool = "gpu_keep_faces"
     /// Upload indexed meshes and reserve room for 1 to 2^20 instances and up to as many joints.
     /// Vertices hold 16 floats each, as in upload. Pass [] and 0 for skins and joints without
     /// skinned meshes. Replaces earlier meshes, instances, joints and their selections.
@@ -424,12 +474,20 @@ pub extern service Gpu {
     /// Pipeline creation failure returns false and preserves the selection for retry.
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
     /// Draw the same frame as frame would, but neither show nor capture it. With finish this
-    /// measures GPU time: call finish, read the clock, draw many frames, call finish and read the
-    /// clock again. Works with and without a window. Waits while three earlier ones are in flight.
-    /// Same checks as frame.
+    /// measures the GPU time of frames that differ, with new params, uploads or passes on request:
+    /// call finish, read the clock, draw many frames, call finish and read the clock again. To time
+    /// one frame over and over, use time_frames. Works with and without a window. Waits while three
+    /// earlier ones are in flight. Same checks as frame.
     fn frame_hidden(depth: bool) -> bool = "gpu_frame_hidden"
     /// Wait until the GPU has done everything submitted so far. Reject a closed session.
     fn finish() -> bool = "gpu_finish"
+    /// Draw the current scene frames times without showing or capturing it, wait for the GPU and
+    /// return the nanoseconds from the first submission to the last pixel. Divide by frames, 1 to
+    /// 1000, for the time of one. With a busy GPU this is GPU time, because frames queue behind
+    /// each other. Close to the CPU cost of recording, it is not. Use enough frames for 100 ms, and
+    /// draw a few first: uploads, new pipelines and a sleeping GPU count too. Return 0 on failure,
+    /// for the same reasons as frame. Passes with every_frame: 0 run at most in the first of them.
+    fn time_frames(depth: bool, frames: u32) -> u64 = "gpu_time_frames"
     /// Drain events. Return 1 for close or Escape, 2 for odd Space presses, otherwise 0.
     fn poll() -> u8 = "gpu_poll"
     /// Drain events like poll, but leave Escape to the caller via KEY_ESCAPE.

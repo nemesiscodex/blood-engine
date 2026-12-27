@@ -16,7 +16,7 @@ void main() {
 #if defined(LINEAR)
     second = vec4(0, 0, 0, 1.0 / gl_FragCoord.w);
 #elif defined(INVERSE)
-    second = vec4(0, 0, 0, gl_FragCoord.w);
+    second = gl_FragCoord.wwww;
 #elif defined(POST)
     second = vec4(0.25);
 #endif

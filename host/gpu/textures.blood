@@ -38,7 +38,8 @@ pub const WRAP_CLAMP: u32 = 1
 
 /// Most textures that Gpu.textures accepts. Compute passes can use all of them.
 pub const MAX_TEXTURES: u32 = 24
-/// The first ones, which surface.frag, its numbered variants and post.frag can read as well.
+/// The first ones, which surface.frag, its numbered variants and post.frag can read as well. With
+/// SHADOW_D16 they can read one less, because SHADOW_COMPARE takes the slot of EXTRA(7).
 pub const SURFACE_TEXTURES: u32 = 8
 
 /// Most tables that Gpu.tables accepts.
@@ -64,6 +65,9 @@ pub struct ExtraTexture {
     /// 1 lets compute passes write the texture. It then starts as zeros and takes no layers. Only
     /// SHAPE_2D and SHAPE_3D, and only uncompressed color formats that the GPU can write.
     pub written: u32 = 0
+    /// 1 promises that no fragment shader reads the texture. Only texture 7 of a session with
+    /// SHADOW_D16 has to make this promise. It changes nothing else.
+    pub compute_only: u32 = 0
 }
 
 priv fn block_bytes(format: u32) -> u64 {

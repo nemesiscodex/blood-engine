@@ -32,6 +32,11 @@ if [ "$step" != --run ]; then
     shader textures.frag surface.frag -DTHIRD -DSHADOW
     shader shadow.vert shadow.vert
     shader shadow.frag shadow.frag
+    probe_dir textures-compared
+    shader surface.vert surface.vert
+    shader textures.frag surface.frag -DTHIRD -DSHADOW -DCOMPARED
+    shader shadow.vert shadow.vert
+    sh gpu/shaders.sh gpu "$out" depth
     probe_dir textures-post
     shader surface.vert surface.vert
     shader textures.frag surface.frag -DHDR
@@ -85,9 +90,18 @@ if [ "$step" != --run ]; then
         shader post.vert post.vert
         shader flame_post.frag post.frag -DCOPY
     done
+    probe_dir half-lean
+    sh gpu/shaders.sh gpu "$out" half
+    sh gpu/shaders.sh gpu "$out" depth
+    shader surface.vert surface.vert -DINVARIANT
+    shader flame.frag surface.frag -DPOST -DINVERSE
+    shader flame.frag surface_1.frag -DPOST -DINVERSE -DTINT
+    sh gpu/instance.sh gpu surface probe/placed.vert "$out" -DINVARIANT
+    shader post.vert post.vert
+    shader flame_post.frag post.frag -DCOPY
 fi
 if [ "$step" != --build ]; then
-    for part in textures textures-shadow textures-post tables tables-post passes passes-post passes-shadow half half-post half-samples half-linear; do
+    for part in textures textures-shadow textures-compared textures-post tables tables-post passes passes-post passes-shadow half half-post half-samples half-linear half-lean; do
         "target/effects/$part/probe" "--$part"
         echo "$part passed."
     done

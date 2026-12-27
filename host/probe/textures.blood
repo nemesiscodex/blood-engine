@@ -187,11 +187,21 @@ priv fn every_shape() -> Vec<gpu.ExtraTexture> {
 }
 
 // Read every texel of every shape, format, layer and level, then change one layer.
-priv fn extra_texels(third: bool, shadow_size: u32) needs { gpu.Gpu } {
-    open_textured(textured_target(0, shadow_size), third)
+priv fn extra_texels(third: bool, shadow_size: u32, shadow_format: u32) needs { gpu.Gpu } {
+    let target = textured_target(0, shadow_size)
+    target.shadow_format = shadow_format
+    open_textured(target, third)
     defer gpu.Gpu.close()
     refused(gpu.Gpu.texture_layer(0, 0, [0]), "texture 0 does not exist: the session has 0")
     let list = every_shape()
+    let visible = gpu.SURFACE_TEXTURES
+    if shadow_format == gpu.SHADOW_D16 {
+        // The comparison sampler sits where shaders would read texture 7.
+        visible -= 1
+        assert !gpu.Gpu.textures(list)
+        assert gpu.error_text().starts_with("texture 7 shares its slot with the shadow comparison sampler of SHADOW_D16")
+        list[7].compute_only = 1
+    }
     assert gpu.Gpu.textures(list)
     refused(gpu.Gpu.textures(list), "textures requires a surface session without extra textures")
     let total: u32 = 0
@@ -211,7 +221,7 @@ priv fn extra_texels(third: bool, shadow_size: u32) needs { gpu.Gpu } {
         for layer in 0..count { expected.push(layers[(count - 1 - layer).to_u64()].clone()) }
     }
     let at: u64 = 0
-    for i in 0..gpu.SURFACE_TEXTURES {
+    for i in 0..visible {
         let t = list[i.to_u64()]
         if t.shape == gpu.SHAPE_3D {
             for level in 0..t.levels {
@@ -317,7 +327,7 @@ priv fn refused_textures() needs { gpu.Gpu } {
     refused(gpu.Gpu.textures([extra(8, 8, 1, 0, gpu.FORMAT_R8, 0)]), "texture 0 has 0 levels, but must have 1 to 4")
     let bad = good
     bad.wrap = 2
-    refused(gpu.Gpu.textures([bad]), "texture 0: filter, wrap and written must be 0 or 1")
+    refused(gpu.Gpu.textures([bad]), "texture 0: filter, wrap, written and compute_only must be 0 or 1")
     let written = extra(4, 4, 2, gpu.SHAPE_ARRAY, gpu.FORMAT_RGBA8, 1)
     written.written = 1
     refused(gpu.Gpu.textures([written]), "texture 0 is a 2D array texture, but compute passes write only 2D and 3D ones")

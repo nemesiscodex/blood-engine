@@ -1,15 +1,20 @@
 #!/bin/sh
 set -eu
-if [ "$#" -ne 2 ] && { [ "$#" -ne 3 ] || { [ "$3" != overlay ] && [ "$3" != half ]; }; }; then
-    echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR [overlay | half]" >&2
-    exit 2
-fi
+case "$#:${3:-}" in
+    2:) stages= ;;
+    3:overlay) stages="overlay.vert overlay.frag" ;;
+    3:half) stages="half.vert distance_depth.frag half_depth.frag half_over.frag" ;;
+    3:depth) stages="depth.frag cover.vert" ;;
+    *)
+        echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR [overlay|half|depth]" >&2
+        exit 2
+        ;;
+esac
 src=$1
 out=$2
 mkdir -p "$out"
 if [ "$#" -eq 3 ]; then
-    if [ "$3" = half ]; then set -- half.vert distance_depth.frag half_depth.frag half_over.frag; else set -- overlay.vert overlay.frag; fi
-    for stage in "$@"; do
+    for stage in $stages; do
         glslc "$src/$stage" -o "$out/$stage.spv"
         if [ "$(uname -s)" = Darwin ]; then
             spirv-cross "$out/$stage.spv" --msl --msl-decoration-binding --output "$out/$stage.metal"

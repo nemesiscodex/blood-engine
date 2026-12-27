@@ -1,0 +1,135 @@
+namespace lean
+
+priv fn random(mut state: u64) -> f32 {
+    state = (state * 48271 + 11) % 2147483647
+    (state / 7 % 4096).to_f32() / 4096.0
+}
+
+// Triangles that cross and hide each other, with a color per corner. reach scales the positions.
+priv fn scatter(mut data: Vec<f32>, triangles: u64, seed: u64, reach: f32) {
+    let state = seed
+    for _ in 0..3 * triangles {
+        let x = (random(mut state) * 2.4 - 1.2) * reach
+        let y = (random(mut state) * 2.4 - 1.2) * reach
+        let z = random(mut state) * 0.9 + 0.05
+        let color: [f32; 4] = [random(mut state), random(mut state), random(mut state), 1.0]
+        corner(mut data, x, y, z, color, color)
+    }
+}
+
+priv fn moved(x: f32, y: f32, scale: f32, mesh: u32, tint: f32) -> gpu.Instance {
+    gpu.Instance {
+        transform: [scale,0.0,0.0,x, 0.0,scale,0.0,y, 0.0,0.0,0.5,0.25],
+        values: [tint, 0.0, 0.0, 0.0], mesh,
+    }
+}
+
+// Opaque, holed and blended spans, rigid and skinned instances, opaque spans after blended ones.
+priv fn busy_scene(target: gpu.Target) -> Vec<Vec<u8>> needs { gpu.Gpu } {
+    assert open(3000, target, false)
+    defer gpu.Gpu.close()
+    let data: Vec<f32> = []
+    scatter(mut data, 300, 5, 1.0)
+    assert gpu.Gpu.upload(data)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[2] = 1.0
+    assert gpu.Gpu.params(params)
+
+    let model: Vec<f32> = []
+    scatter(mut model, 20, 77, 0.5)
+    let mesh = gpu.Mesh { first_index: 0, index_count: 60, first_vertex: 0, vertex_count: 60 }
+    let skinned = mesh
+    skinned.joints = 1
+    let holed = mesh
+    holed.shader = 1
+    let glass = mesh
+    glass.premultiplied = 1
+    let skin = gpu.Skin { joints: [0, 0, 0, 0], weights: [65535, 0, 0, 0] }
+    let indices = [i for i in 0u32..60]
+    assert gpu.Gpu.meshes([skinned, mesh, holed, glass], model, indices, Vec.filled<gpu.Skin>(60, skin), 8, 1)
+    assert gpu.Gpu.instances([
+        moved(-0.5, 0.3, 1.0, 0, 0.1), moved(0.4, -0.2, 0.7, 1, 0.2), moved(0.1, 0.1, 1.2, 2, 0.0),
+        moved(0.0, 0.4, 0.8, 3, 0.0), moved(-0.3, -0.4, 0.6, 1, 0.3),
+    ])
+
+    let seen: Vec<Vec<u8>> = [capture(target)]
+    assert gpu.Gpu.spans([
+        gpu.Span { first: 0, count: 300 }, gpu.Span { first: 300, count: 150, shader: 1 },
+        gpu.Span { first: 450, count: 150, cull_back: 1 }, gpu.Span { first: 600, count: 90, premultiplied: 1 },
+        gpu.Span { first: 690, count: 120 },
+    ])
+    seen.push(capture(target))
+    assert gpu.Gpu.shade(1)
+    seen.push(capture(target))
+    // Without a depth test there is nothing to draw first.
+    let size = 3 * target.width.to_u64() * target.height.to_u64()
+    let rgb = Vec.filled<u8>(size, 0)
+    assert gpu.Gpu.frame(false, mut rgb.items.slice_mut(0, size))
+    seen.push(move rgb)
+    seen
+}
+
+// The same scene must give the same bytes with and without the pre-pass.
+priv fn same_pixels(samples: u32, post: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 160, height: 90, r: 0.1, g: 0.2, b: 0.3, samples, post }
+    let expected = busy_scene(target)
+    target.prepass = 1
+    let got = busy_scene(target)
+    for i in 0..expected.len() { assert std.bytes.eq(got[i], expected[i]) }
+    assert !std.bytes.eq(got[0], got[1]) && !std.bytes.eq(got[1], got[2]) && !std.bytes.eq(got[2], got[3])
+}
+
+priv fn color_at(target: gpu.Target, pixel: u64) -> [u8; 3] needs { gpu.Gpu } {
+    let rgb = capture(target)
+    [rgb[3 * pixel], rgb[3 * pixel + 1], rgb[3 * pixel + 2]]
+}
+
+// Show from the outside that the pre-pass ran, and which triangles it left out.
+priv fn prepass_order(post: u32) needs { gpu.Gpu } {
+    let red: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+    let data: Vec<f32> = []
+    cover(mut data, 0.5, red, red)
+    cover(mut data, 0.5, green, green)
+    let both = [gpu.Span { first: 0, count: 3 }, gpu.Span { first: 3, count: 3 }]
+    // Pixel 1 falls into a hole of shader 1, pixel 0 does not.
+    let holed = both
+    holed[0].shader = 1
+    for prepass in [0u32, 1] {
+        let target = gpu.Target { width: 2, height: 1, r: 0.0, g: 0.0, b: 0.0, post, prepass }
+        assert open(6, target, false)
+        defer gpu.Gpu.close()
+        assert gpu.Gpu.upload(data)
+        let params = Vec.filled<f32>(32, 0.0)
+        params[2] = 1.0
+        assert gpu.Gpu.params(params)
+        // At equal depth the first wins a LESS test and the last an EQUAL test.
+        assert gpu.Gpu.spans(both)
+        let top = color_at(target, 0)
+        assert if prepass == 1 { top[0] == 0 && top[1] == 255 } else { top[0] == 255 && top[1] == 0 }
+        // Had the holed span written depth first, its hole would show the clear color.
+        let near: Vec<f32> = []
+        cover(mut near, 0.25, red, red)
+        assert gpu.Gpu.patch(0, near)
+        assert gpu.Gpu.spans(holed)
+        let hole = color_at(target, 1)
+        let filled = color_at(target, 0)
+        assert hole[0] == 0 && hole[1] == 255
+        assert filled[0] == 255 && filled[1] == 0
+    }
+}
+
+priv fn check_prepass(post: u32) needs { gpu.Gpu } {
+    let counts: [u32; 3] = [1, 2, 4]
+    for samples in counts { same_pixels(samples, post) }
+    prepass_order(post)
+}
+
+// Beside shaders that do not promise equal positions.
+priv fn refuse_prepass() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+    assert open(3, target, false)
+    gpu.Gpu.close()
+    target.prepass = 1
+    refuse(target, "prepass needs `invariant gl_Position;` in surface.vert")
+}

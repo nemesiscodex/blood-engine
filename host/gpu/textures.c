@@ -1,6 +1,6 @@
 #include "textures.h"
 
-SDL_COMPILE_TIME_ASSERT(extra_texture_size, sizeof(ExtraTexture) == 36);
+SDL_COMPILE_TIME_ASSERT(extra_texture_size, sizeof(ExtraTexture) == 40);
 
 enum { MAX_ARRAY_LAYERS = 256, MAX_3D_SIDE = 2048, OFFSET_ALIGNMENT = 16 };
 
@@ -83,8 +83,8 @@ static bool valid(const ExtraTexture *t, size_t i) {
     Uint32 most = mip_levels(t->shape == SHAPE_3D ? SDL_max(w, t->layers) : w, h);
     if (!t->levels || t->levels > most)
         return SDL_SetError("texture %zu has %u levels, but must have 1 to %u", i, t->levels, most);
-    if (t->filter > 1 || t->wrap > 1 || t->written > 1)
-        return SDL_SetError("texture %zu: filter, wrap and written must be 0 or 1", i);
+    if (t->filter > 1 || t->wrap > 1 || t->written > 1 || t->compute_only > 1)
+        return SDL_SetError("texture %zu: filter, wrap, written and compute_only must be 0 or 1", i);
     if (t->written && t->shape != SHAPE_2D && t->shape != SHAPE_3D)
         return SDL_SetError("texture %zu is a %s texture, but compute passes write only 2D and 3D ones", i,
                             shapes[t->shape].name);
@@ -153,12 +153,16 @@ static bool clear_written(const Textures *s, SDL_GPUDevice *device) {
     return done;
 }
 
-bool textures_open(Textures *s, SDL_GPUDevice *device, const ExtraTexture *items, size_t count) {
+bool textures_open(Textures *s, SDL_GPUDevice *device, const ExtraTexture *items, size_t count, bool compared) {
     SDL_zerop(s);
     if (!items || !count || count > MAX_TEXTURES)
         return SDL_SetError("textures takes 1 to %d descriptions, not %zu", MAX_TEXTURES, count);
     for (size_t i = 0; i < count; ++i)
         if (!valid(&items[i], i)) return false;
+    Uint32 shared = COMPARE_SLOT - FIRST_TEXTURE_SLOT;
+    if (compared && count > shared && !items[shared].compute_only)
+        return SDL_SetError("texture %u shares its slot with the shadow comparison sampler of SHADOW_D16. Move it, "
+                            "or set compute_only if no fragment shader reads it", shared);
     for (size_t i = 0; i < count; ++i) {
         SDL_GPUTextureCreateInfo info = create_info(&items[i]);
         if (!SDL_GPUTextureSupportsFormat(device, info.format, info.type, SDL_GPU_TEXTUREUSAGE_SAMPLER))

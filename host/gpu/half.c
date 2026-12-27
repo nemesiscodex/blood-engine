@@ -4,7 +4,7 @@
 // A fullscreen triangle with one fragment shader. Without an output it writes only depth.
 static SDL_GPUGraphicsPipeline *pipeline(SDL_GPUDevice *device, SDL_GPUShader *vs, const char *name, Uint32 uniforms,
                                          Uint32 samplers, const SDL_GPUColorTargetDescription *output) {
-    SDL_GPUShader *fs = load_shader(device, name, ".frag", "main0", SDL_GPU_SHADERSTAGE_FRAGMENT, uniforms, samplers, 0);
+    SDL_GPUShader *fs = load_shader(device, name, ".frag", "main0", SDL_GPU_SHADERSTAGE_FRAGMENT, uniforms, samplers, 0, NULL);
     if (!fs) return NULL;
     SDL_GPUGraphicsPipeline *result = SDL_CreateGPUGraphicsPipeline(device, &(SDL_GPUGraphicsPipelineCreateInfo){
         .vertex_shader = vs, .fragment_shader = fs,
@@ -31,7 +31,7 @@ static SDL_GPUSampler *nearest(SDL_GPUDevice *device) {
 }
 
 static SDL_GPUShader *fullscreen(SDL_GPUDevice *device) {
-    return load_shader(device, "half", ".vert", "main0", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+    return load_shader(device, "half", ".vert", "main0", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0, NULL);
 }
 
 bool distance_open(SceneDistance *s, SDL_GPUDevice *device, Uint32 width, Uint32 height) {

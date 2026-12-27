@@ -1,0 +1,194 @@
+namespace lean
+
+priv const ROUNDS: u64 = 5
+priv const LAYERS: u64 = 8
+priv const COLUMNS: u64 = 80
+priv const ROWS: u64 = 45
+priv const BLADES: u64 = 8000
+
+/// One line of the table: a session and how the scene uses it.
+priv struct Choice {
+    name: str
+    target: gpu.Target
+    shader: u32 = 0
+    keep: u32 = 0
+}
+
+priv fn default_target() -> gpu.Target {
+    gpu.Target {
+        width: 2560, height: 1440, r: 0.02, g: 0.03, b: 0.05, samples: 4, post: 1, shadow_size: 1024,
+    }
+}
+
+priv fn small_formats(mut target: gpu.Target) {
+    target.scene_format = gpu.TARGET_RG11B10F
+    target.second_format = gpu.TARGET_RGBA8
+}
+
+priv fn choices() -> Vec<Choice> {
+    let base = default_target()
+    let small = base
+    small_formats(mut small)
+    let two = base
+    two.samples = 2
+    let one = base
+    one.samples = 1
+    let first = base
+    first.prepass = 1
+    let depth = base
+    depth.shadow_format = gpu.SHADOW_D16
+    let all = small
+    all.shadow_format = gpu.SHADOW_D16
+    all.samples = 2
+    all.prepass = 1
+    let shaded = all
+    shaded.prepass = 0
+    [
+        Choice { name: "defaults, 4 samples", target: base },
+        Choice { name: "small formats", target: small },
+        Choice { name: "2 samples", target: two },
+        Choice { name: "1 sample", target: one },
+        Choice { name: "pre-pass", target: first },
+        Choice { name: "D16 shadows, compared", target: depth, shader: 1 },
+        Choice { name: "D16, five faces kept", target: depth, shader: 1, keep: 31 },
+        Choice { name: "D16, all faces kept", target: depth, shader: 1, keep: 63 },
+        Choice { name: "everything, 2 samples", target: all, shader: 1, keep: 31 },
+        Choice { name: "everything but the pre-pass", target: shaded, shader: 1, keep: 31 },
+    ]
+}
+
+// Distance of each layer in drawing order, 0 nearest. A depth test still shades 4 of the 8.
+priv fn layer_order() -> [u64; 8] { [5, 7, 3, 6, 1, 4, 0, 2] }
+
+// Bumpy walls over the whole view, then thin blades in front of them.
+priv fn heavy_scene() -> Vec<f32> {
+    let data = Vec.with_capacity<f32>(16 * (LAYERS * COLUMNS * ROWS * 6 + BLADES * 3))
+    let steps_x: [u64; 6] = [0, 1, 1, 0, 1, 0]
+    let steps_y: [u64; 6] = [0, 0, 1, 0, 1, 1]
+    for layer in layer_order() {
+        let tint = 0.3 + layer.to_f32() * 0.08
+        for cell in 0..COLUMNS * ROWS {
+            for k in 0..6 {
+                let column = cell % COLUMNS + steps_x[k]
+                let row = cell / COLUMNS + steps_y[k]
+                let u = column.to_f32() / COLUMNS.to_f32()
+                let v = row.to_f32() / ROWS.to_f32()
+                let z = 0.3 + layer.to_f32() * 0.08 + ((column * 7 + row * 13) % 5).to_f32() * 0.01
+                corner(mut data, u * 2.0 - 1.0, v * 2.0 - 1.0, z, [tint, 0.5, 0.7, 1.0], [u, v, 0.5, 0.0])
+            }
+        }
+    }
+    let state: u64 = 9
+    for _ in 0..BLADES {
+        let x = random(mut state) * 2.0 - 1.0
+        let y = random(mut state) * 2.0 - 1.1
+        let z = random(mut state) * 0.2 + 0.05
+        let lean = random(mut state) * 0.04 - 0.02
+        // About one and a half pixels wide and 80 tall at 2560 x 1440.
+        corner(mut data, x, y, z, [0.2, 0.8, 0.3, 1.0], [x, y, 0.4, 0.0])
+        corner(mut data, x + 0.0012, y, z, [0.2, 0.8, 0.3, 1.0], [x, y, 0.4, 0.0])
+        corner(mut data, x + lean, y + 0.11, z, [0.6, 0.9, 0.4, 1.0], [x, y, 0.4, 0.0])
+    }
+    data
+}
+
+priv fn load(choice: Choice, scene: [f32]) -> bool needs { gpu.Gpu } {
+    let vertices = scene.len() / 16
+    open(vertices, choice.target, false) && gpu.Gpu.upload(scene) &&
+        gpu.Gpu.casters([gpu.Caster { first: 0, count: vertices.to_u32() }]) && gpu.Gpu.shade(choice.shader) &&
+        (choice.keep == 0 || gpu.Gpu.keep_faces(choice.keep))
+}
+
+// Milliseconds per frame of one choice in a fresh session.
+priv fn time_choice(choice: Choice, scene: [f32]) -> Option<f64> needs { gpu.Gpu } {
+    defer gpu.Gpu.close()
+    if !load(choice, scene) { return .None }
+    // Compile the pipelines and wake the GPU, then learn how many frames fill 150 ms.
+    if gpu.Gpu.time_frames(true, 5) == 0 { return .None }
+    let warm = gpu.Gpu.time_frames(true, 10)
+    if warm == 0 { return .None }
+    let frames = std.num.clamp(150_000_000 * 10 / warm, 10, 400)
+    let time = gpu.Gpu.time_frames(true, frames.to_u32())
+    if time == 0 { return .None }
+    .Some(time.to_f64() / frames.to_f64() / 1_000_000.0)
+}
+
+// The part of one time_frames call that does not grow with the number of frames, in milliseconds.
+// It shows how much the fence wait and the first and last frame add. Take the median of nine.
+priv fn fixed_cost(scene: [f32]) -> Option<f64> needs { gpu.Gpu } {
+    defer gpu.Gpu.close()
+    if !load(choices()[0], scene) || gpu.Gpu.time_frames(true, 50) == 0 { return .None }
+    let costs: Vec<f64> = []
+    for _ in 0..9 {
+        let short = gpu.Gpu.time_frames(true, 10).to_f64()
+        let long = gpu.Gpu.time_frames(true, 50).to_f64()
+        if short == 0.0 || long == 0.0 { return .None }
+        costs.push((short - (long - short) / 4.0) / 1_000_000.0)
+    }
+    costs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    .Some(costs[4])
+}
+
+priv fn hundredths(x: f64) -> str {
+    let n = std.f64.round(std.f64.abs(x) * 100.0).to_u64()
+    let zero = if n % 100 < 10 { "0" } else { "" }
+    "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / 100}.$zero${n % 100}"
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+// The main pass over all samples, what post reads, and the shadow atlas.
+priv fn target_bytes(target: gpu.Target) -> u64 {
+    let outputs: u64 = (if target.scene_format == gpu.TARGET_RGBA16F { 8 } else { 4 }) +
+        (if target.second_format == gpu.TARGET_RGBA16F { 8 } else { 4 })
+    let main = (outputs + 4) * target.samples.to_u64() + (if target.samples > 1 { outputs } else { 0 })
+    let texel: u64 = if target.shadow_format == gpu.SHADOW_D16 { 2 } else { 8 }
+    main * 2560 * 1440 + texel * 6 * 1024 * 1024
+}
+
+// Write one PPM per choice into an existing directory, to compare them by eye.
+priv fn pictures(directory: str) -> bool needs { gpu.Gpu, std.sys.Fs } fails { std.sys.IoError } {
+    let scene = heavy_scene()
+    let table = choices()
+    for i in 0..table.len() {
+        defer gpu.Gpu.close()
+        if !load(table[i], scene) { return false }
+        let image = std.bytes.Bytes.new()
+        image.push_str("P6\n2560 1440\n255\n")
+        let start = image.len()
+        image.resize(start + 3 * 2560 * 1440, 0)
+        if !gpu.Gpu.frame(true, mut image.slice_mut(start, image.len())) { return false }
+        std.sys.Fs.write("$directory/$i.ppm", std.bytes.Bytes.into_vec(move image))?
+    }
+    true
+}
+
+priv fn measure() -> bool needs { gpu.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let scene = heavy_scene()
+    let table = choices()
+    let times: Vec<Vec<f64>> = [[] for _ in 0..table.len()]
+    // Visit every choice once per round, so that a slow moment of the machine hits them all.
+    for _ in 0..ROUNDS {
+        for i in 0..table.len() {
+            let .Some(ms) = time_choice(table[i], scene) else { return false }
+            times[i].push(ms)
+        }
+    }
+    let .Some(fixed) = fixed_cost(scene) else { return false }
+    std.sys.Stdio.write_out("2560 x 1440: $LAYERS covered layers of which a depth test shades 4, $BLADES thin blades, six shadow faces of 1024\n")?
+    std.sys.Stdio.write_out("${padded("", 30)}GPU ms per frame, median of $ROUNDS (range)   target MB\n")?
+    for i in 0..table.len() {
+        let sorted = times[i].clone()
+        sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let spread = "${hundredths(sorted[ROUNDS / 2])} (${hundredths(sorted[0])} to ${hundredths(sorted[ROUNDS - 1])})"
+        let megabytes = target_bytes(table[i].target) / 1_000_000
+        std.sys.Stdio.write_out("${padded(table[i].name, 30)}${padded(spread, 44)}$megabytes\n")?
+    }
+    std.sys.Stdio.write_out("Each value is one fence wait after 10 to 400 equal frames, about 150 ms, divided by their number.\n")?
+    std.sys.Stdio.write_out("The wait itself adds ${hundredths(fixed)} ms to the whole batch, not to each frame.\n")?
+    true
+}

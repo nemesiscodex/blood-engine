@@ -156,6 +156,8 @@ for samples in "" 4-samples; do
     cmp target/fx/first.ppm target/fx/repeat.ppm
     test "$(wc -c <target/fx/first.ppm)" -eq 691215
 done
+# Options that save memory traffic and hidden work.
+./lean-check
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

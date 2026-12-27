@@ -20,11 +20,12 @@ Uint8 *shader_code(SDL_GPUDevice *device, const char *name, const char *kind, si
 }
 
 SDL_GPUShader *load_shader(SDL_GPUDevice *device, const char *name, const char *kind, const char *metal_entry,
-                           SDL_GPUShaderStage stage, Uint32 uniforms, Uint32 samplers, Uint32 storage) {
+                           SDL_GPUShaderStage stage, Uint32 uniforms, Uint32 samplers, Uint32 storage, ShaderFacts *facts) {
     size_t size;
     Uint8 *code = shader_code(device, name, kind, &size);
     if (!code) return NULL;
     bool metal = uses_metal(device);
+    if (facts) *facts = shader_facts(code, size, metal);
     SDL_GPUShader *result = SDL_CreateGPUShader(device, &(SDL_GPUShaderCreateInfo){
         .code = code, .code_size = size, .stage = stage,
         .format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,

@@ -26,7 +26,11 @@
 // surface.frag, its numbered variants and post.frag, all in set 2. The numbers never move,
 // whatever else the session uses.
 //   layout(set=2, binding=EXTRA(0)) uniform sampler3D light;
-#define EXTRA(n) (4 + (n)) // Texture n of Gpu.textures, 0 to 7.
+#define EXTRA(n) (4 + (n)) // Texture n of Gpu.textures, 0 to 7, or to 6 with SHADOW_D16.
+// The shadow faces of a session with Target.shadow_format: SHADOW_D16, compared by the hardware.
+// This takes the slot of EXTRA(7). In surface.frag and its numbered variants only.
+//   layout(set=2, binding=SHADOW_COMPARE) uniform sampler2DShadow compared;
+#define SHADOW_COMPARE 11
 //   layout(std430, set=2, binding=TABLE(0)) readonly buffer Colors { vec4 colors[]; };
 #define TABLE_SET 2
 #ifdef MSL
