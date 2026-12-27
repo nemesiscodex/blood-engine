@@ -8,7 +8,8 @@ layout(location=0) out vec4 color;
 void main() {
     // Outer rows need clamp. Linear filtering would mix the middle row with the clear below.
     vec2 at = vec2(uv.x, uv.y * 2.0 - 5.0 / 12.0);
-    vec4 a = texture(first, at);
+    // Read in reverse order to catch translators that renumber texture bindings.
     vec4 b = texture(second, at);
+    vec4 a = texture(first, at);
     color = vec4(a.r * 0.25 + b.r, a.g + b.g * 0.25, a.b + b.b + b.a * data[7].w, 1) * a.a;
 }

@@ -9,7 +9,7 @@ SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy blood test --release
 probe_shader() {
     glslc "probe/$1" -o "$2.spv"
     if [ "$(uname -s)" = Darwin ]; then
-        spirv-cross "$2.spv" --msl --output "$2.metal"
+        spirv-cross "$2.spv" --msl --msl-decoration-binding --output "$2.metal"
     fi
 }
 blood build probe.main --release -o target/probe

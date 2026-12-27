@@ -190,7 +190,9 @@ vertex and set 3 for fragment. Fragment samplers occupy set 2, bindings 0 and 1.
 The shader decides what each value means. Supply trusted shaders beside the
 executable. On Linux compile `surface.vert.spv` and `surface.frag.spv` with
 entry point `main`. On macOS translate to `surface.vert.metal` and
-`surface.frag.metal` with entry point `main0`. See [check](check) for commands.
+`surface.frag.metal` with entry point `main0`. Pass `--msl-decoration-binding`
+to SPIRV-Cross for both surface and post shaders. Otherwise reading texture 1
+first can assign it to Metal slot 0. See [check](check) for commands.
 
 ## Process the frame before display and capture
 
