@@ -13,6 +13,7 @@ typedef struct { Uint32 first, count, faces; } Caster;
 typedef struct { void *items; size_t count, capacity; } RangeList;
 enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
 enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 16 };
+enum { MAX_TIMED_FRAMES = 1000 };
 // Vertex inputs: the expanded triangle list, then indexed instances without and with joints.
 enum { LIST, INSTANCED, SKINNED, INPUTS };
 // Depth states of a main pipeline: no test, test and write, or shade what the pre-pass left visible.
@@ -1282,14 +1283,8 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
     draw_instances(pass, DRAW_BLENDED, depth, false);
 }
 
-bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
-    Target t = gpu.target;
-    bool capture = len != 0;
-    if (!layers_complete(&gpu.layers)) return false;
-    layers_trim(&gpu.layers, gpu.device);
-    if ((!gpu.mesh.count && !gpu.instances.meshes) || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
-        return SDL_SetError("invalid GPU session or RGB buffer size");
-    if (capture && !ensure_download()) return error("download buffer");
+// Create the pipelines that this frame draws with and stage its uploads.
+static bool prepare_frame(bool depth) {
     // Keep completed pipelines on failure so a retry builds only missing modes.
     const Span whole = { 0 };
     const Span *spans = gpu.use_spans ? gpu.spans.items : &whole;
@@ -1302,16 +1297,12 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         if (!ensure_pipeline(m.joints ? SKINNED : INSTANCED, m.shader, m.premultiplied, m.cull_back, depth))
             return error("instance pipeline");
     }
-    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
-    if (!cmd) return error("command buffer");
-    SDL_GPUTexture *swap;
-    Uint32 w, h;
-    if (!acquire_swapchain(cmd, &swap, &w, &h)) return false;
-    // A minimized window can still render a fresh frame for capture.
-    if (gpu.window && !swap && !capture) {
-        SDL_Delay(16);
-        return SDL_SubmitGPUCommandBuffer(cmd);
-    }
+    return true;
+}
+
+// Record everything from the uploads to the finished RGBA8 color texture.
+static void record_frame(SDL_GPUCommandBuffer *cmd, bool depth) {
+    Target t = gpu.target;
     instances_copy(&gpu.instances, cmd);
     if (gpu.shadow) draw_shadow(cmd);
     // The second output exists only with post and clears to zero.
@@ -1347,6 +1338,28 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         SDL_DrawGPUPrimitives(pass, gpu.overlay.mesh.count, 1, 0, 0);
         SDL_EndGPURenderPass(pass);
     }
+}
+
+bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
+    Target t = gpu.target;
+    bool capture = len != 0;
+    if (!layers_complete(&gpu.layers)) return false;
+    layers_trim(&gpu.layers, gpu.device);
+    if ((!gpu.mesh.count && !gpu.instances.meshes) || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
+        return SDL_SetError("invalid GPU session or RGB buffer size");
+    if (capture && !ensure_download()) return error("download buffer");
+    if (!prepare_frame(depth)) return false;
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    if (!cmd) return error("command buffer");
+    SDL_GPUTexture *swap;
+    Uint32 w, h;
+    if (!acquire_swapchain(cmd, &swap, &w, &h)) return false;
+    // A minimized window can still render a fresh frame for capture.
+    if (gpu.window && !swap && !capture) {
+        SDL_Delay(16);
+        return SDL_SubmitGPUCommandBuffer(cmd);
+    }
+    record_frame(cmd, depth);
     if (swap) present(cmd, gpu.color, t.width, t.height, swap, w, h);
     if (capture) {
         if (!readback(cmd, gpu.color, gpu.download, t.width, t.height, rgb)) return false;
@@ -1355,6 +1368,35 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     gpu.drawn = true;
     release_picture(); // This scene has its own picture now.
     return true;
+}
+
+// Fill the GPU with equal frames and time them together. SDL has no GPU timestamps, so this
+// divides out the one fence wait and the start of the first frame.
+Uint64 gpu_time_frames(bool depth, Uint32 frames) {
+    if (!layers_complete(&gpu.layers)) return 0;
+    if ((!gpu.mesh.count && !gpu.instances.meshes) || !frames || frames > MAX_TIMED_FRAMES) {
+        SDL_SetError("time_frames needs something to draw and 1 to %d frames", MAX_TIMED_FRAMES);
+        return 0;
+    }
+    if (!prepare_frame(depth)) return 0;
+    SDL_WaitForGPUIdle(gpu.device);
+    SDL_GPUFence *fence = NULL;
+    Uint64 start = SDL_GetTicksNS();
+    for (Uint32 i = 0; i < frames; ++i) {
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+        if (!cmd) return error("command buffer"), 0;
+        record_frame(cmd, depth);
+        if (i + 1 == frames ? !(fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) : !SDL_SubmitGPUCommandBuffer(cmd))
+            return error("submit"), 0;
+        instances_submitted(&gpu.instances);
+    }
+    bool done = SDL_WaitForGPUFences(gpu.device, true, &fence, 1);
+    Uint64 elapsed = SDL_GetTicksNS() - start;
+    SDL_ReleaseGPUFence(gpu.device, fence);
+    if (!done) return error("wait"), 0;
+    gpu.drawn = true;
+    release_picture();
+    return SDL_max(elapsed, 1);
 }
 
 // SDL frees released memory only after the GPU finishes with it. With a window, Vulkan

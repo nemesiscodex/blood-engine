@@ -764,6 +764,30 @@ the same pixels as before.
 
 `./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
 
+### Measure before you choose
+
+```sh
+./host/lean-measure
+./host/lean-measure --pictures
+```
+
+This draws one heavy scene at 2560 x 1440 with each option and prints GPU milliseconds per
+frame: eight covered layers with a costly shader, 8,000 blades about a pixel wide, and six
+shadow faces. The pictures let you compare edges by eye.
+
+SDL's GPU API has no timestamps. `gpu.Gpu.time_frames(depth, frames)` submits equal frames
+back to back, waits for one fence and returns nanoseconds. Use it on your own scene in the
+same way.
+
+- It measures how fast the GPU finishes frames, not how long one frame takes from start to
+  end. Work of neighboring frames may overlap, as it does in a running game.
+- The command prints the fixed cost of one measurement. Spread over a batch it is below 0.01 ms
+  per frame. Compare the ranges of five rounds before you trust a smaller difference than that.
+- It says nothing about one pass alone. Compare two sessions that differ in one option.
+- When frames cost less than about 0.1 ms, recording them on the CPU can take longer than
+  drawing them, and the result is CPU time.
+- Showing the frame in a window is not included.
+
 ### Choose smaller targets
 
 A session with `post` draws into two outputs and depth. With the defaults and four samples

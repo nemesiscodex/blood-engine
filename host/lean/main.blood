@@ -3,14 +3,25 @@ namespace lean
 pub fn main() -> u8 {
     provide { std.sys.Host, gpu.Gpu } {
         let args = std.os.args()
+        if args.len() == 2 && args[0] == "--pictures" {
+            let done = pictures(args[1]) catch { std.sys.IoError { .. } => false }
+            return if done { 0 } else { 1 }
+        }
         let mode = if args.len() == 1 { args[0].clone() } else { "" }
         match mode {
             "--formats" => check_formats(),
             "--prepass" => check_prepass(0),
             "--prepass-post" => check_prepass(1),
             "--refuse-prepass" => refuse_prepass(),
+            "--measure" => {
+                let done = measure() catch { std.sys.IoError { .. } => false }
+                if !done {
+                    std.sys.Stdio.eprintln("GPU call failed: ${gpu.error_text()}")
+                    return 1
+                }
+            },
             _ => {
-                std.sys.Stdio.eprintln("Run ./host/lean-check. It builds the shaders each option needs.")
+                std.sys.Stdio.eprintln("Run ./host/lean-check or ./host/lean-measure. They build the shaders each option needs.")
                 return 2
             },
         }

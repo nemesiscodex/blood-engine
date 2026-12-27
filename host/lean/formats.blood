@@ -98,7 +98,24 @@ priv fn refuse(target: gpu.Target, reason: str) needs { gpu.Gpu } {
     assert gpu.error_text().contains(reason)
 }
 
+// Timed frames upload and draw like captured ones, and leave the scene as it was.
+priv fn check_timing() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, post: 1 }
+    assert gpu.Gpu.time_frames(true, 1) == 0
+    assert open(3, target, false)
+    defer gpu.Gpu.close()
+    assert gpu.Gpu.time_frames(true, 1) == 0
+    let data: Vec<f32> = []
+    cover(mut data, 0.5, [0.2, 0.4, 0.6, 1.0], [0.0, 0.0, 0.0, 0.0])
+    assert gpu.Gpu.upload(data)
+    assert gpu.Gpu.time_frames(true, 0) == 0 && gpu.error_text().contains("1 to 1000 frames")
+    assert gpu.Gpu.time_frames(true, 1001) == 0
+    assert gpu.Gpu.time_frames(true, 1) > 0 && gpu.Gpu.time_frames(false, 1000) > 0
+    assert shows(target, 0.0, 0.0, 1.0, false, [51, 102, 153])
+}
+
 priv fn check_formats() needs { gpu.Gpu } {
+    check_timing()
     let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, post: 1 }
     let bad = target
     bad.scene_format = gpu.TARGET_RGBA8
