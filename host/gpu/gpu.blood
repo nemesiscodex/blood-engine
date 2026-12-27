@@ -283,6 +283,20 @@ pub extern service Gpu {
     /// Copies the data. A call can wait while three earlier ones are still in flight.
     /// Reject unknown textures or layers and wrong byte counts. Rejection changes nothing.
     fn texture_layer(texture: u32, layer: u32, data: [u8]) -> bool = "gpu_texture_layer"
+    /// Reserve 1 to MAX_TABLES read-only storage buffers, once per surface session. Each length
+    /// counts 32-bit values, 1 to 2^25. Every value starts as zero. surface.frag, its numbered
+    /// variants and post.frag read them at the bindings that TABLE(n) in bindings.glsl names, and
+    /// need no change if they read none. The next frame loads the fragment shaders again, so call
+    /// this while loading. Use tables for data that would sit in a large constant array in a shader.
+    /// Reject other sessions and invalid lengths. Rejection changes nothing.
+    fn tables(values: [u32]) -> bool = "gpu_tables"
+    /// Replace one or more floats of a table from the zero-based first on, for later frames only.
+    /// Frames already submitted keep the old ones. All other values stay. Each call submits one
+    /// GPU copy and does not wait. With std430, a vec4 or vec3 array element takes four values and
+    /// starts at a multiple of four. Reject unknown tables and ranges beyond the length.
+    fn table(table: u32, first: u32, values: [f32]) -> bool = "gpu_table"
+    /// The same for unsigned integers, such as offsets into another table.
+    fn table_words(table: u32, first: u32, values: [u32]) -> bool = "gpu_table_words"
     /// Replace surface triangles and select all of them with the session's winding rule.
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.

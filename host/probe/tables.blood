@@ -1,0 +1,72 @@
+namespace probe
+
+// Compare 64 values of a table with the pixels of tables.frag, which shows 24 bits of each.
+priv fn same_values(table: u32, first: u64, expected: [u32]) needs { gpu.Gpu } {
+    let params = Vec.filled<f32>(32, 0.0)
+    params[24] = table.to_f32()
+    params[25] = first.to_f32()
+    let shown = picture(params)
+    for i in 0..EDGE * EDGE {
+        let word = (shown[3 * i].to_u32() << 16) | (shown[3 * i + 1].to_u32() << 8) | shown[3 * i + 2].to_u32()
+        assert word == expected[i]
+    }
+}
+
+priv fn numbers(count: u64, seed: u64) -> Vec<u32> {
+    let bytes = noise(3 * count, seed)
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        out.push((bytes[3 * i].to_u32() << 16) | (bytes[3 * i + 1].to_u32() << 8) | bytes[3 * i + 2].to_u32())
+    }
+    out
+}
+
+// Tables start as zeros, keep what a patch does not cover and change between frames.
+priv fn read_tables(post: u32) needs { gpu.Gpu } {
+    open_textured(textured_target(post, 0), false)
+    defer gpu.Gpu.close()
+    // The last pixel of the largest table lies beyond one million values.
+    let large: u64 = 1 << 20
+    assert gpu.Gpu.tables([256, 70, 1, large.to_u32()])
+    let zeros = Vec.filled<u32>(64, 0)
+    same_values(0, 0, zeros)
+    same_values(3, large - 64, zeros)
+    let words = numbers(large, 1)
+    assert gpu.Gpu.table_words(3, 0, words)
+    same_values(3, 0, words[..64])
+    same_values(3, large - 64, words[large - 64..])
+
+    let floats = Vec.with_capacity<f32>(256)
+    for word in words[..256] { floats.push(word.to_f32()) }
+    assert gpu.Gpu.table(0, 0, floats)
+    same_values(0, 192, words[192..256])
+    // Two patches in a row without a frame between them.
+    assert gpu.Gpu.table_words(1, 0, words[100..170])
+    assert gpu.Gpu.table_words(1, 69, [77])
+    assert gpu.Gpu.table_words(1, 6, [1, 2, 3])
+    let expected = words[106..170].to_vec()
+    expected[0] = 1
+    expected[1] = 2
+    expected[2] = 3
+    expected[63] = 77
+    same_values(1, 6, expected)
+    // Rejected patches change nothing.
+    refused(gpu.Gpu.table_words(1, 70, [5]), "table patch of 1 values from 70 must be nonempty and within the 70 of table 1")
+    refused(gpu.Gpu.table_words(1, 69, [5, 5]), "table patch of 2 values from 69 must be nonempty and within the 70 of table 1")
+    refused(gpu.Gpu.table(1, 0, []), "table patch of 0 values from 0 must be nonempty and within the 70 of table 1")
+    refused(gpu.Gpu.table(4, 0, [1.0]), "table 4 does not exist: the session has 4")
+    same_values(1, 6, expected)
+}
+
+priv fn refused_tables() needs { gpu.Gpu } {
+    refused(gpu.Gpu.tables([1]), "tables requires a surface session without tables")
+    open_textured(textured_target(0, 0), false)
+    refused(gpu.Gpu.tables([]), "tables takes 1 to 4 lengths, not 0")
+    refused(gpu.Gpu.tables([1, 1, 1, 1, 1]), "tables takes 1 to 4 lengths, not 5")
+    refused(gpu.Gpu.tables([8, 0]), "table 1 has 0 values, but must have 1 to 33554432")
+    refused(gpu.Gpu.tables([33554433]), "table 0 has 33554433 values, but must have 1 to 33554432")
+    refused(gpu.Gpu.table(0, 0, [1.0]), "table 0 does not exist: the session has 0")
+    assert gpu.Gpu.tables([8, 8, 8, 8])
+    refused(gpu.Gpu.tables([8]), "tables requires a surface session without tables")
+    gpu.Gpu.close()
+}

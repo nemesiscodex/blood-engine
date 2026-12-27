@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check the optional effect parts on a native GPU: extra textures.
+# Check the optional effect parts on a native GPU: extra textures and tables.
 # Without an argument, compile everything and run it. --build only compiles and --run only uses
 # the GPU, for a few seconds, so a shared machine can hold a lock for no longer than that.
 set -eu
@@ -36,9 +36,17 @@ if [ "$step" != --run ]; then
     shader textures.frag surface.frag -DHDR
     shader post.vert post.vert
     shader textures.frag post.frag -DPOST
+    probe_dir tables
+    shader surface.vert surface.vert
+    shader tables.frag surface.frag
+    probe_dir tables-post
+    shader surface.vert surface.vert
+    shader hdr.frag surface.frag
+    shader post.vert post.vert
+    shader tables.frag post.frag -DPOST
 fi
 if [ "$step" != --build ]; then
-    for part in textures textures-shadow textures-post; do
+    for part in textures textures-shadow textures-post tables tables-post; do
         "target/effects/$part/probe" "--$part"
         echo "$part passed."
     done

@@ -581,6 +581,8 @@ layout(set=2, binding=EXTRA(1)) uniform samplerCube sky;
 | --- | --- | --- |
 | `EXTRA(n)`, n from 0 to 7 | `set=2, binding=4+n` | `texture(4+n)`, `sampler(4+n)` |
 
+| `TABLE(n)`, n from 0 to 3 | `set=2, binding=12+n` | `buffer(1+n)` |
+
 The numbers stay the same with and without shadows, a third array, post or prefilter.
 [compile.sh](gpu/compile.sh) compiles one shader for the current platform and finds the
 include file.
@@ -589,8 +591,39 @@ include file.
 sh "$src/compile.sh" "$src" shaders/surface.frag target/surface.frag
 ```
 
+On macOS it passes `-DMSL`, which selects the Metal numbers of the tables.
+
 `./host/effects-check` reads every shape and format back. On a shared machine compile first
 with `--build` and then hold a lock only for `--run`.
+
+## Move constant tables out of shaders
+
+A shader with a large constant array compiles slowly, and drivers may keep the array in
+registers or rebuild it for every pixel. Put such data in a storage buffer instead. The
+session uploads it once and every fragment shader reads it.
+
+1. Reserve up to four tables while loading. Lengths count 32-bit values, and all of them
+   start as zero.
+
+   ```blood
+   // 256 colors of four floats, and 1000 numbers.
+   assert gpu.Gpu.tables([1024, 1000])
+   assert gpu.Gpu.table(0, 0, colors)
+   assert gpu.Gpu.table_words(1, 0, offsets)
+   ```
+
+2. Replace the constant array in the shader. The binding numbers are in the table above.
+
+   ```glsl
+   #include "bindings.glsl"
+   layout(std430, set=2, binding=TABLE(0)) readonly buffer Colors { vec4 colors[]; };
+   layout(std430, set=2, binding=TABLE(1)) readonly buffer Offsets { uint offsets[]; };
+   ```
+
+3. Call `table` or `table_words` again to change part of a table for later frames.
+
+In std430 a `vec4` or `vec3` element takes four values, a `vec2` two, and a `float` or `uint`
+one. The host does not check indices in the shader.
 
 ## Cast shadows from a point light
 

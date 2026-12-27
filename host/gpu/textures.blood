@@ -41,6 +41,9 @@ pub const MAX_TEXTURES: u32 = 24
 /// The first ones, which surface.frag, its numbered variants and post.frag can read as well.
 pub const SURFACE_TEXTURES: u32 = 8
 
+/// Most tables that Gpu.tables accepts.
+pub const MAX_TABLES: u32 = 4
+
 /// One further texture of a surface session, beside its arrays. See Gpu.textures.
 @repr(C)
 @derive(Copy)

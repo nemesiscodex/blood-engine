@@ -1,4 +1,5 @@
 #include "instances.h"
+#include "tables.h"
 #include "textures.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -62,6 +63,7 @@ static struct Session {
     SDL_GPUTextureSamplerBinding images[MAX_ARRAYS];
     Layers layers; // Unused after surface and surface_no_cull, which fill every layer themselves.
     Textures textures;
+    Tables tables;
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
@@ -94,8 +96,8 @@ static void release_picture(void) {
     gpu.picture_download = NULL;
 }
 
-// Release every fragment shader and pipeline whose sampler slots Gpu.textures changes. The next
-// frame loads them again.
+// Release every fragment shader and pipeline whose inputs Gpu.textures or Gpu.tables changes.
+// The next frame loads them again.
 static void release_fragments(void) {
     for (int input = 0; input < INPUTS; ++input)
         for (int i = 0; i < 8 * FRAGMENTS; ++i) {
@@ -121,6 +123,7 @@ static void release_scene(void) {
     instances_close(&gpu.instances, dev);
     layers_close(&gpu.layers, dev);
     textures_close(&gpu.textures, dev);
+    tables_close(&gpu.tables, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     SDL_free(gpu.spans.items);
@@ -264,7 +267,7 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool p
     if (!gpu.fs[fragment]) {
         char name[16] = "surface";
         if (fragment) SDL_snprintf(name, sizeof(name), "surface_%u", fragment);
-        gpu.fs[fragment] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, gpu.samplers, 0);
+        gpu.fs[fragment] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, gpu.samplers, gpu.tables.count);
         if (!gpu.fs[fragment]) return NULL;
     }
     VertexLayout layout;
@@ -335,7 +338,7 @@ static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *fs, SDL_GPUTextureF
 static bool post_shader(void) {
     if (!gpu.post_fs) {
         Uint32 samplers = gpu.samplers == FRAGMENT_SLOTS ? FRAGMENT_SLOTS : 2 + gpu.target.prefilter;
-        gpu.post_fs = shader("post", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, 0);
+        gpu.post_fs = shader("post", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, gpu.tables.count);
     }
     return gpu.post_fs != NULL;
 }
@@ -906,6 +909,23 @@ bool gpu_textures(const ExtraTexture *textures, size_t count) {
     return true;
 }
 
+bool gpu_tables(const Uint32 *values, size_t count) {
+    if (!gpu.surface || gpu.tables.count) return SDL_SetError("tables requires a surface session without tables");
+    if (!tables_open(&gpu.tables, gpu.device, values, count)) return false;
+    release_fragments();
+    // Vulkan numbers buffers after all samplers, so fix their count to keep the binding.
+    gpu.samplers = FRAGMENT_SLOTS;
+    return true;
+}
+
+bool gpu_table(Uint32 table, Uint32 first, const float *values, size_t count) {
+    return tables_patch(&gpu.tables, gpu.device, table, first, values, count);
+}
+
+bool gpu_table_words(Uint32 table, Uint32 first, const Uint32 *values, size_t count) {
+    return tables_patch(&gpu.tables, gpu.device, table, first, values, count);
+}
+
 bool gpu_texture_layer(Uint32 texture, Uint32 layer, const Uint8 *data, size_t bytes) {
     return textures_fill(&gpu.textures, gpu.device, texture, layer, data, bytes);
 }
@@ -1175,6 +1195,7 @@ static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
 // samplers, which replace the fillers in slots 2 and 3.
 static void bind_extras(SDL_GPURenderPass *pass) {
     if (gpu.samplers == FRAGMENT_SLOTS) textures_bind(&gpu.textures, pass, &gpu.images[0]);
+    if (gpu.tables.count) SDL_BindGPUFragmentStorageBuffers(pass, 0, gpu.tables.buffers, gpu.tables.count);
 }
 
 static void draw_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,

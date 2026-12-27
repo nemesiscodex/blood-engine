@@ -18,5 +18,14 @@ priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
         post_textures()
         return true
     }
+    if args[0] == "--tables" {
+        read_tables(0)
+        refused_tables()
+        return true
+    }
+    if args[0] == "--tables-post" {
+        read_tables(1)
+        return true
+    }
     false
 }
