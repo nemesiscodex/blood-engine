@@ -30,6 +30,10 @@ pub struct Target {
     pub post: u32 = 0
     /// Pixels per shadow face. Zero disables shadows. Surface sessions accept up to 2048.
     pub shadow_size: u32 = 0
+    /// Size of the Gpu.params block in float4 values. Surface sessions accept 8 through 16.
+    /// Solid sessions accept only the default. Declare the same array length in every shader
+    /// that reads the block. The shadow face index follows the last configured float4.
+    pub uniform_vec4s: u32 = 8
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.
@@ -138,9 +142,10 @@ pub extern service Gpu {
     /// Replace the ordered triangles drawn after post-processing and before recording.
     /// Requires an atlas. Empty clears the list. Invalid counts leave it unchanged.
     fn overlay(vertices: [OverlayVertex]) -> bool = "gpu_overlay"
-    /// Copy eight float4 values to uniform slot 0 of both surface stages and the
-    /// optional post fragment stage for every frame.
-    /// Initially zero. Reject other sessions or lengths other than 32 without changing values.
+    /// Copy Target.uniform_vec4s float4 values to uniform slot 0 of both surface stages and
+    /// the optional shadow vertex and post fragment stages for every frame.
+    /// Initially zero. Pass exactly 4 * uniform_vec4s floats (32 by default).
+    /// Reject other sessions or lengths without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"
     /// Present to the window when available. Pass an empty slice to skip capture in a window.
     /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.

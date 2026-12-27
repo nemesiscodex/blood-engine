@@ -28,18 +28,22 @@ priv fn shadow_triangle(mut data: Vec<f32>, x: f32, z: f32, tag: f32) {
 // Red identifies the winning caster, or zero for clear. The receiver alone
 // should contribute green and blue from the two original array samplers.
 priv fn atlas_matches(red: [u8; 6]) -> bool needs { gpu.Gpu } {
+    faces_match(red, 90, 180)
+}
+
+priv fn faces_match(red: [u8; 6], green: u8, blue: u8) -> bool needs { gpu.Gpu } {
     let rgb = Vec.filled<u8>(18, 0)
     for depth in [false, true] {
         assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 18))
         for i in 0..6 {
-            if rgb[3 * i] != red[i] || rgb[3 * i + 1] != 90 || rgb[3 * i + 2] != 180 { return false }
+            if rgb[3 * i] != red[i] || rgb[3 * i + 1] != green || rgb[3 * i + 2] != blue { return false }
         }
     }
     true
 }
 
-priv fn shadow_faces(samples: u32, size: u32) needs { gpu.Gpu } {
-    let target = gpu.Target { width: 3, height: 2, r: 0.0, g: 0.0, b: 0.0, samples, shadow_size: size }
+priv fn shadow_faces(samples: u32, size: u32, vec4s: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 3, height: 2, r: 0.0, g: 0.0, b: 0.0, samples, shadow_size: size, uniform_vec4s: vec4s }
     let s = gpu.ImageSize { width: 1, height: 1 }
     let a: [u8; 8] = [0,90,0,255, 0,0,0,255]
     let b: [u8; 8] = [0,0,0,255, 0,0,180,255]
@@ -60,10 +64,19 @@ priv fn shadow_faces(samples: u32, size: u32) needs { gpu.Gpu } {
     assert gpu.Gpu.upload(data)
     let receiver = gpu.Span { first: 0, count: 3 }
     assert gpu.Gpu.spans([receiver])
-    let params = Vec.filled<f32>(32, 0.0)
-    params[0] = 1.0
-    params[1] = size.to_f32()
-    params[31] = 1.0
+    // The block starts at zero in every session, but the face index already arrives.
+    assert gpu.Gpu.casters([far])
+    assert faces_match([126, 142, 158, 174, 190, 206], 0, 0)
+    assert gpu.Gpu.casters([])
+
+    // The last float4 reaches three stages: y the surface fragment, z the surface
+    // vertex and w the shadow vertex. Green needs both the first and last float4.
+    let last = 4 * vec4s.to_u64() - 1
+    let params = Vec.filled<f32>(last + 1, 0.0)
+    params[0] = 0.5
+    params[last - 2] = size.to_f32()
+    params[last - 1] = 0.5
+    params[last] = 1.5
     assert gpu.Gpu.params(params)
     assert atlas_matches([0, 0, 0, 0, 0, 0])
 
@@ -85,7 +98,9 @@ priv fn shadow_faces(samples: u32, size: u32) needs { gpu.Gpu } {
     assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 3 }, gpu.Caster { first: 6, count: 6 }])
     assert !gpu.Gpu.upload(data[..47])
     assert !gpu.Gpu.patch(6, data[..96])
-    params[31] = 9.0
+    reject_params(vec4s)
+    assert atlas_matches([32, 144, 64, 176, 96, 208])
+    params[last] = 9.5
     assert gpu.Gpu.params(params)
     assert atlas_matches([40, 152, 72, 184, 104, 216])
 

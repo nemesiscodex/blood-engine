@@ -70,6 +70,46 @@ priv fn reject_samples(target: gpu.Target) needs { gpu.Gpu } {
     }
 }
 
+// Wrong lengths include the neighboring block sizes.
+priv fn reject_params(vec4s: u32) needs { gpu.Gpu } {
+    let count = 4 * vec4s.to_u64()
+    let bad = Vec.filled<f32>(count + 4, 0.25)
+    assert !gpu.Gpu.params([])
+    for len in [count - 4, count - 1, count + 1, count + 4] {
+        assert !gpu.Gpu.params(bad[..len])
+    }
+}
+
+// The surface shaders here read eight float4 values, a prefix of every longer block.
+priv fn uniform_sizes(target: gpu.Target) needs { gpu.Gpu } {
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    let sizes: [u32; 9] = [8, 9, 10, 11, 12, 13, 14, 15, 16]
+    for vec4s in sizes {
+        let sized = target
+        sized.uniform_vec4s = vec4s
+        assert gpu.Gpu.surface(3, sized, false, size, white, size, white)
+        assert gpu.Gpu.params(Vec.filled<f32>(4 * vec4s.to_u64(), 0.0))
+        reject_params(vec4s)
+        gpu.Gpu.close()
+    }
+    let invalid: [u32; 4] = [0, 7, 17, std.u32.MAX]
+    for vec4s in invalid {
+        let bad = target
+        bad.uniform_vec4s = vec4s
+        assert !gpu.Gpu.surface(3, bad, false, size, white, size, white)
+        assert !gpu.Gpu.reserve(3, bad, false)
+    }
+}
+
+// The shaders beside each copy of the probe fix the length of the uniform block.
+priv fn block_size(arg: str) -> u32 {
+    if arg == "8" { return 8 }
+    if arg == "9" { return 9 }
+    assert arg == "16"
+    16
+}
+
 priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     let a: [u8; 32] = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 200,0,0,255, 0,0,0,255, 0,0,0,255, 0,0,0,255]
     let b: [u8; 8] = [0,120,0,255, 0,0,0,255]
@@ -243,26 +283,29 @@ pub fn main() {
             window(triangles)
             return
         }
-        if args.len() == 1 && args[0] == "--shadow" {
-            shadow_faces(1, 4)
-            shadow_faces(4, 1)
+        if args.len() == 2 && args[0] == "--shadow" {
+            let vec4s = block_size(args[1])
+            shadow_faces(1, 4, vec4s)
+            shadow_faces(4, 1, vec4s)
             return
         }
-        if args.len() == 1 && args[0] == "--post" {
-            overlay_pixels(4, 1)
+        if args.len() == 2 && args[0] == "--post" {
+            let vec4s = block_size(args[1])
+            overlay_pixels(4, 1, vec4s)
             for noCull in [false, true] {
-                post_rows(1, noCull)
-                post_rows(4, noCull)
+                post_rows(1, noCull, vec4s)
+                post_rows(4, noCull, vec4s)
             }
             return
         }
         assert args.is_empty()
-        overlay_pixels(1, 0)
-        overlay_pixels(4, 0)
+        overlay_pixels(1, 0, 8)
+        overlay_pixels(4, 0, 8)
         reject_disabled_shadows()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1
         reject_samples(target)
+        uniform_sizes(target)
         winding(true)
         assert !gpu.Gpu.spans([])
         winding(false)

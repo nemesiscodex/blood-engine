@@ -6,8 +6,9 @@ blood check
 blood --json lint >target/lint.json
 jq -e '.count == 0' target/lint.json >/dev/null
 SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy blood test --release
+# Compile a probe shader. The optional third argument sets its uniform block length.
 probe_shader() {
-    glslc "probe/$1" -o "$2.spv"
+    glslc "-DVEC4S=${3:-8}" "probe/$1" -o "$2.spv"
     if [ "$(uname -s)" = Darwin ]; then
         spirv-cross "$2.spv" --msl --msl-decoration-binding --output "$2.metal"
     fi
@@ -17,22 +18,27 @@ sh gpu/shaders.sh gpu target overlay
 probe_shader surface.vert target/surface.vert
 probe_shader surface.frag target/surface.frag
 target/probe
-# Keep the two-output surface fragment beside a separate executable.
-sh gpu/shaders.sh gpu target/post overlay
-cp target/probe target/post/probe
-probe_shader surface.vert target/post/surface.vert
-probe_shader hdr.frag target/post/surface.frag
-probe_shader post.vert target/post/post.vert
-probe_shader post.frag target/post/post.frag
-target/post/probe --post
-# The shadow receiver reads a third sampler, the six-face atlas.
-mkdir -p target/shadow
-cp target/probe target/shadow/probe
-probe_shader surface.vert target/shadow/surface.vert
-probe_shader receiver.frag target/shadow/surface.frag
-probe_shader shadow.vert target/shadow/shadow.vert
-probe_shader shadow.frag target/shadow/shadow.frag
-target/shadow/probe --shadow
+# Repeat both optional passes with the default, an odd and the largest uniform block.
+for vec4s in 8 9 16; do
+    # Keep the two-output surface fragment beside a separate executable.
+    out=target/post$vec4s
+    sh gpu/shaders.sh gpu "$out" overlay
+    cp target/probe "$out/probe"
+    probe_shader surface.vert "$out/surface.vert" "$vec4s"
+    probe_shader hdr.frag "$out/surface.frag" "$vec4s"
+    probe_shader post.vert "$out/post.vert"
+    probe_shader post.frag "$out/post.frag" "$vec4s"
+    "$out/probe" --post "$vec4s"
+    # The shadow receiver reads a third sampler, the six-face atlas.
+    out=target/shadow$vec4s
+    mkdir -p "$out"
+    cp target/probe "$out/probe"
+    probe_shader surface.vert "$out/surface.vert" "$vec4s"
+    probe_shader receiver.frag "$out/surface.frag" "$vec4s"
+    probe_shader shadow.vert "$out/shadow.vert" "$vec4s"
+    probe_shader shadow.frag "$out/shadow.frag"
+    "$out/probe" --shadow "$vec4s"
+done
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

@@ -1,7 +1,7 @@
 namespace probe
 
-priv fn post_rows(samples: u32, noCull: bool) needs { gpu.Gpu } {
-    let target = gpu.Target { width: 1, height: 3, r: 0.25, g: 0.125, b: 0.625, samples, post: 1 }
+priv fn post_rows(samples: u32, noCull: bool, vec4s: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 3, r: 0.25, g: 0.125, b: 0.625, samples, post: 1, uniform_vec4s: vec4s }
     let size = gpu.ImageSize { width: 1, height: 1 }
     let white = Vec.filled<u8>(8, 255)
     if noCull {
@@ -20,14 +20,15 @@ priv fn post_rows(samples: u32, noCull: bool) needs { gpu.Gpu } {
          x,        4.0,  0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
     ]
     assert gpu.Gpu.upload(tri)
-    let params = Vec.filled<f32>(32, 0.0)
+    let last = 4 * vec4s.to_u64() - 1
+    let params = Vec.filled<f32>(last + 1, 0.0)
     // Red and green must survive above 1 in separate attachments before division by four.
     params[0] = 3.0
     params[1] = 2.5
     let rgb = Vec.filled<u8>(9, 0)
     let clear: [u8; 3] = [16, 32, 159]
     for depth in [false, true] {
-        params[31] = if depth { 0.375 } else { 0.25 }
+        params[last] = if depth { 0.375 } else { 0.25 }
         let blue: u8 = if depth { 96 } else { 64 }
         assert gpu.Gpu.params(params)
         assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 9))

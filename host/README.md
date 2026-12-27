@@ -204,14 +204,41 @@ ones. Each call submits one GPU copy, so combine neighboring triangles into one
 patch. Use `upload` to change the length or most of the list.
 
 Each vertex contains four consecutive float4 values at locations 0 through 3.
-Both stages receive the same eight float4 uniforms at binding 0, set 1 for
-vertex and set 3 for fragment. Fragment samplers occupy set 2, bindings 0 and 1.
+Both stages receive the same float4 uniforms at binding 0, set 1 for vertex and
+set 3 for fragment. There are eight unless you
+[choose a longer block](#size-the-uniform-block). Fragment samplers occupy set 2,
+bindings 0 and 1.
 The shader decides what each value means. Supply trusted shaders beside the
 executable. On Linux compile `surface.vert.spv` and `surface.frag.spv` with
 entry point `main`. On macOS translate to `surface.vert.metal` and
 `surface.frag.metal` with entry point `main0`. Pass `--msl-decoration-binding`
 to SPIRV-Cross for both surface and post shaders. Otherwise reading texture 1
 first can assign it to Metal slot 0. See [check](check) for commands.
+
+## Size the uniform block
+
+`Target.uniform_vec4s` sets how many float4 values `gpu.Gpu.params` copies to
+the shaders. The default is 8. A surface session accepts any count from 8
+through 16. Other counts, and anything but 8 on a solid session, fail to open.
+
+```blood
+let target = gpu.Target {
+    width: 960, height: 640, r: 0.0, g: 0.0, b: 0.0, uniform_vec4s: 12,
+}
+```
+
+This session needs exactly 48 floats per `params` call, four for each float4.
+Any other length returns false and keeps the previous values. All values are
+zero until the first successful call. The count stays fixed until `close`.
+
+Declare the same array length, here `vec4 data[12]`, in every shader that reads
+the block. The host cannot check this. A mismatch in `shadow.vert` reads the
+face index from the wrong place. `./host/check` compiles the
+[shadow](probe/shadow.vert) and [post](probe/post.frag) probe shaders for 8, 9
+and 16 values and checks that the last one reaches every stage.
+
+Rebuild the Blood package and its C host together when updating because the
+target structure has grown.
 
 ## Cast shadows from a point light
 
@@ -222,8 +249,9 @@ At 1024 the two single-sample atlas attachments total 48 MiB.
 Supply `shadow.vert` and `shadow.frag` alongside the surface shaders with
 the same platform suffixes. The vertex shader receives the surface attributes
 and a uniform block at set 1 binding 0 with `vec4 state[8]` from `Gpu.params`
-and `vec4 face` containing the face index in x and zeros elsewhere. Choose the
-six view transforms in the shader. The fragment shader takes no uniforms or
+and `vec4 face` containing the face index in x and zeros elsewhere. Replace 8
+with `Target.uniform_vec4s` if you changed it. `face` always comes next.
+Choose the six view transforms in the shader. The fragment shader takes no uniforms or
 samplers. Write a float such as distance divided by light range. Both windings
 draw with a D32_FLOAT depth test (less, clear 1).
 
@@ -248,8 +276,7 @@ See `probe/shadow.blood` for a complete readback test.
 
 Set `post: 1` in `gpu.Target` for either surface session. The default
 (`post: 0`) keeps the single RGBA8 output and requires no extra shaders.
-Solid sessions accept only the default. Rebuild the Blood package and its C
-host together when updating because the target structure has grown.
+Solid sessions accept only the default.
 
 1. Write two RGBA16_FLOAT outputs in the [surface fragment shader](probe/hdr.frag).
    Location 0 starts with the target clear color and alpha 1. Location 1

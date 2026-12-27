@@ -1,9 +1,12 @@
 #version 450
+#ifndef VEC4S
+#define VEC4S 8 // Must equal Target.uniform_vec4s.
+#endif
 layout(location=0) in vec4 coords;
 layout(location=1) in vec4 gains;
 layout(set=2,binding=0) uniform sampler2DArray a;
 layout(set=2,binding=1) uniform sampler2DArray b;
-layout(set=3,binding=0) uniform Params { vec4 data[8]; };
+layout(set=3,binding=0) uniform Params { vec4 data[VEC4S]; };
 layout(location=0) out vec4 first;
 layout(location=1) out vec4 second;
 
