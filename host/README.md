@@ -110,10 +110,14 @@ to stream those frames and game sound to an MP4.
 
 ## Read keyboard, mouse and elapsed time
 
-Call `gpu.Gpu.poll()` once per frame before reading the masks and mouse motion.
+Call either `gpu.Gpu.poll()` or `gpu.Gpu.poll_input()` once per frame before
+reading the masks and mouse motion.
 
 - `poll()` drains window events and returns 0 for no change, 1 for close or
   Escape, or 2 for an odd number of Space presses. Key repeats are ignored.
+- Use `poll_input()` when Escape controls a menu. It returns 1 only for quit
+  or window close and keeps the same Space behavior. Check
+  `(gpu.Gpu.pressed() & gpu.KEY_ESCAPE) != 0` to handle Escape once per press.
 - `(gpu.Gpu.keys() & gpu.KEY_LEFT) != 0` tests whether Left is held.
 - `(gpu.Gpu.pressed() & gpu.KEY_F) != 0` catches a press even if the user
   released F before the poll. The next poll replaces both masks.
@@ -121,7 +125,8 @@ Call `gpu.Gpu.poll()` once per frame before reading the masks and mouse motion.
   masks whether relative mode is on or off.
 
 The `gpu.KEY_*` constants use physical positions on a US keyboard. They cover
-the arrows, W, A, S, D, Q, R, F, G, C, E, Space, Escape, Enter and either Shift.
+the arrows, W, A, S, D, Q, R, F, G, C, E, J, T, P, Space, Escape, Enter and
+either Shift.
 For monotonic nanoseconds, use `std.sys.Clock.now()` inside
 `provide { std.sys.Host, gpu.Gpu }`.
 

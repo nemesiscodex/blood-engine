@@ -99,6 +99,9 @@ pub const KEY_C: u32 = 16384
 pub const KEY_E: u32 = 32768
 pub const KEY_Q: u32 = 65536
 pub const KEY_G: u32 = 524288
+pub const KEY_J: u32 = 1048576
+pub const KEY_T: u32 = 2097152
+pub const KEY_P: u32 = 4194304
 
 /// Left and right button masks for Gpu.keys and Gpu.pressed in either pointer mode.
 pub const MOUSE_PRIMARY: u32 = 131072
@@ -161,6 +164,9 @@ pub extern service Gpu {
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"
     /// Drain events. Return 1 for close or Escape, 2 for odd Space presses, otherwise 0.
     fn poll() -> u8 = "gpu_poll"
+    /// Drain events like poll, but leave Escape to the caller via KEY_ESCAPE.
+    /// Return 1 for quit or window close, 2 for odd Space presses, otherwise 0.
+    fn poll_input() -> u8 = "gpu_poll_input"
     /// Held keys and mouse buttons after the last poll. Zero without a window.
     fn keys() -> u32 = "gpu_keys"
     /// Nonrepeat key and button downs from the last poll, including taps released before it returned.

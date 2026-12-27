@@ -16,7 +16,8 @@ test "pointer and movement masks do not overlap existing controls" {
         KEY_SPACE | KEY_ESCAPE | KEY_ENTER | KEY_SHIFT | KEY_R | KEY_F | KEY_C | KEY_E
     assert existing == 65535
     assert KEY_Q == 65536 && MOUSE_PRIMARY == 131072 && MOUSE_SECONDARY == 262144
-    assert KEY_G == 524288
+    assert KEY_G == 524288 && KEY_J == 1048576
+    assert KEY_T == 2097152 && KEY_P == 4194304
 }
 
 test "a closed session rejects updates and frames and has no input" {
@@ -36,6 +37,7 @@ test "a closed session rejects updates and frames and has no input" {
         let rgb = std.bytes.Bytes.new()
         assert !Gpu.frame(true, mut rgb.slice_mut(0, 0))
         assert Gpu.poll() == 0 && Gpu.keys() == 0 && Gpu.pressed() == 0
+        assert Gpu.poll_input() == 0 && Gpu.keys() == 0 && Gpu.pressed() == 0
     }
 }
 

@@ -732,6 +732,7 @@ static const struct { SDL_Scancode code; Uint32 mask; } keys[] = {
     { SDL_SCANCODE_RSHIFT, 2048 }, { SDL_SCANCODE_R, 4096 },
     { SDL_SCANCODE_F, 8192 }, { SDL_SCANCODE_C, 16384 }, { SDL_SCANCODE_E, 32768 },
     { SDL_SCANCODE_Q, 65536 }, { SDL_SCANCODE_G, 524288 },
+    { SDL_SCANCODE_J, 1048576 }, { SDL_SCANCODE_T, 2097152 }, { SDL_SCANCODE_P, 4194304 },
 };
 
 enum { MOUSE_PRIMARY = 131072, MOUSE_SECONDARY = 262144 };
@@ -749,7 +750,7 @@ bool gpu_relative(bool enabled) {
     return true;
 }
 
-Uint8 gpu_poll(void) {
+static Uint8 poll_events(bool escape_closes) {
     if (!gpu.window) return 0;
     bool relative = SDL_GetWindowRelativeMouseMode(gpu.window);
     gpu.dx = gpu.dy = 0;
@@ -776,7 +777,7 @@ Uint8 gpu_poll(void) {
         if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat) continue;
         for (size_t i = 0; i < SDL_arraysize(keys); ++i)
             if (keys[i].code == e.key.scancode) gpu.pressed |= keys[i].mask;
-        if (e.key.key == SDLK_ESCAPE) close = true;
+        if (escape_closes && e.key.key == SDLK_ESCAPE) close = true;
         if (e.key.key == SDLK_SPACE) toggle = !toggle;
     }
     const bool *held = SDL_GetKeyboardState(NULL);
@@ -792,6 +793,9 @@ Uint8 gpu_poll(void) {
     }
     return close ? 1 : toggle ? 2 : 0;
 }
+
+Uint8 gpu_poll(void) { return poll_events(true); }
+Uint8 gpu_poll_input(void) { return poll_events(false); }
 
 static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
     Uint32 w = gpu.target.width, h = gpu.target.height;
