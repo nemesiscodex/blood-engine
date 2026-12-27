@@ -286,8 +286,8 @@ light in RGB and zero in alpha.
 
 The depth test still follows the frame setting. Blending preserves depth,
 destination alpha and all four channels of the optional second output.
-The default is `premultiplied: 0` for opaque geometry. Values above 1 are
-invalid.
+The default is `premultiplied: 0` for opaque geometry. `gpu.BLEND_HALF` (2)
+[draws at half size](#draw-soft-effects-at-half-size). Other values are invalid.
 Run `./host/blend-check` to verify the result with one or two outputs.
 
 The session copies the selection and reuses its storage. Invalid calls return
@@ -700,6 +700,52 @@ the first difference. Metal cannot be checked this way, so run the program on Li
 ```sh
 sh "$src/compile.sh" "$src" shaders/fog_fill.comp target/fog_fill.comp
 ```
+
+## Draw soft effects at half size
+
+Flames, smoke and glow have no fine detail, but cost a lot because they cover the screen in
+several blended layers. The half-size layer shades a quarter of the pixels for them.
+
+1. Compile its shaders beside the executable: `sh "$src/shaders.sh" "$src" target half`.
+2. Reserve the layer while loading, before spans or meshes use it.
+
+   ```blood
+   assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
+   ```
+
+3. Set `premultiplied: gpu.BLEND_HALF` on a span or mesh instead of 1.
+
+   ```blood
+   assert gpu.Gpu.spans([gpu.Span { first: 0, count: 300 },
+       gpu.Span { first: 300, count: 6, premultiplied: gpu.BLEND_HALF, shader: 1 }])
+   ```
+
+After the main pass the host does three things, and none of them in a frame where no such
+geometry is visible.
+
+```text
+reduce the depth to half size -> draw the layer, tested against it -> blend the layer over the scene
+```
+
+**Edges.** Neighboring texels of the reduced depth take the farthest and the nearest of their
+four pixels in turn, so both sides of a silhouette survive. The upscale blends the four
+texels around a pixel, but only those at about the pixel's own distance. Color from behind an
+object therefore stays behind it, down to poles one pixel wide. A lone pixel in front of a flame
+can still take the flame's color. The argument of `half_layer` is the difference in distance that
+counts as an edge, as a fraction. A larger value is smoother on steep ground, a smaller one
+separates closer objects. It expects a perspective projection, where `1 - depth` shrinks with
+distance.
+
+**Limits**
+
+- The target needs `samples: 1`, because SDL cannot resolve or read multisampled depth.
+- The layer covers the whole main pass. A span with `premultiplied: 1` in front of a flame ends
+  up behind it. Draw both the same way.
+- `gl_FragCoord` counts half-size pixels in the layer, and only output 0 is kept.
+- The layer takes 12 bytes per half-size pixel, 11 MB at 2560 x 1440.
+
+`./host/effects-check` compares both sizes around edges and poles at every offset, with depth on
+and off, one and two outputs, spans and meshes, and allows a difference of 1 in 255.
 
 ## Cast shadows from a point light
 

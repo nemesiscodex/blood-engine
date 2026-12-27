@@ -1,5 +1,6 @@
 #include "instances.h"
 #include "code.h"
+#include "half.h"
 #include "passes.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -52,8 +53,8 @@ static struct Session {
     SDL_GPUShader *vs[INPUTS], *fs[FRAGMENTS]; // Numbered fragment shaders load on first use.
     Uint32 samplers; // Of every fragment shader in this session.
     Uint32 shade;    // The fragment shader of spans and meshes that ask for 0.
-    // Indexed by vertex input, fragment shader, premultiplied, effective back-face culling and depth test.
-    SDL_GPUGraphicsPipeline *pipeline[INPUTS][FRAGMENTS][2][2][2];
+    // Indexed by vertex input, fragment shader, blending, effective back-face culling and depth test.
+    SDL_GPUGraphicsPipeline *pipeline[INPUTS][FRAGMENTS][BLENDS][2][2];
     bool cull_back;
     SDL_GPUTransferBuffer *download, *patch;
     Uint32 patch_bytes;
@@ -66,6 +67,7 @@ static struct Session {
     Tables tables;
     Passes passes;
     bool depth_read; // depth can be sampled, and frames keep it after the main pass.
+    HalfLayer half;
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
@@ -102,8 +104,9 @@ static void release_picture(void) {
 // The next frame loads them again.
 static void release_fragments(void) {
     for (int input = 0; input < INPUTS; ++input)
-        for (int i = 0; i < 8 * FRAGMENTS; ++i) {
-            SDL_GPUGraphicsPipeline **pipeline = &gpu.pipeline[input][i >> 3][i >> 2 & 1][i >> 1 & 1][i & 1];
+        for (int i = 0; i < 4 * BLENDS * FRAGMENTS; ++i) {
+            SDL_GPUGraphicsPipeline **pipeline =
+                &gpu.pipeline[input][i / (4 * BLENDS)][i / 4 % BLENDS][i >> 1 & 1][i & 1];
             if (*pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu.device, *pipeline);
             *pipeline = NULL;
         }
@@ -127,6 +130,7 @@ static void release_scene(void) {
     textures_close(&gpu.textures, dev);
     tables_close(&gpu.tables, dev);
     passes_close(&gpu.passes, dev);
+    half_close(&gpu.half, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     SDL_free(gpu.spans.items);
@@ -178,25 +182,13 @@ static void discard(void);
 // Load NAME.vert or NAME.frag from beside the executable. Solid Metal shaders share one file.
 static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 uniforms, Uint32 samplers,
                              Uint32 storage) {
-    bool metal = uses_metal(gpu.device);
     bool vertex = stage == SDL_GPU_SHADERSTAGE_VERTEX;
-    const char *kind = vertex ? ".vert" : ".frag", *entry = "main";
-    if (metal && gpu.surface) entry = "main0";
-    else if (metal) {
-        kind = "";
+    const char *kind = vertex ? ".vert" : ".frag", *entry = "main0";
+    if (!gpu.surface) {
+        if (uses_metal(gpu.device)) kind = "";
         entry = vertex ? "solid_vertex" : "solid_fragment";
     }
-    size_t size;
-    Uint8 *code = shader_code(gpu.device, name, kind, &size);
-    if (!code) return NULL;
-    SDL_GPUShader *result = SDL_CreateGPUShader(gpu.device, &(SDL_GPUShaderCreateInfo){
-        .code = code, .code_size = size, .stage = stage,
-        .format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
-        .entrypoint = entry, .num_uniform_buffers = uniforms, .num_samplers = samplers,
-        .num_storage_buffers = storage,
-    });
-    SDL_free(code);
-    return result;
+    return load_shader(gpu.device, name, kind, entry, stage, uniforms, samplers, storage);
 }
 
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
@@ -256,7 +248,7 @@ static SDL_GPUSampleCount sample_count(const Target *target) {
     return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
 }
 
-static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
+static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, Uint32 blend, bool cull_back, bool depth) {
     if (!gpu.fs[fragment]) {
         char name[16] = "surface";
         if (fragment) SDL_snprintf(name, sizeof(name), "surface_%u", fragment);
@@ -266,7 +258,7 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool p
     VertexLayout layout;
     SDL_GPUTextureFormat format = gpu.target.post ? SCENE : COLOR;
     SDL_GPUColorTargetDescription outputs[2] = { { .format = format }, { .format = format } };
-    if (premultiplied) {
+    if (blend) {
         outputs[0].blend_state = (SDL_GPUColorTargetBlendState){
             .enable_blend = true,
             .src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
@@ -280,13 +272,20 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool p
         };
         outputs[1].blend_state.enable_color_write_mask = true; // Zero mask preserves all channels.
     }
+    if (blend == BLEND_HALF) {
+        // The layer starts clear and collects opacity, which later covers the scene.
+        outputs[0].format = HALF_COLOR;
+        outputs[0].blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        outputs[0].blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        outputs[0].blend_state.color_write_mask |= SDL_GPU_COLORCOMPONENT_A;
+    }
     SDL_GPUGraphicsPipelineCreateInfo info = {
         .vertex_shader = gpu.vs[input], .fragment_shader = gpu.fs[fragment],
         .vertex_input_state = vertex_input(&layout, input),
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .multisample_state = { .sample_count = sample_count(&gpu.target) },
         .depth_stencil_state = {
-            .enable_depth_test = depth, .enable_depth_write = depth && !premultiplied,
+            .enable_depth_test = depth, .enable_depth_write = depth && !blend,
             .compare_op = SDL_GPU_COMPAREOP_LESS,
         },
         .rasterizer_state = {
@@ -295,7 +294,7 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool p
             .enable_depth_clip = true,
         },
         .target_info = {
-            .color_target_descriptions = outputs, .num_color_targets = gpu.target.post ? 2 : 1,
+            .color_target_descriptions = outputs, .num_color_targets = gpu.target.post && blend != BLEND_HALF ? 2 : 1,
             .depth_stencil_format = depth_format(), .has_depth_stencil_target = true,
         },
     };
@@ -570,8 +569,10 @@ bool gpu_spans(const Span *visible, size_t count) {
     Uint32 end = 0;
     for (size_t i = 0; i < count; ++i) {
         Span s = visible[i];
-        if (s.cull_back > 1 || s.premultiplied > 1 || s.shader >= FRAGMENTS || !valid_range(s.first, s.count, end))
+        if (s.cull_back > 1 || s.premultiplied >= BLENDS || s.shader >= FRAGMENTS || !valid_range(s.first, s.count, end))
             return SDL_SetError("invalid surface span at index %zu", i);
+        if (s.premultiplied == BLEND_HALF && !gpu.half.over)
+            return SDL_SetError("span %zu blends at half size, which requires half_layer first", i);
         end = s.first + s.count;
     }
     if (!copy_ranges(&gpu.spans, visible, count, sizeof(*visible))) return false;
@@ -605,6 +606,9 @@ bool gpu_meshes(const Mesh *meshes, size_t mesh_count, const float *vertices, si
                 const Uint32 *indices, size_t index_count, const Skin *skins, size_t skin_count,
                 Uint32 instances, Uint32 joints) {
     if (!gpu.surface) return SDL_SetError("meshes require a surface session");
+    for (size_t i = 0; meshes && !gpu.half.over && i < mesh_count; ++i)
+        if (meshes[i].premultiplied == BLEND_HALF)
+            return SDL_SetError("mesh %zu blends at half size, which requires half_layer first", i);
     Instances next;
     if (!instances_open(&next, gpu.device, &(Geometry){
             meshes, mesh_count, vertices, floats, indices, index_count, skins, skin_count, instances, joints,
@@ -940,6 +944,13 @@ static bool readable_depth(void) {
     return gpu.depth_read = true;
 }
 
+bool gpu_half_layer(float edge) {
+    if (!gpu.surface || gpu.half.over) return SDL_SetError("half_layer requires a surface session without one");
+    if (!(edge > 0 && edge <= 1)) return SDL_SetError("half_layer edge must be above 0 and at most 1");
+    if (!readable_depth()) return false;
+    return half_open(&gpu.half, gpu.device, gpu.target.width, gpu.target.height, gpu.target.post ? SCENE : COLOR, edge);
+}
+
 static PassInputs pass_inputs(void) {
     bool post = gpu.target.post;
     return (PassInputs){
@@ -1159,13 +1170,13 @@ static void present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *image, Uint32 wid
 }
 
 // The slot of a combination. It stays empty until ensure_pipeline fills it.
-static SDL_GPUGraphicsPipeline **pipeline_slot(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
-    return &gpu.pipeline[input][fragment ? fragment : gpu.shade][premultiplied][gpu.cull_back || cull_back][depth];
+static SDL_GPUGraphicsPipeline **pipeline_slot(int input, Uint32 fragment, Uint32 blend, bool cull_back, bool depth) {
+    return &gpu.pipeline[input][fragment ? fragment : gpu.shade][blend][gpu.cull_back || cull_back][depth];
 }
 
-static bool ensure_pipeline(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
-    SDL_GPUGraphicsPipeline **slot = pipeline_slot(input, fragment, premultiplied, cull_back, depth);
-    if (!*slot) *slot = main_pipeline(input, fragment ? fragment : gpu.shade, premultiplied, gpu.cull_back || cull_back, depth);
+static bool ensure_pipeline(int input, Uint32 fragment, Uint32 blend, bool cull_back, bool depth) {
+    SDL_GPUGraphicsPipeline **slot = pipeline_slot(input, fragment, blend, cull_back, depth);
+    if (!*slot) *slot = main_pipeline(input, fragment ? fragment : gpu.shade, blend, gpu.cull_back || cull_back, depth);
     return *slot != NULL;
 }
 
@@ -1281,21 +1292,21 @@ static SDL_GPUGraphicsPipeline *span_pipeline(Span s, bool depth) {
     return *pipeline_slot(LIST, s.shader, s.premultiplied, s.cull_back, depth);
 }
 
-static void draw_spans(SDL_GPURenderPass *pass, const Span *spans, size_t count, bool depth) {
+// Draw the spans that belong into the half-size layer, or all others.
+static void draw_spans(SDL_GPURenderPass *pass, const Span *spans, size_t count, bool depth, bool half) {
     if (!count) return;
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.mesh.vertices }, 1);
     SDL_GPUGraphicsPipeline *bound = NULL;
     for (size_t i = 0; i < count; ++i) {
+        if ((spans[i].premultiplied == BLEND_HALF) != half) continue;
         SDL_GPUGraphicsPipeline *next = span_pipeline(spans[i], depth);
         if (next != bound) SDL_BindGPUGraphicsPipeline(pass, bound = next);
         SDL_DrawGPUPrimitives(pass, spans[i].count, 1, spans[i].first, 0);
     }
 }
 
-static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool depth) {
-    Span all = { .count = gpu.mesh.count };
-    const Span *spans = gpu.use_spans ? gpu.spans.items : &all;
-    size_t count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0;
+// Bind everything the surface shaders read, for one render pass.
+static void bind_surface(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass) {
     if (gpu.surface) {
         bind_extras(pass);
         SDL_BindGPUFragmentSamplers(pass, 0, gpu.images, 2);
@@ -1310,13 +1321,35 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
         SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, params_bytes());
         SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, params_bytes());
     }
+}
+
+static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool depth) {
+    Span all = { .count = gpu.mesh.count };
+    const Span *spans = gpu.use_spans ? gpu.spans.items : &all;
+    size_t count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0;
+    bind_surface(cmd, pass);
     // Opaque instances must land before the first span that blends over them.
     size_t blended = 0;
-    while (blended < count && !spans[blended].premultiplied) ++blended;
-    draw_spans(pass, spans, blended, depth);
+    while (blended < count && spans[blended].premultiplied != BLEND_FULL) ++blended;
+    draw_spans(pass, spans, blended, depth, false);
     draw_instances(pass, DRAW_OPAQUE, depth);
-    draw_spans(pass, spans + blended, count - blended, depth);
+    draw_spans(pass, spans + blended, count - blended, depth, false);
     draw_instances(pass, DRAW_BLENDED, depth);
+}
+
+// Draw the half-size layer over the finished main pass, unless nothing visible belongs to it.
+static void draw_half(SDL_GPUCommandBuffer *cmd, bool depth) {
+    const Span *spans = gpu.spans.items;
+    size_t count = gpu.half.over && gpu.use_spans ? gpu.spans.count : 0;
+    bool any = gpu.instances.batch_end[DRAW_HALF] > gpu.instances.batch_end[DRAW_BLENDED];
+    for (size_t i = 0; !any && i < count; ++i) any = spans[i].premultiplied == BLEND_HALF;
+    if (!any) return;
+    SDL_GPURenderPass *pass = half_begin(&gpu.half, cmd, gpu.depth);
+    bind_surface(cmd, pass);
+    draw_spans(pass, spans, count, depth, true);
+    draw_instances(pass, DRAW_HALF, depth);
+    SDL_EndGPURenderPass(pass);
+    half_over(&gpu.half, cmd, gpu.target.post ? gpu.scene[0].texture : gpu.color, gpu.depth);
 }
 
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
@@ -1336,7 +1369,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
             return error("main pipeline");
     if (!ensure_post()) return error("post pipeline");
     if (!instances_stage(&gpu.instances, gpu.device)) return error("map instances");
-    for (Uint32 i = 0; i < gpu.instances.batch_end[DRAW_BLENDED]; ++i) {
+    for (Uint32 i = 0; i < gpu.instances.batch_end[DRAW_HALF]; ++i) {
         Mesh m = gpu.instances.meshes[gpu.instances.batches[i].mesh];
         if (!ensure_pipeline(m.joints ? SKINNED : INSTANCED, m.shader, m.premultiplied, m.cull_back, depth))
             return error("instance pipeline");
@@ -1372,6 +1405,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, outputs, t.post + 1, &z);
     draw_main(cmd, pass, depth);
     SDL_EndGPURenderPass(pass);
+    draw_half(cmd, depth);
     passes_run(&gpu.passes, cmd, true, &inputs);
     if (gpu.post) {
         if (gpu.prefilter) draw_prefilter(cmd);

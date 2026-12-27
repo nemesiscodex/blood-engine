@@ -23,8 +23,8 @@ static bool valid_geometry(const Geometry *g) {
             return SDL_SetError("mesh %zu has an invalid index range", i);
         if (!m.vertex_count || m.first_vertex > vertices || m.vertex_count > vertices - m.first_vertex)
             return SDL_SetError("mesh %zu has an invalid vertex range", i);
-        if (m.cull_back > 1 || m.premultiplied > 1)
-            return SDL_SetError("mesh %zu: cull_back and premultiplied must be 0 or 1", i);
+        if (m.cull_back > 1 || m.premultiplied >= BLENDS)
+            return SDL_SetError("mesh %zu: cull_back must be 0 or 1 and premultiplied 0 to 2", i);
         if (m.shader >= FRAGMENTS)
             return SDL_SetError("mesh %zu has shader %u, but the last is %d", i, m.shader, FRAGMENTS - 1);
         if (m.joints > MAX_JOINTS || m.joints > g->joints)
@@ -268,14 +268,21 @@ static void append(Instances *s, Uint32 *batches, Uint32 start, Uint32 *entries,
     ((Uint32 *)s->order.data)[(*entries)++] = instance;
 }
 
+static Uint32 blend_of(const Instances *s, Uint32 instance) {
+    return s->meshes[((const Instance *)s->instances.data)[instance].mesh].premultiplied;
+}
+
 static void group(Instances *s) {
-    const Instance *instances = (const Instance *)s->instances.data;
     Uint32 batches = 0, entries = 0, at = 0;
-    while (at < s->visible_count && !s->meshes[instances[s->visible[at]].mesh].premultiplied)
-        append(s, &batches, 0, &entries, s->visible[at++]);
+    for (; at < s->visible_count && blend_of(s, s->visible[at]) != BLEND_FULL; ++at)
+        if (blend_of(s, s->visible[at]) == BLEND_NONE) append(s, &batches, 0, &entries, s->visible[at]);
     Uint32 start = s->batch_end[DRAW_OPAQUE] = batches;
-    while (at < s->visible_count) append(s, &batches, start, &entries, s->visible[at++]);
-    s->batch_end[DRAW_BLENDED] = batches;
+    for (; at < s->visible_count; ++at)
+        if (blend_of(s, s->visible[at]) != BLEND_HALF) append(s, &batches, start, &entries, s->visible[at]);
+    start = s->batch_end[DRAW_BLENDED] = batches;
+    for (at = 0; at < s->visible_count; ++at)
+        if (blend_of(s, s->visible[at]) == BLEND_HALF) append(s, &batches, start, &entries, s->visible[at]);
+    s->batch_end[DRAW_HALF] = batches;
     for (int face = 0; face < SHADOW_FACES; ++face) {
         start = batches;
         for (Uint32 i = 0; i < s->caster_count; ++i)

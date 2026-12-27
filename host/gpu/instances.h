@@ -18,8 +18,11 @@ typedef struct { Uint32 instance, faces; } InstanceCaster;
 // One indexed draw: consecutive entries of the order stream that share a mesh.
 typedef struct { Uint32 mesh, first, count; } Batch;
 
-// The main pass draws its opaque list, then the rest. The shadow faces follow.
-enum { DRAW_OPAQUE, DRAW_BLENDED, DRAW_FACES, DRAW_LISTS = DRAW_FACES + SHADOW_FACES };
+// The premultiplied field of meshes and spans. BLEND_HALF draws into the half-size layer.
+enum { BLEND_NONE, BLEND_FULL, BLEND_HALF, BLENDS };
+
+// The main pass draws its opaque list, then the rest. The half-size layer and the shadow faces follow.
+enum { DRAW_OPAQUE, DRAW_BLENDED, DRAW_HALF, DRAW_FACES, DRAW_LISTS = DRAW_FACES + SHADOW_FACES };
 
 // A CPU copy and its GPU buffer. The next frame uploads the changed bytes [from, to).
 typedef struct {

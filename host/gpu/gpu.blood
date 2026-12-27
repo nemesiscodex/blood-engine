@@ -91,6 +91,7 @@ pub struct Rect {
 /// spans follow the frame's depth test and preserve depth, destination alpha
 /// and all of output 1. Supply premultiplied RGB in the shader and submit
 /// transparent triangles back to front after opaque geometry.
+/// Set premultiplied to BLEND_HALF to draw into the layer of Gpu.half_layer instead.
 @repr(C)
 @derive(Copy)
 pub struct Span {
@@ -102,6 +103,11 @@ pub struct Span {
     /// skips hidden surfaces only for shaders that cannot discard.
     pub shader: u32 = 0
 }
+
+/// The value of Span.premultiplied and Mesh.premultiplied that draws into the half-size layer.
+pub const BLEND_HALF: u32 = 2
+/// A good first value for Gpu.half_layer: distances that differ by 5% lie on two sides of an edge.
+pub const HALF_EDGE: f32 = 0.05
 
 /// A range of whole surface triangles and a nonempty mask of atlas faces.
 /// Bits 0 through 5 select the six tiles in row-major order.
@@ -318,6 +324,21 @@ pub extern service Gpu {
     /// that frame still runs it once. What it wrote stays until it runs again. Changes nothing for
     /// a pass that runs with every frame. Reject an unknown pass.
     fn run(pass: u32) -> bool = "gpu_run"
+    /// Reserve a layer of half the target's width and height, rounded up, once per surface session.
+    /// Spans and meshes with premultiplied: BLEND_HALF draw into it for about a quarter of the
+    /// shading cost. Call this before spans or meshes ask for it.
+    ///
+    /// The layer tests against a reduced copy of the main pass's depth, then goes over the scene with
+    /// an upscale that keeps color on its side of an edge. Two pixels lie on different sides when
+    /// their distances differ by more than the fraction edge, above 0 and at most 1. HALF_EDGE
+    /// suits perspective cameras. The layer covers everything in the main pass, also blended spans
+    /// in front of it, and passes with after: 1 see the result. A frame without visible BLEND_HALF
+    /// geometry skips it. In the layer, gl_FragCoord counts half-size pixels and only output 0 is
+    /// kept, as RGBA16F with opacity in alpha.
+    ///
+    /// Requires samples: 1 and half.vert, half_depth.frag and half_over.frag beside the executable,
+    /// from `shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR half`. Rejection changes no pixel.
+    fn half_layer(edge: f32) -> bool = "gpu_half_layer"
     /// Replace surface triangles and select all of them with the session's winding rule.
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.

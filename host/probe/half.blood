@@ -1,0 +1,180 @@
+namespace probe
+
+// Odd sides leave a half column and a half row at the right and the bottom.
+priv const HALF_WIDTH: u32 = 33
+priv const HALF_HEIGHT: u32 = 17
+
+priv fn half_target(post: u32) -> gpu.Target {
+    gpu.Target { width: HALF_WIDTH, height: HALF_HEIGHT, r: 0.0, g: 0.0, b: 0.25, post }
+}
+
+priv fn open_half(target: gpu.Target) needs { gpu.Gpu } {
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    assert gpu.Gpu.surface_no_cull(300, target, false, size, white, size, white)
+    let params = Vec.filled<f32>(32, 0.0)
+    for i in 0..4 { params[i] = 1.0 }
+    assert gpu.Gpu.params(params)
+}
+
+/// Pixel edges from the top left.
+@derive(Copy)
+priv struct Box {
+    left: u32
+    top: u32
+    right: u32
+    bottom: u32
+}
+
+priv const FULL: Box = Box { left: 0, top: 0, right: HALF_WIDTH, bottom: HALF_HEIGHT }
+
+// Two triangles over whole pixels. The color goes from left to right.
+priv fn quad(mut data: Vec<f32>, area: Box, z: f32, left: [f32; 4], right: [f32; 4]) {
+    let corners: [(u32, u32); 6] = [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)]
+    for corner in corners {
+        let x = if corner.0 == 0 { area.left } else { area.right }
+        let y = if corner.1 == 0 { area.top } else { area.bottom }
+        let c = if corner.0 == 0 { left } else { right }
+        let vertex: [f32; 16] = [
+            2.0 * x.to_f32() / HALF_WIDTH.to_f32() - 1.0, 1.0 - 2.0 * y.to_f32() / HALF_HEIGHT.to_f32(), z, 1.0,
+            0.0,0.0,0.0,0.0, c[0],c[1],0.0,0.0, c[2],c[3],0.0,0.0,
+        ]
+        for value in vertex { data.push(value) }
+    }
+}
+
+priv fn largest_step(a: [u8], b: [u8]) -> u64 {
+    let largest: u64 = 0
+    for i in 0..a.len() {
+        largest = std.num.max(largest, if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }.to_u64())
+    }
+    largest
+}
+
+priv fn quads(first: u32, count: u32, premultiplied: u32) -> gpu.Span {
+    gpu.Span { first: 6 * first, count: 6 * count, premultiplied }
+}
+
+// A flame between a wall and something in front of it must look the same at half size, down to
+// poles one pixel wide, because every pixel finds a texel from its side of the edge.
+priv fn silhouettes(post: u32) needs { gpu.Gpu } {
+    let target = half_target(post)
+    open_half(target)
+    defer gpu.Gpu.close()
+    let solid: [f32; 4] = [0.0, 0.5, 0.0, 1.0]
+    let wall: [f32; 4] = [0.125, 0.0, 0.5, 1.0]
+    let flame: [f32; 4] = [0.5, 0.25, 0.0, 0.5]
+    let glow: [f32; 4] = [0.25, 0.0, 0.125, 0.0]
+    assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
+    for thickness in [1u32, 2, 3, 8] {
+        for at in 0u32..5 {
+            for sky in [false, true] {
+                let data = Vec.with_capacity<f32>(5 * 96)
+                quad(mut data, Box { left: at, top: 0, right: at + thickness, bottom: 17 }, 0.2, solid, solid)
+                quad(mut data, Box { left: 14, top: at + 3, right: 33, bottom: at + 3 + thickness }, 0.3, solid, solid)
+                quad(mut data, FULL, 0.8, wall, wall)
+                quad(mut data, FULL, 0.5, flame, flame)
+                quad(mut data, FULL, 0.4, glow, glow)
+                assert gpu.Gpu.upload(data)
+                // Without the wall, the background keeps its cleared depth.
+                let solids = quads(0, if sky { 2 } else { 3 }, 0)
+                for depth in [true, false] {
+                    assert gpu.Gpu.spans([solids])
+                    let bare = capture(target, depth)
+                    assert gpu.Gpu.spans([solids, quads(3, 2, 1)])
+                    let whole = capture(target, depth)
+                    assert !std.bytes.eq(bare, whole)
+                    assert gpu.Gpu.spans([solids, quads(3, 2, gpu.BLEND_HALF)])
+                    assert largest_step(capture(target, depth), whole) <= 1
+                    // An idle layer changes nothing.
+                    assert gpu.Gpu.spans([solids])
+                    assert std.bytes.eq(capture(target, depth), bare)
+                }
+            }
+        }
+    }
+}
+
+// Color that changes across a wall comes back smooth, not in blocks of two pixels.
+priv fn gradient(post: u32) needs { gpu.Gpu } {
+    let target = half_target(post)
+    open_half(target)
+    defer gpu.Gpu.close()
+    assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
+    let data = Vec.with_capacity<f32>(2 * 96)
+    quad(mut data, FULL, 0.8, [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0])
+    quad(mut data, FULL, 0.5, [0.0, 1.0, 0.25, 0.0], [1.0, 0.0, 0.25, 0.5])
+    assert gpu.Gpu.upload(data)
+    assert gpu.Gpu.spans([quads(0, 1, 0), quads(1, 1, 1)])
+    let whole = capture(target, true)
+    assert gpu.Gpu.spans([quads(0, 1, 0), quads(1, 1, gpu.BLEND_HALF)])
+    let half = capture(target, true)
+    // The outer columns have no neighbor to blend with.
+    for y in 0..HALF_HEIGHT.to_u64() {
+        let row = 3 * HALF_WIDTH.to_u64() * y
+        assert largest_step(half[row + 3..row + 3 * 31], whole[row + 3..row + 3 * 31]) <= 1
+    }
+    // Two pixels of one texel still differ.
+    assert half[3 * 11] > half[3 * 10]
+}
+
+// Meshes reach the layer too, with their own shader, and leave the full-size order alone.
+priv fn half_meshes(post: u32) needs { gpu.Gpu } {
+    let target = half_target(post)
+    open_half(target)
+    defer gpu.Gpu.close()
+    let model: Vec<f32> = []
+    quad(mut model, FULL, 0.5, [0.25, 0.25, 0.0, 0.5], [0.25, 0.25, 0.0, 0.5])
+    quad(mut model, Box { left: 0, top: 0, right: 15, bottom: 17 }, 0.25, [0.5, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0])
+    let shape = gpu.index_vertices(model) catch { std.Malformed { .. } => return }
+    let sheet = gpu.Mesh { first_index: 0, index_count: 6, first_vertex: 0, vertex_count: (shape.vertices.len() / 16).to_u32() }
+    let block = sheet
+    block.first_index = 6
+    let half = sheet
+    half.premultiplied = gpu.BLEND_HALF
+    let tinted = half
+    tinted.shader = 1
+    refused(gpu.Gpu.meshes([sheet, half], shape.vertices, shape.indices, [], 4, 0),
+        "mesh 1 blends at half size, which requires half_layer first")
+    assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
+    let whole = sheet
+    whole.premultiplied = 1
+    assert gpu.Gpu.meshes([block, whole, half, tinted], shape.vertices, shape.indices, [], 4, 0)
+    let copies: Vec<gpu.Instance> = []
+    for mesh in 0u32..4 { copies.push(gpu.Instance { transform: place(1.0, 0.0, 0.0, 0.0), mesh }) }
+    assert gpu.Gpu.instances(copies)
+    assert gpu.Gpu.visible([0, 1])
+    let expected = capture(target, true)
+    assert expected[3 * 14] == 128 && expected[3 * 15] == 64
+    // The layer comes last wherever its instance stands in the list.
+    for order in [[0u32, 2], [2, 0]] {
+        assert gpu.Gpu.visible(order)
+        assert largest_step(capture(target, true), expected) <= 1
+    }
+    assert gpu.Gpu.visible([3, 0])
+    let shown = capture(target, true)
+    assert shown[3 * 14 + 2] == 128 // The block hides the tint.
+    assert shown[3 * 15] == 64 && shown[3 * 15 + 2] > 150
+}
+
+priv fn refused_half() needs { gpu.Gpu } {
+    refused(gpu.Gpu.half_layer(0.05), "half_layer requires a surface session without one")
+    let target = half_target(0)
+    open_half(target)
+    let data: Vec<f32> = []
+    quad(mut data, FULL, 0.5, [0.5, 0.0, 0.0, 0.5], [0.5, 0.0, 0.0, 0.5])
+    assert gpu.Gpu.upload(data)
+    let bare = capture(target, true)
+    refused(gpu.Gpu.spans([quads(0, 1, gpu.BLEND_HALF)]), "span 0 blends at half size, which requires half_layer first")
+    for edge in [0.0f32, -1.0, 1.5] {
+        refused(gpu.Gpu.half_layer(edge), "half_layer edge must be above 0 and at most 1")
+    }
+    assert gpu.Gpu.half_layer(1.0)
+    refused(gpu.Gpu.half_layer(1.0), "half_layer requires a surface session without one")
+    assert std.bytes.eq(capture(target, true), bare)
+    gpu.Gpu.close()
+    target.samples = 4
+    open_half(target)
+    refused(gpu.Gpu.half_layer(0.05), "reading the scene's depth requires samples: 1")
+    gpu.Gpu.close()
+}

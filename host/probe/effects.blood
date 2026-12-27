@@ -37,6 +37,14 @@ priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
         after_scene(1)
         return true
     }
+    if args[0] == "--half" || args[0] == "--half-post" {
+        let post: u32 = if args[0] == "--half" { 0 } else { 1 }
+        silhouettes(post)
+        gradient(post)
+        half_meshes(post)
+        if post == 0 { refused_half() }
+        return true
+    }
     if args[0] == "--passes-shadow" {
         shadow_input()
         return true

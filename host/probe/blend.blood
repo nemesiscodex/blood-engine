@@ -83,7 +83,9 @@ priv fn blend_spans(samples: u32, noCull: bool, post: u32) needs { gpu.Gpu } {
         gpu.Span { first: 90, count: 6, premultiplied: 1 },
     ])
     // Rejection must leave the selection above in place.
-    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, premultiplied: 2 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, premultiplied: 3 }])
+    // The half-size layer needs a call of its own.
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, premultiplied: gpu.BLEND_HALF }])
     assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, premultiplied: std.u32.MAX }])
     assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, cull_back: 2, premultiplied: 1 }])
     assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }, gpu.Span { first: 3, count: 3, premultiplied: 2 }])
