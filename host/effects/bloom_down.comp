@@ -1,0 +1,28 @@
+#version 450
+// Halve an image with 13 overlapping bilinear samples, which keeps small lights from flickering.
+// The first step reads the scene and keeps only what is brighter than own[0].x.
+#define INPUTS 1
+#include "bindings.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=INPUT(0)) uniform sampler2D source;
+layout(set=1, binding=OUTPUT(0), r11f_g11f_b10f) uniform writeonly image2D result;
+layout(set=2, binding=1) uniform Own { vec4 own[1]; };
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(result);
+    if (any(greaterThanEqual(at, size))) return;
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    vec2 texel = 1.0 / vec2(textureSize(source, 0));
+    vec3 sum = textureLod(source, uv, 0).rgb * 0.125;
+    for (int i = 0; i < 4; ++i) {
+        vec2 corner = vec2(i & 1, i >> 1) * 2.0 - 1.0;
+        vec2 side = i < 2 ? vec2(corner.x, 0) : vec2(0, i == 2 ? -1 : 1);
+        sum += textureLod(source, uv + corner * texel, 0).rgb * 0.125;
+        sum += textureLod(source, uv + corner * 2.0 * texel, 0).rgb * 0.03125;
+        sum += textureLod(source, uv + side * 2.0 * texel, 0).rgb * 0.0625;
+    }
+    float bright = max(sum.r, max(sum.g, sum.b));
+    sum *= max(0.0, bright - own[0].x) / max(bright, 0.0001);
+    imageStore(result, at, vec4(sum, 1));
+}

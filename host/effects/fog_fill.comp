@@ -1,0 +1,16 @@
+#version 450
+// Work out the fog in the middle of every cell of the view.
+#define INPUTS 0
+#include "bindings.glsl"
+layout(local_size_x=4, local_size_y=4, local_size_z=4) in;
+layout(set=1, binding=OUTPUT(0), rgba16f) uniform writeonly image3D cells;
+layout(set=2, binding=0) uniform Params { vec4 data[8]; };
+#include "fog.glsl"
+
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    ivec3 size = imageSize(cells);
+    if (any(greaterThanEqual(at, size))) return; // The last groups reach over the edge.
+    vec3 middle = (vec3(at) + 0.5) / vec3(size);
+    imageStore(cells, at, fog(CAMERA + ray(middle.xy) * distance_at(middle.z)));
+}

@@ -4,7 +4,8 @@ This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood)
 a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [instancing example](instances/main.blood), a
 [scene switching example](scenes/main.blood), a
-[texture layer example](layers/main.blood) and the
+[texture layer example](layers/main.blood), an
+[example of fog, fire and bloom](effects/main.blood) and the
 [tool that compresses layers](compress/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
@@ -790,6 +791,29 @@ an edge crosses:
 
 `SCENE_DEPTH` holds the same average, so an edge pixel reads a distance between both surfaces.
 In an RGBA16F output a distance is exact to about 0.1%.
+
+### See the parts together
+
+[The effects example](effects/main.blood) shows fog, two fires and bloom in a row of pillars.
+
+| Part | How |
+| --- | --- |
+| Fog | One pass works out light and density for 160 x 90 x 64 cells, a second sums them away from the camera. The surface shader reads one filtered value per pixel |
+| Fire | Eight sheets of noise in the half-size layer |
+| Bloom | Nine passes halve the scene five times and add the results up again, for one lookup in `post.frag` |
+| Light of the fires | A table that both the fog pass and the surface shader read, patched every frame |
+
+From the repository root:
+
+```sh
+sh host/effects/build.sh
+host/target/fx/effects
+host/target/fx/effects --offscreen host/target/fx/one.ppm 1920x1080 4-samples
+```
+
+In the window, 1 switches the fog, 2 the size of the fire and 3 the bloom. Offscreen pictures take
+names such as `marched-fog`, which works out the same fog in the surface shader for every pixel.
+The two pictures differ by 0.03 of 255 steps on average.
 
 ## Cast shadows from a point light
 

@@ -1,0 +1,16 @@
+namespace effects
+
+test "sizes need two sides from 16 to 8192" {
+    assert size("2560x1440") == .Some((2560, 1440))
+    for text in ["", "2560", "2560x", "x1440", "1x2x3", "15x16", "16x8193", "-20x20", "99999999999999999999x20"] {
+        assert size(text) is .None
+    }
+}
+
+test "part names choose shaders, passes, fire, bloom and samples" {
+    let .Some(all) = parts_of([]) else { assert false }
+    assert all.0.shader == 0 && all.0.fog_passes && all.0.fire == gpu.BLEND_HALF && all.0.bloom && all.1 == 1
+    let .Some(some) = parts_of(["marched-fog", "full-size-fire", "no-bloom", "4-samples"]) else { assert false }
+    assert some.0.shader == 3 && !some.0.fog_passes && some.0.fire == 1 && !some.0.bloom && some.1 == 4
+    assert parts_of(["no-fog", "fog"]) is .None
+}

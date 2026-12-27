@@ -1,0 +1,250 @@
+namespace effects
+
+// A row of pillars at night with two fires. Everything is one uploaded list: the solids, then
+// eight sheets of fire from back to front.
+
+/// Cells of the fog volume, across and down the picture and away from the camera.
+pub const FOG_CELLS: [u32; 3] = [160, 90, 64]
+
+// Extra textures. The fragment shaders read the first two, passes all of them. Bloom goes down
+// from half the picture's size in five steps and up again in four.
+priv const FOG_SUMS: u32 = 0
+priv const BLOOM: u32 = 1
+priv const FOG_VOLUME: u32 = 2
+priv const DOWN: u32 = 3 // 3 to 7
+priv const UP: u32 = 7 // UP + n at step n, 8 to 10. Step 0 is BLOOM.
+priv const DOWNS: u32 = 5
+
+// Passes in the order they run: fill, sum, five down, four up.
+priv const PASSES: u32 = 11
+
+// surface_N.frag, see build.sh.
+priv const FLAME_SHADER: u32 = 1
+
+/// What the scene shows. Every part can be left out.
+@derive(Copy)
+pub struct Parts {
+    /// surface_N.frag for the solids: 0 reads the fog volume, 2 has no fog and 3 marches per pixel.
+    pub shader: u32 = 0
+    /// Fill and sum the fog volume for this frame. The solids keep reading the last one.
+    pub fog_passes: bool = true
+    /// Span.premultiplied of the fire, or 0 to leave it out.
+    pub fire: u32 = gpu.BLEND_HALF
+    pub bloom: bool = true
+}
+
+@derive(Copy)
+pub struct Scene {
+    width: u32
+    height: u32
+    solid: u32 // Vertices before the fire.
+    count: u32
+}
+
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
+}
+
+priv fn scaled(a: [f32; 3], by: f32) -> [f32; 3] { [a[0] * by, a[1] * by, a[2] * by] }
+
+priv fn unit(a: [f32; 3]) -> [f32; 3] { scaled(a, 1.0 / std.f32.sqrt(dot(a, a))) }
+
+priv fn corner(mut list: Vec<f32>, at: [f32; 3], detail: [f32; 3], color: [f32; 3]) {
+    for value in at { list.push(value) }
+    list.push(1.0)
+    for value in detail { list.push(value) }
+    list.push(0.0)
+    for value in color { list.push(value) }
+    for _ in 0..5 { list.push(0.0) }
+}
+
+// A parallelogram seen from the side its normal points to.
+priv fn face(mut list: Vec<f32>, from: [f32; 3], u: [f32; 3], v: [f32; 3], color: [f32; 3]) {
+    let normal = unit(cross(u, v))
+    let corners: [(f32, f32); 6] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for c in corners {
+        let at = from
+        for i in 0..3 { at[i] += u[i] * c.0 + v[i] * c.1 }
+        corner(mut list, at, normal, color)
+    }
+}
+
+// The five visible sides of a box that stands on y = low.
+priv fn pillar(mut list: Vec<f32>, x: f32, z: f32, half: f32, low: f32, high: f32, color: [f32; 3]) {
+    let wide = 2.0 * half
+    let tall: [f32; 3] = [0.0, high - low, 0.0]
+    face(mut list, [x - half, low, z + half], [wide, 0.0, 0.0], tall, color)
+    face(mut list, [x + half, low, z - half], [-wide, 0.0, 0.0], tall, color)
+    face(mut list, [x + half, low, z + half], [0.0, 0.0, -wide], tall, color)
+    face(mut list, [x - half, low, z - half], [0.0, 0.0, wide], tall, color)
+    face(mut list, [x - half, high, z + half], [wide, 0.0, 0.0], [0.0, 0.0, -wide], color)
+}
+
+// Bottom middle of each fire, far one first, and its height.
+priv const FIRES: [[f32; 4]; 2] = [[1.7, 0.9, -1.5, 1.9], [-1.0, 0.9, 3.2, 1.7]]
+
+// Four sheets that face the camera's middle position.
+priv fn fire(mut list: Vec<f32>, at: [f32; 4], seed: f32) {
+    let corners: [(f32, f32); 6] = [(-1.0, 0.0), (1.0, 0.0), (1.0, 1.0), (-1.0, 0.0), (1.0, 1.0), (-1.0, 1.0)]
+    for sheet in 0..4 {
+        let z = at[2] - 0.2 + 0.13 * sheet.to_f32()
+        for c in corners {
+            corner(mut list, [at[0] + c.0 * at[3] * 0.42, at[1] + c.1 * at[3], z], [c.0, c.1, seed + 3.7 * sheet.to_f32()], [1.0, 1.0, 1.0])
+        }
+    }
+}
+
+priv fn geometry() -> (Vec<f32>, u32) {
+    let list: Vec<f32> = []
+    let stone: [f32; 3] = [0.42, 0.4, 0.38]
+    let iron: [f32; 3] = [0.12, 0.11, 0.1]
+    // Walls and ground reach past the fog, so every pixel has a distance.
+    let night: [f32; 3] = [0.1, 0.12, 0.18]
+    face(mut list, [-60.0, 0.0, 20.0], [120.0, 0.0, 0.0], [0.0, 0.0, -80.0], [0.3, 0.3, 0.28])
+    face(mut list, [-60.0, 0.0, -34.0], [120.0, 0.0, 0.0], [0.0, 60.0, 0.0], night)
+    for row in 0..8 {
+        let z = 4.0 - 4.5 * row.to_f32()
+        for side in [-3.4f32, 3.4] {
+            pillar(mut list, side, z, 0.38, 0.0, 4.2, stone)
+            pillar(mut list, side, z, 0.52, 4.2, 4.6, stone)
+        }
+    }
+    for at in FIRES { pillar(mut list, at[0], at[2], 0.36, 0.0, at[1], iron) }
+    // Thin poles in front of the near fire show whether its color bleeds over them.
+    for x in [-1.35f32, -1.0, -0.72] { pillar(mut list, x, 4.3, 0.018, 0.0, 2.6, stone) }
+    let solid = (list.len() / 16).to_u32()
+    for i in 0..2 { fire(mut list, FIRES[i], 11.0 * i.to_f32()) }
+    (list, solid)
+}
+
+priv fn image(width: u32, height: u32, format: u32) -> gpu.ExtraTexture {
+    gpu.ExtraTexture { size: gpu.ImageSize { width, height }, format, wrap: gpu.WRAP_CLAMP, written: 1 }
+}
+
+// One side of bloom step n, 0 at half the picture.
+priv fn halved(side: u32, step: u32) -> u32 { std.num.max((side + (2 << step) - 1) >> (step + 1), 1) }
+
+priv fn groups(size: gpu.ImageSize) -> [u32; 3] { [(size.width + 7) / 8, (size.height + 7) / 8, 1] }
+
+priv fn textures(width: u32, height: u32) -> Vec<gpu.ExtraTexture> {
+    let volume = image(FOG_CELLS[0], FOG_CELLS[1], gpu.FORMAT_RGBA16F)
+    volume.shape = gpu.SHAPE_3D
+    volume.layers = FOG_CELLS[2]
+    let bloom = [image(halved(width, step), halved(height, step), gpu.FORMAT_R11G11B10F) for step in 0u32..DOWNS]
+    let list = [volume, bloom[0], volume]
+    for step in bloom { list.push(step) }
+    for step in 1..4 { list.push(bloom[step]) }
+    list
+}
+
+// Every pass runs only when draw asks for it, so each part can be switched off.
+priv fn add_passes(list: [gpu.ExtraTexture]) -> bool needs { gpu.Gpu } {
+    let fill = gpu.Pass {
+        groups: [(FOG_CELLS[0] + 3) / 4, (FOG_CELLS[1] + 3) / 4, (FOG_CELLS[2] + 3) / 4], group_size: [4, 4, 4],
+        every_frame: 0, tables: 1,
+    }
+    let sum = gpu.Pass { groups: groups(list[0].size), group_size: [8, 8, 1], every_frame: 0, tables: 1 }
+    if !gpu.Gpu.pass("fog_fill", fill, [], [gpu.Output { texture: FOG_VOLUME }]) { return false }
+    if !gpu.Gpu.pass("fog_sum", sum, [FOG_VOLUME], [gpu.Output { texture: FOG_SUMS }]) { return false }
+    let flat = gpu.Pass { groups: [1, 1, 1], group_size: [8, 8, 1], every_frame: 0, after: 1 }
+    for step in 0u32..DOWNS {
+        let down = flat
+        down.groups = groups(list[(DOWN + step).to_u64()].size)
+        down.vec4s = 1
+        let from = if step == 0 { gpu.SCENE_COLOR } else { DOWN + step - 1 }
+        if !gpu.Gpu.pass("bloom_down", down, [from], [gpu.Output { texture: DOWN + step }]) { return false }
+    }
+    // Only the first step drops what is darker than 1.
+    if !gpu.Gpu.pass_params(2, [1.0, 0.0, 0.0, 0.0]) { return false }
+    for back in 0u32..DOWNS - 1 {
+        let step = DOWNS - 2 - back
+        let up = flat
+        up.groups = groups(list[(DOWN + step).to_u64()].size)
+        let smaller = if back == 0 { DOWN + step + 1 } else { UP + step + 1 }
+        let result = if step == 0 { BLOOM } else { UP + step }
+        if !gpu.Gpu.pass("bloom_up", up, [DOWN + step, smaller], [gpu.Output { texture: result }]) { return false }
+    }
+    true
+}
+
+priv const NEAR: f32 = 0.1
+priv const FAR: f32 = 200.0
+
+/// Open the scene at this size with 1, 2 or 4 samples per pixel. On .None, read gpu.error_text
+/// and call Gpu.close.
+pub fn open(width: u32, height: u32, samples: u32, window: bool) -> Option<Scene> needs { gpu.Gpu } {
+    let target = gpu.Target { width, height, r: 0.0, g: 0.0, b: 0.0, post: 1, samples }
+    let one = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    let built = geometry()
+    let list = textures(width, height)
+    let count = built.0.len() / 16
+    let opened = gpu.Gpu.surface_no_cull(count, target, window, one, white, one, white) && gpu.Gpu.upload(built.0) &&
+        gpu.Gpu.textures(list) && gpu.Gpu.tables([16]) && gpu.Gpu.depth_source(gpu.DepthSource { near: NEAR, far: FAR }) &&
+        gpu.Gpu.half_layer(gpu.HALF_EDGE) && add_passes(list)
+    if !opened { return .None }
+    .Some(Scene { width, height, solid: built.1, count: count.to_u32() })
+}
+
+// The view matrix in rows, then what fog.glsl names. The camera sways from side to side.
+priv fn params(s: Scene, seconds: f32, bloom: bool) -> Vec<f32> {
+    let eye: [f32; 3] = [0.9 * std.f32.sin(seconds * 0.35), 1.75, 7.2]
+    let forward = unit([-eye[0] * 0.6, -0.12, -7.2])
+    let right = unit(cross(forward, [0.0, 1.0, 0.0]))
+    let up = cross(right, forward)
+    let tall: f32 = 0.52 // Tangent of half the vertical field of view.
+    let wide = tall * s.width.to_f32() / s.height.to_f32()
+    let out = Vec.filled<f32>(32, 0.0)
+    for i in 0..3 {
+        out[i] = right[i] / wide
+        out[4 + i] = up[i] / tall
+        out[8 + i] = forward[i] * FAR / (FAR - NEAR)
+        out[12 + i] = forward[i]
+        out[16 + i] = eye[i]
+        out[20 + i] = right[i] * wide
+        out[24 + i] = up[i] * tall
+        out[28 + i] = forward[i]
+    }
+    out[3] = -dot(right, eye) / wide
+    out[7] = -dot(up, eye) / tall
+    out[11] = -(dot(forward, eye) + NEAR) * FAR / (FAR - NEAR)
+    out[15] = -dot(forward, eye)
+    out[19] = seconds
+    out[23] = s.width.to_f32()
+    out[27] = s.height.to_f32()
+    out[31] = if bloom { 0.12 } else { 0.0 }
+    out
+}
+
+// Position and size, then color, of both fires. They flicker, so the table changes every frame.
+priv fn lights(seconds: f32) -> [f32; 16] {
+    let out: [f32; 16] = [0.0; 16]
+    for i in 0..2 {
+        let phase = seconds * 9.0 + 2.4 * i.to_f32()
+        let strength = 5.0 + 0.5 * std.f32.sin(phase) + 0.4 * std.f32.sin(phase * 2.3)
+        out[8 * i] = FIRES[i][0]
+        out[8 * i + 1] = FIRES[i][1] + 0.6
+        out[8 * i + 2] = FIRES[i][2]
+        out[8 * i + 3] = 0.5
+        out[8 * i + 4] = strength
+        out[8 * i + 5] = strength * 0.42
+        out[8 * i + 6] = strength * 0.1
+    }
+    out
+}
+
+/// Choose what the following frames show at this time. Call Gpu.frame after it.
+/// The passes run with the next frame only, so call it again for a frame that needs them.
+pub fn prepare(s: Scene, parts: Parts, seconds: f32) -> bool needs { gpu.Gpu } {
+    let solid = gpu.Span { first: 0, count: s.solid }
+    let flames = gpu.Span { first: s.solid, count: s.count - s.solid, premultiplied: parts.fire, shader: FLAME_SHADER }
+    let chosen = if parts.fire == 0 { gpu.Gpu.spans([solid]) } else { gpu.Gpu.spans([solid, flames]) }
+    if !chosen || !gpu.Gpu.shade(parts.shader) || !gpu.Gpu.params(params(s, seconds, parts.bloom)) ||
+        !gpu.Gpu.table(0, 0, lights(seconds)) { return false }
+    for pass in 0..PASSES {
+        if (if pass < 2 { parts.fog_passes } else { parts.bloom }) && !gpu.Gpu.run(pass) { return false }
+    }
+    true
+}

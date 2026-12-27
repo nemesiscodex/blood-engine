@@ -12,6 +12,7 @@
 #define INPUT(n) (n) // Input n of the pass.
 //   layout(set=1, binding=OUTPUT(0), rgba16f) uniform writeonly image3D result;
 //   layout(std430, set=0, binding=TABLE(0)) readonly buffer Lights { vec4 lights[]; };
+#define TABLE_SET 0 // For files that both kinds of shader include.
 #ifdef MSL
 #define OUTPUT(n) (INPUTS + (n)) // Metal counts textures of both kinds together
 #define TABLE(n) (2 + (n))       // and buffers after both uniform blocks.
@@ -27,6 +28,7 @@
 //   layout(set=2, binding=EXTRA(0)) uniform sampler3D light;
 #define EXTRA(n) (4 + (n)) // Texture n of Gpu.textures, 0 to 7.
 //   layout(std430, set=2, binding=TABLE(0)) readonly buffer Colors { vec4 colors[]; };
+#define TABLE_SET 2
 #ifdef MSL
 #define TABLE(n) (1 + (n)) // Metal counts buffers apart from textures, the uniform block first.
 #else

@@ -148,6 +148,14 @@ if [ "$(uname -s)" = Linux ]; then
     LD_PRELOAD=target/layers2/no_blocks.so target/layers/layers target/layers/materials --offscreen 0 target/layers/plain.ppm
     test "$(wc -c <target/layers/plain.ppm)" -eq 2880016
 fi
+# All effect parts in one scene must repeat too, at one and at four samples per pixel.
+sh effects/build.sh
+for samples in "" 4-samples; do
+    target/fx/effects --offscreen target/fx/first.ppm 640x360 $samples
+    target/fx/effects --offscreen target/fx/repeat.ppm 640x360 $samples
+    cmp target/fx/first.ppm target/fx/repeat.ppm
+    test "$(wc -c <target/fx/first.ppm)" -eq 691215
+done
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

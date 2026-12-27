@@ -1,0 +1,21 @@
+#version 450
+// Add a blurred smaller image to one of this size.
+#define INPUTS 2
+#include "bindings.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=INPUT(0)) uniform sampler2D same;
+layout(set=0, binding=INPUT(1)) uniform sampler2D smaller;
+layout(set=1, binding=OUTPUT(0), r11f_g11f_b10f) uniform writeonly image2D result;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(result);
+    if (any(greaterThanEqual(at, size))) return;
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    vec2 texel = 1.0 / vec2(textureSize(smaller, 0));
+    vec3 blurred = vec3(0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+            blurred += textureLod(smaller, uv + vec2(x, y) * texel, 0).rgb * float((2 - abs(x)) * (2 - abs(y))) / 16.0;
+    imageStore(result, at, vec4(texelFetch(same, at, 0).rgb + blurred, 1));
+}

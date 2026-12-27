@@ -1,0 +1,5 @@
+Package {
+    name: "effects"
+    entry: "effects.main"
+    deps: [Dep { name: "gpu", allow_ffi: true }]
+}

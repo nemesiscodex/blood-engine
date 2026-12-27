@@ -1,0 +1,118 @@
+namespace effects
+
+priv const USAGE: str = "effects [--smoke]            show the scene. 1 switches fog, 2 the fire's size, 3 bloom, Escape closes
+effects --offscreen OUT.ppm [WIDTHxHEIGHT] [PART...]
+PART: no-fog, marched-fog, no-fire, full-size-fire, no-bloom, 2-samples, 4-samples"
+
+priv const WIDTH: u32 = 1280
+priv const HEIGHT: u32 = 720
+
+// Read "1280x720" with sides from 16 to 8192.
+priv fn size(text: str) -> Option<(u32, u32)> {
+    let sides = text.split("x")
+    if sides.len() != 2 { return .None }
+    let out: [u32; 2] = [0, 0]
+    for i in 0..2 {
+        let side = std.num.parse_u64(sides[i]) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        if side < 16 || side > 8192 { return .None }
+        out[i] = side.to_u32()
+    }
+    .Some((out[0], out[1]))
+}
+
+// The chosen parts and the samples per pixel.
+priv fn parts_of(names: [str]) -> Option<(Parts, u32)> {
+    let parts = Parts {}
+    let samples: u32 = 1
+    for name in names {
+        if name == "no-fog" {
+            parts.shader = 2
+            parts.fog_passes = false
+        } else if name == "marched-fog" {
+            parts.shader = 3
+            parts.fog_passes = false
+        } else if name == "no-fire" {
+            parts.fire = 0
+        } else if name == "full-size-fire" {
+            parts.fire = 1
+        } else if name == "no-bloom" {
+            parts.bloom = false
+        } else if name == "2-samples" {
+            samples = 2
+        } else if name == "4-samples" {
+            samples = 4
+        } else {
+            return .None
+        }
+    }
+    .Some((parts, samples))
+}
+
+// Draw one fixed moment without a window into a binary PPM file.
+priv fn picture(output: str, width: u32, height: u32, samples: u32, parts: Parts) -> bool needs { gpu.Gpu, std.sys.Fs } fails { std.sys.IoError } {
+    defer gpu.Gpu.close()
+    let .Some(scene) = open(width, height, samples, false) else { return false }
+    let len = 3 * width.to_u64() * height.to_u64()
+    let rgb = Vec.filled<u8>(len, 0)
+    if !prepare(scene, parts, 2.0) || !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, len)) { return false }
+    let out = std.bytes.Bytes.with_capacity(len + 16)
+    out.push_str("P6\n$width $height\n255\n")
+    out.push_bytes(rgb)
+    std.sys.Fs.write(output, out.view_of().to_vec())?
+    true
+}
+
+priv fn show(smoke: bool) -> bool needs { gpu.Gpu, std.sys.Clock } {
+    defer gpu.Gpu.close()
+    let .Some(scene) = open(WIDTH, HEIGHT, 1, true) else { return false }
+    let none = std.bytes.Bytes.new()
+    let parts = Parts {}
+    let start = std.sys.Clock.now()
+    let frames: u64 = 0
+    while !smoke || frames < 3 {
+        if gpu.Gpu.poll() == 1 { return true }
+        let pressed = gpu.Gpu.pressed()
+        if pressed & gpu.KEY_1 != 0 {
+            parts.fog_passes = !parts.fog_passes
+            parts.shader = if parts.fog_passes { 0 } else { 2 }
+        }
+        if pressed & gpu.KEY_2 != 0 { parts.fire = if parts.fire == 1 { gpu.BLEND_HALF } else { 1 } }
+        if pressed & gpu.KEY_3 != 0 { parts.bloom = !parts.bloom }
+        let seconds = ((std.sys.Clock.now() - start) / 1_000_000).to_f32() / 1000.0
+        if !prepare(scene, parts, seconds) || !gpu.Gpu.frame(true, mut none.slice_mut(0, 0)) { return false }
+        frames += 1
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gpu.Gpu } {
+        let args = std.os.args()
+        let done = if args.is_empty() || (args.len() == 1 && args[0] == "--smoke") {
+            show(args.len() == 1)
+        } else if args.len() >= 2 && args[0] == "--offscreen" {
+            let sized: Option<(u32, u32)> = if args.len() > 2 { size(args[2]) } else { .None }
+            let names: u64 = if sized is .Some(_) { 3 } else { 2 }
+            let sides = sized ?? (WIDTH, HEIGHT)
+            let .Some(chosen) = parts_of(args[names..]) else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+            picture(args[1], sides.0, sides.1, chosen.1, chosen.0) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cannot write ${args[1]}")
+                    return 1
+                },
+            }
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
+        }
+        if done { return 0 }
+        std.sys.Stdio.eprintln("GPU call failed: ${gpu.error_text()}")
+        1
+    }
+}

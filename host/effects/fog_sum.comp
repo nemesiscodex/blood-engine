@@ -1,0 +1,24 @@
+#version 450
+// Sum the cells from the camera outward. Each result holds all fog up to the far side of its cell.
+#define INPUTS 1
+#include "bindings.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=INPUT(0)) uniform sampler3D cells;
+layout(set=1, binding=OUTPUT(0), rgba16f) uniform writeonly image3D sums;
+layout(set=2, binding=0) uniform Params { vec4 data[8]; };
+#include "fog.glsl"
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 size = imageSize(sums);
+    if (any(greaterThanEqual(at, size.xy))) return;
+    float slant = length(ray((vec2(at) + 0.5) / vec2(size.xy)));
+    vec4 sum = vec4(0, 0, 0, 1);
+    float from = 0.0;
+    for (int z = 0; z < size.z; ++z) {
+        float to = distance_at(float(z + 1) / float(size.z));
+        sum = behind(sum, texelFetch(cells, ivec3(at, z), 0), (to - from) * slant);
+        imageStore(sums, ivec3(at, z), sum);
+        from = to;
+    }
+}
