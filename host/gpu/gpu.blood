@@ -76,6 +76,50 @@ pub struct Caster {
     pub faces: u32 = 63
 }
 
+/// One indexed triangle list for Gpu.meshes. index_count must be a positive multiple of three.
+/// Each index counts from first_vertex and must be below vertex_count.
+/// joints is 0 for a rigid mesh, or 1 to 256 for a skinned one. Skins 0, 1, 2... belong to
+/// vertices 0, 1, 2..., so store the vertices of skinned meshes first.
+/// cull_back and premultiplied mean the same as in Span.
+@repr(C)
+@derive(Copy)
+pub struct Mesh {
+    pub first_index: u32, pub index_count: u32
+    pub first_vertex: u32, pub vertex_count: u32
+    pub joints: u32 = 0
+    pub cull_back: u32 = 0
+    pub premultiplied: u32 = 0
+}
+
+/// Four joints of one vertex, each below its mesh's joint count, and their weights in
+/// 1/65535 steps. The weights must sum to exactly 65535. Use skin to round fractions.
+@repr(C)
+@derive(Copy)
+pub struct Skin {
+    pub joints: [u8; 4]
+    pub weights: [u16; 4]
+}
+
+/// One placed copy of a mesh. transform holds three rows of four, row-major, and maps model
+/// to world. Its last column is the translation. Mirroring reverses the triangle winding.
+/// values reach the vertex shader unchanged. mesh is an index into the Gpu.meshes list.
+/// A skinned mesh reads its joints from first_joint on. Leave it 0 for a rigid mesh.
+@repr(C)
+pub struct Instance {
+    pub transform: [f32; 12]
+    pub values: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub mesh: u32
+    pub first_joint: u32 = 0
+}
+
+/// One instance and a nonempty mask of shadow atlas faces, with the same bits as Caster.
+@repr(C)
+@derive(Copy)
+pub struct InstanceCaster {
+    pub instance: u32
+    pub faces: u32 = 63
+}
+
 /// Overlay position in target pixels and normalized atlas coordinates, both
 /// from the top left. Straight RGBA multiplies the sampled color and opacity.
 @repr(C)
@@ -164,6 +208,36 @@ pub extern service Gpu {
     /// Copy ascending, disjoint ranges after upload on a surface with shadows.
     /// Empty clears all faces. Upload resets the list. Patch and rejection preserve it.
     fn casters(casters: [Caster]) -> bool = "gpu_casters"
+    /// Upload indexed meshes and reserve room for 1 to 2^20 instances and up to as many joints.
+    /// Vertices hold 16 floats each, as in upload. Pass [] and 0 for skins and joints without
+    /// skinned meshes. Replaces earlier meshes, instances, joints and their selections.
+    /// Requires a surface session. Loads instanced.vert for rigid and skinned.vert for skinned
+    /// meshes from beside the executable, plus shadow_instanced.vert and shadow_skinned.vert
+    /// with shadows. They share surface.frag and shadow.frag with uploaded vertices.
+    /// Checks every range, index, joint and weight sum. Rejection keeps the previous meshes.
+    fn meshes(meshes: [Mesh], vertices: [f32], indices: [u32], skins: [Skin], instances: u32, joints: u32) -> bool = "gpu_meshes"
+    /// Replace the instance list, show all of it and clear the instance casters.
+    /// Empty removes every instance. Reject a list above the reserved count, an unknown mesh
+    /// or joints outside the reserved range. Rejection changes nothing.
+    fn instances(values: [Instance]) -> bool = "gpu_instances"
+    /// Replace one or more instances from the zero-based first on, for example to move them.
+    /// Keep the list length, the other instances and both selections. Same checks as instances.
+    fn patch_instances(first: u32, values: [Instance]) -> bool = "gpu_patch_instances"
+    /// Replace one or more joint matrices from the zero-based first on. Each is 12 floats laid
+    /// out like Instance.transform and maps the bind pose to the posed model, that is
+    /// joint * inverse_bind. All start as identity. Reject a range beyond the reserved joints.
+    fn joints(first: u32, matrices: [f32]) -> bool = "gpu_joints"
+    /// Choose the instances that later main passes draw, in this order. Empty draws none.
+    /// Neighbors that share a mesh become one draw call. Reject unknown or repeated indices.
+    /// Instances before the first premultiplied one draw before the first premultiplied span.
+    /// That one and all after it draw after every span.
+    fn visible(instances: [u32]) -> bool = "gpu_visible"
+    /// Choose the instances that later shadow passes draw into each face, after the casters.
+    /// Independent of visible. Empty draws none. Requires shadows. Same checks as visible.
+    fn visible_casters(casters: [InstanceCaster]) -> bool = "gpu_visible_casters"
+    /// Copy the start of the last failure message as UTF-8 and return its byte count.
+    /// Read it right after a call returned false. Later calls can replace it. See error_text.
+    fn error(mut text: [u8]) -> u64 = "gpu_error"
     /// Copy one top-down RGBA8 atlas with linear filtering and edge clamping.
     /// Once per surface session, 1..4096 pixels per side, capacity in vertices
     /// (at least 3). Reject invalid sizes, missing overlay shaders or device failure.
@@ -179,7 +253,7 @@ pub extern service Gpu {
     /// Present to the window when available. Pass an empty slice to skip capture in a window.
     /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.
     /// Capture waits for the same resolved frame before window scaling, even when minimized.
-    /// Return false without an uploaded list, on wrong length or on device error.
+    /// Return false without an uploaded list or meshes, on wrong length or on device error.
     /// Cache pipelines on first use of each depth, blend and culling combination.
     /// Pipeline creation failure returns false and preserves the selection for retry.
     fn frame(depth: bool, mut rgb: [u8]) -> bool = "gpu_frame"

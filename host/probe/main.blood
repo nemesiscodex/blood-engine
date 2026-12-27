@@ -371,6 +371,19 @@ pub fn main() {
             }
             return
         }
+        if args.len() == 1 && args[0] == "--instances" {
+            for noCull in [false, true] {
+                equal_pixels(1, noCull)
+                equal_pixels(4, noCull)
+            }
+            selections()
+            return
+        }
+        if args.len() == 1 && args[0] == "--instance-shadows" {
+            instance_shadows(1)
+            instance_shadows(4)
+            return
+        }
         if args.len() == 2 && args[0] == "--blend" {
             assert args[1] == "direct" || args[1] == "post"
             let post: u32 = if args[1] == "post" { 1 } else { 0 }

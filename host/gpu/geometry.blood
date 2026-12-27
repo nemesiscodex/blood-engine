@@ -1,0 +1,73 @@
+namespace gpu
+
+/// The message of the last call that returned false, cut to 256 bytes. Read it right away.
+pub fn error_text() -> str needs { Gpu } {
+    let text = Vec.filled<u8>(256, 0)
+    let len = Gpu.error(mut text.items.slice_mut(0, 256))
+    std.text.from_utf8_slice(text[..len]) catch { std.Malformed { .. } => "unreadable GPU error" }
+}
+
+/// Vertices without duplicates, 16 floats each, and three indices per triangle.
+pub struct Indexed {
+    pub vertices: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+@derive(Copy, Eq)
+priv struct VertexBits { bits: [u32; 16] }
+
+impl std.Hash for VertexBits {
+    @overflow(wrap)
+    fn hash(v: VertexBits) -> u64 {
+        // FNV-1a over whole words, then fold the high bits into the low ones.
+        let h: u64 = 14_695_981_039_346_656_037
+        for i in 0..16 { h = (h ^ v.bits[i].to_u64()) * 1_099_511_628_211 }
+        h ^ (h >> 32)
+    }
+}
+
+/// Turn a triangle list for Gpu.upload into the vertices and indices of one Mesh.
+/// Merge vertices whose 16 floats have equal bits and keep the first of each in order.
+/// Fail with at = the list length unless it holds whole triangles of 48 floats.
+pub fn index_vertices(data: [f32]) -> Indexed fails { std.Malformed } {
+    if data.len() % 48 != 0 || data.len() / 16 > std.u32.MAX.to_u64() { fail std.Malformed { at: data.len() } }
+    let out = Indexed { vertices: [], indices: Vec.with_capacity<u32>(data.len() / 16) }
+    let seen = Map.new<VertexBits, u32>()
+    for v in 0..data.len() / 16 {
+        let key = VertexBits { bits: [0; 16] }
+        for i in 0..16 { key.bits[i] = data[16 * v + i].to_bits() }
+        if seen.lookup(key) is .Some(index) {
+            out.indices.push(index)
+            continue
+        }
+        let index = (out.vertices.len() / 16).to_u32()
+        seen.insert(key, index)
+        out.indices.push(index)
+        for i in 0..16 { out.vertices.push(data[16 * v + i]) }
+    }
+    out
+}
+
+/// Round four weights to a Skin that sums to 65535. The largest weight takes the rounding
+/// error. Scale the weights first when their sum is not 1. Fail with at = the weight that is
+/// negative, above 1 or not a number, or with at = 4 when the sum is off by more than 0.001.
+pub fn skin(joints: [u8; 4], weights: [f32; 4]) -> Skin fails { std.Malformed } {
+    let sum: f32 = 0.0
+    let largest: u64 = 0
+    for i in 0..4 {
+        if !(weights[i] >= 0.0 && weights[i] <= 1.0) { fail std.Malformed { at: i } }
+        sum += weights[i]
+        if weights[i] > weights[largest] { largest = i }
+    }
+    if !(sum >= 0.999 && sum <= 1.001) { fail std.Malformed { at: 4 } }
+    let out = Skin { joints, weights: [0, 0, 0, 0] }
+    let rest: u32 = 65535
+    for i in 0..4 {
+        if i == largest { continue }
+        let weight = (weights[i] * 65535.0 + 0.5).to_u32()
+        out.weights[i] = weight.to_u16()
+        rest -= weight
+    }
+    out.weights[largest] = rest.to_u16()
+    out
+}

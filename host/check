@@ -54,6 +54,24 @@ for vec4s in 8 9 16; do
     probe_shader shadow.frag "$out/shadow.frag"
     "$out/probe" --shadow "$vec4s"
 done
+# Instances must match the same scene drawn from one expanded list, byte for byte.
+out=target/instances
+mkdir -p "$out"
+cp target/probe "$out/probe"
+probe_shader surface.vert "$out/surface.vert"
+probe_shader surface.frag "$out/surface.frag"
+sh gpu/instance.sh gpu surface probe/placed.vert "$out"
+"$out/probe" --instances
+out=target/instance-shadows
+mkdir -p "$out"
+cp target/probe "$out/probe"
+probe_shader surface.vert "$out/surface.vert"
+probe_shader receiver.frag "$out/surface.frag"
+probe_shader shadow.vert "$out/shadow.vert"
+probe_shader shadow.frag "$out/shadow.frag"
+sh gpu/instance.sh gpu surface probe/placed.vert "$out"
+sh gpu/instance.sh gpu shadow probe/shadow_placed.vert "$out"
+"$out/probe" --instance-shadows
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

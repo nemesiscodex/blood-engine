@@ -1,0 +1,75 @@
+namespace gpu
+
+test "indexing merges equal vertices in first-use order and keeps the triangles" {
+    // Two triangles share an edge. The last vertex differs from the first in one float.
+    let data = Vec.filled<f32>(6 * 16, 0.5)
+    let ids: [f32; 6] = [0.0, 1.0, 2.0, 2.0, 1.0, 3.0]
+    for v in 0..6 { data[16 * v + 15] = ids[v] }
+    let mesh = index_vertices(data)?
+    assert mesh.vertices.len() == 4 * 16
+    let expected: [u32; 6] = [0, 1, 2, 2, 1, 3]
+    for i in 0..6 {
+        assert mesh.indices[i] == expected[i]
+        for k in 0..16 { assert mesh.vertices[16 * mesh.indices[i].to_u64() + k] == data[16 * i + k] }
+    }
+    // Zero and negative zero are different bits, so they stay apart.
+    data[31] = -0.0
+    assert index_vertices(data)?.vertices.len() == 5 * 16
+}
+
+test "indexing rejects partial triangles" {
+    assert index_vertices([])?.indices.is_empty()
+    let failed = false
+    let _ = index_vertices(Vec.filled<f32>(47, 0.0)) catch {
+        std.Malformed { at } => {
+            failed = at == 47
+            Indexed { vertices: [], indices: [] }
+        },
+    }
+    assert failed
+}
+
+test "skin weights sum to 65535 and the largest takes the rounding error" {
+    let third: f32 = 1.0 / 3.0
+    let cases: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0], [third, third, third, 0.0], [0.1, 0.2, 0.3, 0.4], [0.25, 0.25, 0.25, 0.2505],
+    ]
+    for weights in cases {
+        let s = skin([3, 2, 1, 0], weights)?
+        let sum: u32 = 0
+        for i in 0..4 { sum += s.weights[i].to_u32() }
+        assert sum == 65535 && s.joints[0] == 3
+    }
+    assert skin([0, 0, 0, 0], [0.0, 1.0, 0.0, 0.0])?.weights[1] == 65535
+}
+
+priv fn rejected_at(weights: [f32; 4]) -> u64 {
+    let _ = skin([0, 0, 0, 0], weights) catch { std.Malformed { at } => return at }
+    99
+}
+
+test "skin rejects weights outside 0 to 1 and sums other than 1" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    assert rejected_at([0.5, -0.5, 1.0, 0.0]) == 1
+    assert rejected_at([0.0, 0.0, 1.5, 0.0]) == 2
+    assert rejected_at([1.0, 0.0, 0.0, nan]) == 3
+    assert rejected_at([0.5, 0.25, 0.0, 0.0]) == 4
+    assert rejected_at([1.0, 0.0, 0.0, 0.0]) == 99
+}
+
+test "a closed session rejects every instance call and explains the last one" {
+    provide { Gpu } {
+        Gpu.close()
+        let mesh = Mesh { first_index: 0, index_count: 3, first_vertex: 0, vertex_count: 3 }
+        assert !Gpu.meshes([mesh], Vec.filled<f32>(48, 0.0), [0, 1, 2], [], 1, 0)
+        assert error_text() == "meshes require a surface session"
+        let transform: [f32; 12] = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]
+        assert !Gpu.instances([])
+        assert !Gpu.instances([Instance { transform, mesh: 0 }])
+        assert !Gpu.patch_instances(0, [Instance { transform, mesh: 0 }])
+        assert !Gpu.joints(0, transform)
+        assert !Gpu.visible([])
+        assert !Gpu.visible_casters([])
+        assert error_text() == "a selection requires a successful meshes call"
+    }
+}
