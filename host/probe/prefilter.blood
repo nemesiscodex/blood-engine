@@ -1,0 +1,109 @@
+namespace probe
+
+// All shaders are present here, so only the target values can cause a rejection.
+priv fn reject_prefilter(target: gpu.Target) needs { gpu.Gpu } {
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    let bad = target
+    bad.post = 0
+    assert !gpu.Gpu.surface(3, bad, false, size, white, size, white)
+    assert !gpu.Gpu.surface_no_cull(3, bad, false, size, white, size, white)
+    bad = target
+    let invalid: [u32; 2] = [2, std.u32.MAX]
+    for value in invalid {
+        bad.prefilter = value
+        assert !gpu.Gpu.surface(3, bad, false, size, white, size, white)
+    }
+}
+
+priv fn near(actual: u8, expected: f32) -> bool {
+    let difference = actual.to_f32() - expected
+    difference >= -1.0 && difference <= 1.0
+}
+
+// Check every column of composite.frag. The prefilter samples scene columns 0, 2, 4 and 6.
+// Column 0 holds left, column 2 holds edge and the others hold clear. Units are output bytes.
+priv fn prefilter_matches(rgb: [u8], channel: u64, left: f32, edge: f32, clear: f32) -> bool {
+    let one = (left + edge) / 2.0
+    let two = (one + clear) / 2.0
+    let expected: [f32; 6] = [left, (edge + clear) / 2.0, one, two, (one + two) / 2.0, left]
+    for y in 0..3 {
+        for x in 0..6 {
+            if !near(rgb[3 * (7 * y + x) + channel], expected[x]) { return false }
+        }
+    }
+    true
+}
+
+// Blue depends only on the prefilter's pixel positions, not on the scene.
+priv fn prefilter_grid(rgb: [u8], scale: f32) -> bool {
+    let expected: [f32; 21] = [
+        40.0,  64.0, 80.0, 96.0, 88.0,  40.0, scale,
+        72.0,  96.0, 80.0, 96.0, 88.0,  72.0, scale,
+       104.0, 128.0, 80.0, 96.0, 88.0, 104.0, scale,
+    ]
+    for i in 0..21 {
+        if !near(rgb[3 * i + 2], expected[i]) { return false }
+    }
+    true
+}
+
+priv fn prefilter_mips(samples: u32, noCull: bool, vec4s: u32) needs { gpu.Gpu } {
+    // Odd sides round up to 4x2. Each later level then averages whole texels.
+    let target = gpu.Target { width: 7, height: 3, r: 0.5, g: 0.0, b: 0.0, samples, post: 1, uniform_vec4s: vec4s, prefilter: 1 }
+    reject_prefilter(target)
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    if noCull {
+        assert gpu.Gpu.surface_no_cull(3, target, false, size, white, size, white)
+    } else {
+        assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    }
+    defer gpu.Gpu.close()
+
+    // Cover columns 0 and 1, and the center but not every sample of column 2.
+    // Reverse the winding for the two-sided session.
+    let right: f32 = 2.75 / 3.5 - 1.0
+    let y: f32 = if noCull { 4.0 } else { -4.0 }
+    let tri: [f32; 48] = [
+        right, y,    0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+        right, -y,   0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+        -6.0,  0.0,  0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+    ]
+    assert gpu.Gpu.upload(tri)
+    let last = 4 * vec4s.to_u64() - 1
+    let params = Vec.filled<f32>(last + 1, 0.0)
+    params[last - 3] = 5.0
+    let rgb = Vec.filled<u8>(63, 0)
+    let covered: f32 = 1.0
+    // Change the scene, then only the prefilter gain, and return to the first values.
+    // Every value stays above 1 through the last level: 8, 4 and 12 (times 16 per byte).
+    let reds: [f32; 4] = [8.0, 4.0, 4.0, 8.0]
+    let gains: [f32; 4] = [1.0, 1.0, 1.5, 1.0]
+    for i in 0..4 {
+        params[0] = reds[i]
+        params[1] = 8.0
+        params[last] = gains[i]
+        assert gpu.Gpu.params(params)
+        for depth in [false, true] {
+            assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 63))
+            let red = 16.0 * reds[i]
+            let green = 128.0 * gains[i]
+            if i == 0 && !depth && samples == 4 {
+                // Take the resolved coverage of column 2 from green, then hold it fixed.
+                covered = rgb[4].to_f32() / 64.0
+                assert covered > 0.1 && covered < 0.9
+            }
+            assert prefilter_matches(rgb, 0, red, red * covered + 8.0 * (1.0 - covered), 8.0)
+            assert prefilter_matches(rgb, 1, green, green * covered, 0.0)
+            assert prefilter_grid(rgb, 80.0)
+            assert near(rgb[18], red) && near(rgb[19], 128.0)
+        }
+    }
+    // An empty scene must refresh every level to the clear color.
+    assert gpu.Gpu.spans([])
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 63))
+    assert prefilter_matches(rgb, 0, 8.0, 8.0, 8.0)
+    assert prefilter_matches(rgb, 1, 0.0, 0.0, 0.0)
+    assert prefilter_grid(rgb, 80.0)
+}

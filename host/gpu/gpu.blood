@@ -17,7 +17,7 @@ pub struct Vertex {
 ///
 /// With post, the surface fragment shader writes two RGBA16_FLOAT outputs at locations
 /// 0 and 1. They clear to the target color with alpha 1 and to all zeros. Both resolve
-/// to one sample. A second pass then draws three vertices into the RGBA8 frame used by
+/// to one sample. The final pass draws three vertices into the RGBA8 frame used by
 /// capture and presentation. It loads post.vert and post.frag beside the executable,
 /// with the same extensions and entry points as the surface shaders. The vertex shader
 /// uses only the vertex index. The fragment shader reads outputs 0 and 1 from sampler
@@ -35,6 +35,12 @@ pub struct Target {
     /// Solid sessions accept only the default. Declare the same array length in every shader
     /// that reads the block. The shadow face index follows the last configured float4.
     pub uniform_vec4s: u32 = 8
+    /// Default 0 skips the prefilter. Accept 1 only with post = 1 and reject other values.
+    /// Before post, run post.vert and prefilter.frag with the same two resolved inputs
+    /// and Gpu.params. Write RGBA16_FLOAT at location 0, half each dimension rounded up.
+    /// post.frag reads this image and its mip levels down to 1x1 at sampler slot 2
+    /// (trilinear, clamp to edge).
+    pub prefilter: u32 = 0
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.
@@ -144,7 +150,7 @@ pub extern service Gpu {
     /// Requires an atlas. Empty clears the list. Invalid counts leave it unchanged.
     fn overlay(vertices: [OverlayVertex]) -> bool = "gpu_overlay"
     /// Copy Target.uniform_vec4s float4 values to uniform slot 0 of both surface stages and
-    /// the optional shadow vertex and post fragment stages for every frame.
+    /// the optional shadow vertex, prefilter fragment and post fragment stages for every frame.
     /// Initially zero. Pass exactly 4 * uniform_vec4s floats (32 by default).
     /// Reject other sessions or lengths without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"

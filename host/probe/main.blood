@@ -324,6 +324,14 @@ pub fn main() {
             }
             return
         }
+        if args.len() == 2 && args[0] == "--prefilter" {
+            let vec4s = block_size(args[1])
+            for noCull in [false, true] {
+                prefilter_mips(1, noCull, vec4s)
+                prefilter_mips(4, noCull, vec4s)
+            }
+            return
+        }
         assert args.is_empty()
         overlay_pixels(1, 0, 8)
         overlay_pixels(4, 0, 8)

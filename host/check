@@ -29,6 +29,17 @@ for vec4s in 8 9 16; do
     probe_shader post.vert "$out/post.vert"
     probe_shader post.frag "$out/post.frag" "$vec4s"
     "$out/probe" --post "$vec4s"
+    # The composite reads a third sampler, the half-size prefilter and its mip levels.
+    # The post run above has no prefilter shader, so the default must not load one.
+    out=target/prefilter$vec4s
+    mkdir -p "$out"
+    cp target/probe "$out/probe"
+    probe_shader surface.vert "$out/surface.vert" "$vec4s"
+    probe_shader hdr.frag "$out/surface.frag" "$vec4s"
+    probe_shader post.vert "$out/post.vert"
+    probe_shader prefilter.frag "$out/prefilter.frag" "$vec4s"
+    probe_shader composite.frag "$out/post.frag" "$vec4s"
+    "$out/probe" --prefilter "$vec4s"
     # The shadow receiver reads a third sampler, the six-face atlas.
     out=target/shadow$vec4s
     mkdir -p "$out"

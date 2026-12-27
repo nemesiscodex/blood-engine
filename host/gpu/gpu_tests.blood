@@ -112,6 +112,28 @@ test "post defaults off and only surface sessions accept mode one" {
     }
 }
 
+test "prefilter defaults off and requires post mode one" {
+    provide { Gpu } {
+        let target = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        assert target.prefilter == 0
+        target.prefilter = 1
+        let p = Vertex { x: 0.0, y: 0.0, z: 0.0, r: 1.0, g: 0.0, b: 0.0 }
+        assert !Gpu.open([p, p, p], target, false)
+        assert !Gpu.reserve(3, target, false)
+        let size = ImageSize { width: 1, height: 1 }
+        let pixels = Vec.filled<u8>(8, 255)
+        assert !Gpu.surface(3, target, false, size, pixels, size, pixels)
+        assert !Gpu.surface_no_cull(3, target, false, size, pixels, size, pixels)
+        target.post = 1
+        let invalid: [u32; 2] = [2, std.u32.MAX]
+        for mode in invalid {
+            target.prefilter = mode
+            assert !Gpu.surface(3, target, false, size, pixels, size, pixels)
+            assert !Gpu.surface_no_cull(3, target, false, size, pixels, size, pixels)
+        }
+    }
+}
+
 test "uniform blocks default to 8 float4 values and only surfaces accept up to 16" {
     provide { Gpu } {
         let target = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }

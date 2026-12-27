@@ -217,7 +217,7 @@ The shader decides what each value means. Supply trusted shaders beside the
 executable. On Linux compile `surface.vert.spv` and `surface.frag.spv` with
 entry point `main`. On macOS translate to `surface.vert.metal` and
 `surface.frag.metal` with entry point `main0`. Pass `--msl-decoration-binding`
-to SPIRV-Cross for both surface and post shaders. Otherwise reading texture 1
+to SPIRV-Cross for surface, prefilter and post shaders. Otherwise reading texture 1
 first can assign it to Metal slot 0. See [check](check) for commands.
 
 ## Size the uniform block
@@ -298,6 +298,28 @@ Solid sessions accept only the default.
 Compile the post shaders beside the executable with the same suffixes and
 entry points as the surface shaders. Run `./host/check` from the repository
 root to build and run the [three-row pixel test](probe/post.blood).
+
+### Sample a half-resolution HDR pyramid
+
+Set `prefilter: 1` together with `post: 1` on either surface session. Opening
+fails for other nonzero values or without post. The default `prefilter: 0`
+loads no extra shader and adds no GPU resources or passes.
+
+Supply [prefilter.frag](probe/prefilter.frag) beside the post shaders. It runs
+with `post.vert` after MSAA resolve and reads the same two nearest, clamped
+inputs and `Gpu.params` as the final pass. Write one RGBA16_FLOAT output at
+location 0. Each side is half the target size, rounded up. The host builds
+mip levels down to 1×1 each frame. A 7×3 target gives 4×2, 2×1 and 1×1.
+
+In `post.frag`, keep bindings 0 and 1 and read the pyramid with a `sampler2D`
+at set 2, binding 2. Sampling clamps to the edges and interpolates linearly
+within and between levels. See [the probe's post shader](probe/composite.frag)
+for explicit level selection with `textureLod`.
+
+The session reuses one texture, sampler and pipeline. At 1920×1080 the mip
+chain takes about 5.3 MiB before driver padding. Each frame adds one
+half-resolution draw and mip generation. Run `./host/check` to verify the
+[pixel values](probe/prefilter.blood) with 1 and 4 samples per pixel.
 
 ## Draw a 2D overlay
 
