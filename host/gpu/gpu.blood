@@ -96,6 +96,13 @@ pub struct Target {
     /// levels to match, except on Metal, where SDL ignores that. Loads cover.vert, easu.frag and
     /// rcas.frag from beside the executable. At scale 1 it does and loads nothing.
     pub upscale: u8 = UPSCALE_NONE
+    /// 1 sends patch, overlay, instance and joint data together in one copy pass of the next frame,
+    /// instead of one submission per patch and overlay call. With post, a frame that is not
+    /// captured then draws post and overlay straight into the window's image, when the window has
+    /// width by height pixels. Otherwise, and by default (0), the finished frame is copied there.
+    /// The pixels are the same. patch and overlay copy your data at once and return, so a device
+    /// error can surface in frame instead. Reject other values, and 1 on solid sessions.
+    pub fewer_copies: u8 = 0
     /// Side length of the scene as a fraction of width and height, 0.5 to 1. Below 1 it needs post.
     /// The main pass, its depth, both outputs and the prefilter's input take scene_size pixels.
     /// Post, overlay, capture and window keep width and height. Default 1.
@@ -337,6 +344,7 @@ pub extern service Gpu {
     /// vertex, as in upload. The zero-based first vertex must be a multiple of three.
     /// Data must hold one or more whole triangles and end within the uploaded list.
     /// Keep the uploaded length, all other vertices and the selected spans.
+    /// With Target.fewer_copies the new vertices travel with the next frame.
     /// Reject other sessions, a missing upload, invalid ranges and device errors.
     /// Rejection preserves the uploaded vertices.
     fn patch(first: u32, data: [f32]) -> bool = "gpu_patch"

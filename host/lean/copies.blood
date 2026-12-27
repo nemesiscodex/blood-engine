@@ -1,0 +1,118 @@
+namespace lean
+
+priv fn bar(left: f32, right: f32, green: f32) -> Vec<gpu.OverlayVertex> {
+    let corners: [[f32; 2]; 6] = [[left, 0.0], [right, 0.0], [left, 8.0], [left, 8.0], [right, 0.0], [right, 8.0]]
+    [gpu.OverlayVertex { x: at[0], y: at[1], u: 0.5, v: 0.5, r: 1.0, g: green, b: 0.0, a: 0.5 } for at in corners]
+}
+
+priv fn full_cover(z: f32, red: f32) -> Vec<f32> {
+    let data: Vec<f32> = []
+    let color: [f32; 4] = [red, 0.2, 0.4, 1.0]
+    cover(mut data, z, color, color)
+    data
+}
+
+// The same calls with and without fewer_copies. Returns every captured frame.
+priv fn copy_script(fewer_copies: u8, post: u32) -> Vec<Vec<u8>> needs { gpu.Gpu } {
+    let target = gpu.Target { width: 16, height: 8, r: 0.0, g: 0.0, b: 0.0, post, fewer_copies }
+    assert open(9, target, false)
+    defer gpu.Gpu.close()
+    let params = Vec.filled<f32>(32, 0.0)
+    params[2] = 1.0
+    assert gpu.Gpu.params(params)
+    assert gpu.Gpu.atlas(gpu.ImageSize { width: 1, height: 1 }, [255, 255, 255, 255], 12)
+    let list: Vec<f32> = []
+    scatter(mut list, 3, 21, 1.0)
+    assert gpu.Gpu.upload(list)
+    let mesh = gpu.Mesh { first_index: 0, index_count: 3, first_vertex: 0, vertex_count: 3 }
+    let triangle: Vec<f32> = []
+    scatter(mut triangle, 1, 99, 0.5)
+    assert gpu.Gpu.meshes([mesh], triangle, [0, 1, 2], [], 2, 0)
+    assert gpu.Gpu.instances([moved(0.0, 0.0, 1.0, 0, 0.1), moved(0.5, 0.2, 1.0, 0, 0.3)])
+
+    let seen: Vec<Vec<u8>> = [capture(target)]
+    // A later patch wins where two overlap, and the vertices around both stay.
+    let patches: Vec<f32> = []
+    scatter(mut patches, 2, 7, 1.0)
+    assert gpu.Gpu.patch(0, patches)
+    assert gpu.Gpu.patch(3, full_cover(0.9, 0.7))
+    assert gpu.Gpu.patch(0, patches[48..])
+    assert gpu.Gpu.patch_instances(1, [moved(-0.5, 0.1, 1.2, 0, 0.2)])
+    assert gpu.Gpu.overlay(bar(0.0, 3.0, 1.0))
+    assert gpu.Gpu.overlay(bar(4.0, 9.0, 0.0))
+    seen.push(capture(target))
+    assert !gpu.Gpu.patch(9, patches[..48]) && !gpu.Gpu.patch(1, patches[..48])
+    assert !gpu.Gpu.overlay(Vec.filled<gpu.OverlayVertex>(15, gpu.OverlayVertex { x: 0.0, y: 0.0, u: 0.0, v: 0.0 }))
+    seen.push(capture(target))
+
+    // A frame that fails for another reason must not lose what waits.
+    assert gpu.Gpu.patch(6, full_cover(0.05, 0.3)) && gpu.Gpu.overlay(bar(1.0, 2.0, 0.5))
+    assert gpu.Gpu.shade(9)
+    let rgb = Vec.filled<u8>(3 * 16 * 8, 0)
+    assert !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3 * 16 * 8))
+    assert gpu.Gpu.shade(0)
+    seen.push(capture(target))
+
+    // More patches than the list has room for, with no frame between them.
+    for i in 0u32..40 {
+        let shade = i.to_f32() / 40.0
+        assert gpu.Gpu.patch(3 * (i % 3), full_cover(0.8 - shade / 2.0, shade))
+    }
+    assert gpu.Gpu.overlay([])
+    seen.push(capture(target))
+    // An upload replaces the list together with the patches that waited for it.
+    assert gpu.Gpu.patch(0, full_cover(0.01, 1.0))
+    assert gpu.Gpu.upload(list)
+    seen.push(capture(target))
+    seen
+}
+
+priv fn check_copies(post: u32) needs { gpu.Gpu } {
+    let before = copy_script(0, post)
+    let after = copy_script(1, post)
+    assert before.len() == 6 && after.len() == 6
+    for i in 0..6 { assert std.bytes.eq(before[i], after[i]) }
+    assert std.bytes.eq(before[1], before[2])
+    for pair in [[0u64, 1], [2, 3], [3, 4], [4, 5]] { assert !std.bytes.eq(before[pair[0]], before[pair[1]]) }
+    assert std.bytes.eq(before[0], before[5])
+}
+
+// Ten frames for the window, each with two patches, an overlay and an instance. The last frame
+// becomes the loading picture, also when only the window ever held it.
+priv fn window_frames(fewer_copies: u8) needs { gpu.Gpu } {
+    let target = gpu.Target {
+        width: 160, height: 90, r: 0.0, g: 0.0, b: 0.0, post: 1, fewer_copies, scale: 0.5, upscale: gpu.UPSCALE_SHARP,
+    }
+    assert open(9, target, true)
+    defer gpu.Gpu.close()
+    let params = Vec.filled<f32>(32, 0.0)
+    let numbers: [f32; 6] = [0.0, 1.0, 0.0, 0.0, 160.0, 90.0]
+    for i in 0..6 { params[i] = numbers[i] }
+    assert gpu.Gpu.params(params)
+    assert gpu.Gpu.atlas(gpu.ImageSize { width: 1, height: 1 }, [255, 255, 255, 255], 12)
+    let list: Vec<f32> = []
+    scatter(mut list, 3, 21, 1.0)
+    assert gpu.Gpu.upload(list)
+    let mesh = gpu.Mesh { first_index: 0, index_count: 3, first_vertex: 0, vertex_count: 3 }
+    assert gpu.Gpu.meshes([mesh], list[..48], [0, 1, 2], [], 1, 0)
+    assert gpu.Gpu.instances([moved(0.0, 0.0, 1.0, 0, 0.1)])
+    let none = std.bytes.Bytes.new()
+    let captured = capture(target)
+    for i in 0u32..10 {
+        assert gpu.Gpu.poll_input() == 0
+        let shade = i.to_f32() / 10.0
+        assert gpu.Gpu.patch(0, full_cover(0.8, shade)) && gpu.Gpu.patch(6, list[..48])
+        assert gpu.Gpu.overlay(bar(10.0 * i.to_f32(), 10.0 * i.to_f32() + 7.0, shade))
+        assert gpu.Gpu.patch_instances(0, [moved(shade, 0.0, 1.0, 0, 0.1)])
+        if i == 9 { captured = capture(target) }
+        assert gpu.Gpu.frame(true, mut none.slice_mut(0, 0))
+    }
+    // Changes after the last frame do not reach the picture of it.
+    params[1] = 0.0
+    assert gpu.Gpu.params(params) && gpu.Gpu.overlay(bar(0.0, 160.0, 1.0)) && gpu.Gpu.patch(0, full_cover(0.01, 1.0))
+    assert gpu.Gpu.unload()
+    let size = 3 * 160 * 90
+    let picture = Vec.filled<u8>(size, 0)
+    assert gpu.Gpu.loading_frame(mut picture.items.slice_mut(0, size))
+    assert std.bytes.eq(picture, captured)
+}

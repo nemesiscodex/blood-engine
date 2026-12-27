@@ -76,4 +76,36 @@ for mode in scale scale-prefilter; do
     if [ "$mode" = scale-prefilter ]; then compile scaled_prefilter.frag "$out/prefilter.frag"; fi
     "$out/lean" "--$mode"
 done
+for mode in copies copies-post; do
+    directory "$mode"
+    define=-DDIRECT
+    if [ "$mode" = copies-post ]; then
+        define=-DPOST
+        post
+    fi
+    sh gpu/shaders.sh gpu "$out" overlay
+    compile flat.vert "$out/surface.vert"
+    compile flat.frag "$out/surface.frag" "$define"
+    sh gpu/instance.sh gpu surface lean/flat.vert "$out" -DPLACED
+    # One frame asks for a shader that does not exist.
+    "$out/lean" "--$mode" 2>"$out/refused.log"
+done
+# Ten frames for a window. Linux counts the copies in SDL's offscreen driver, without a desktop.
+directory window
+sh gpu/shaders.sh gpu "$out" upscale
+sh gpu/shaders.sh gpu "$out" overlay
+compile flat.vert "$out/surface.vert"
+compile flat.frag "$out/surface.frag" -DPOST
+compile ../probe/post.vert "$out/post.vert"
+compile scaled.frag "$out/post.frag"
+sh gpu/instance.sh gpu surface lean/flat.vert "$out" -DPLACED
+if [ "$(uname -s)" = Linux ]; then
+    clang -shared -fPIC lean/count_calls.c -o "$out/count_calls.so"
+    for mode in window window-fewer; do
+        SDL_VIDEO_DRIVER=offscreen LD_PRELOAD=$out/count_calls.so "$out/lean" "--$mode" >"$out/$mode.txt"
+    done
+    # Captures and the loading picture need four blits. Ten more would copy each frame to the window.
+    grep -qx 'blits 14, copy passes 52, submissions 49' "$out/window.txt"
+    grep -qx 'blits 4, copy passes 20, submissions 18' "$out/window-fewer.txt"
+fi
 echo "Lean frame options passed."

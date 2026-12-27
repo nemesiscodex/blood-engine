@@ -61,7 +61,7 @@ bool instances_select(Instances *s, const Uint32 *visible, size_t count);
 bool instances_cast(Instances *s, const InstanceCaster *casters, size_t count);
 
 // Per frame: stage before acquiring a command buffer, copy before the first pass that draws,
-// and mark submitted only on success so that a failed frame can retry its uploads.
+// beginning *pass if it is still NULL and there is something to copy, and mark submitted only on success so that a failed frame can retry its uploads.
 bool instances_stage(Instances *s, SDL_GPUDevice *device);
-void instances_copy(const Instances *s, SDL_GPUCommandBuffer *cmd);
+void instances_copy(const Instances *s, SDL_GPUCommandBuffer *cmd, SDL_GPUCopyPass **pass);
 void instances_submitted(Instances *s);

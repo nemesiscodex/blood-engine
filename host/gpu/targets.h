@@ -8,7 +8,7 @@ typedef struct {
     Uint32 width, height;
     float r, g, b;
     Uint32 samples, post, shadow_size, uniform_vec4s, prefilter;
-    Uint8 scene_format, second_format, prepass, shadow_format, upscale;
+    Uint8 scene_format, second_format, prepass, shadow_format, upscale, fewer_copies;
     float scale, sharpness;
 } Target;
 

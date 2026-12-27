@@ -313,7 +313,7 @@ Patches apply in call order to later frames. Frames already submitted keep the
 old vertices. A patch copies only its own bytes and does not wait for the GPU.
 Its staging storage is created by the first patch, reused, and grown for larger
 ones. Each call submits one GPU copy, so combine neighboring triangles into one
-patch. Use `upload` to change the length or most of the list.
+patch, or [send them all with the frame](#copy-less). Use `upload` to change the length or most of the list.
 
 Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same float4 uniforms at binding 0, set 1 for vertex and
@@ -763,6 +763,7 @@ the same pixels as before.
 | `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
 | `prepass` | Shading of hidden surfaces | Desktop GPUs with costly shaders. Measure first |
 | `scale`, `upscale` | Scene pixels, at some loss of detail | Every GPU, for costly shaders |
+| `fewer_copies` | One submission per patch and a full copy of the frame to the window | Every GPU |
 | `shadow_format`, `keep_faces` | Three quarters of the shadow memory, redrawn faces | Every GPU |
 
 `./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
@@ -940,6 +941,21 @@ reads earlier frames. It needs three things that have a place already: the secon
 motion (`TARGET_RG16F`), a sub-pixel shift per frame, which is a value in `Gpu.params` that the
 surface vertex shaders add to `gl_Position.xy`, and a history image at the target size next to
 the two images that `UPSCALE_SHARP` uses. The host has no history image yet.
+
+### Copy less
+
+`fewer_copies: 1` changes when data moves, not what you see.
+
+- **One copy pass per frame.** `patch` and `overlay` keep your data on the CPU until the next
+  `frame`, which sends it together with instances and joints. Without the option each of those
+  calls is a GPU submission of its own. Patches still apply in call order, a failed frame keeps
+  them for the next one, and `upload` still replaces the list at once and drops them.
+- **No copy to the window.** With `post`, a frame that nobody captures draws post and overlay into
+  the window's image directly. This needs a window of exactly `width` x `height` pixels, for
+  example fullscreen at the display's size. Other sizes, captures and sessions without `post`
+  copy the finished frame as before.
+- `patch` and `overlay` still check their input at once. Only a device error can surface later,
+  in `frame`.
 
 ## Draw a 2D overlay
 
