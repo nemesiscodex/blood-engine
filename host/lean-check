@@ -1,0 +1,28 @@
+#!/bin/sh
+# Check the options that save memory traffic and hidden work, by reading back pixels.
+set -eu
+cd "$(dirname "$0")"
+blood build lean.main --release -o target/lean
+# Compile lean/SOURCE as DIRECTORY/NAME. Further arguments go to glslc.
+compile() {
+    source=$1
+    name=$2
+    shift 2
+    glslc "$@" "lean/$source" -o "$name.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$name.spv" --msl --msl-decoration-binding --output "$name.metal"
+    fi
+}
+# Every directory holds the shaders of one kind of session beside its own copy of the program.
+directory() {
+    out=target/lean-$1
+    mkdir -p "$out"
+    cp target/lean "$out/lean"
+}
+directory formats
+compile flat.vert "$out/surface.vert"
+compile flat.frag "$out/surface.frag"
+compile ../probe/post.vert "$out/post.vert"
+compile show.frag "$out/post.frag"
+"$out/lean" --formats
+echo "Lean frame options passed."

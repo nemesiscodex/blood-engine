@@ -233,9 +233,9 @@ from SDL's queue. On Linux, `./host/check` runs it without a desktop.
 
 ## Smooth edges
 
-Set `samples: 4` in `gpu.Target` for four coverage samples per pixel. The
-host resolves the result before presentation or RGB readback. The default
-is 1. Opening a session fails for other counts or if the requested count
+Set `samples: 4` in `gpu.Target` for four coverage samples per pixel, or 2 for
+half the memory and rougher edges. The host resolves the result before
+presentation or RGB readback. The default is 1. Opening a session fails for other counts or if the requested count
 is unavailable for color or depth. The probe checks partial edge coverage
 and full color inside a triangle.
 
@@ -751,6 +751,47 @@ The session reuses one texture, sampler and pipeline. At 1920×1080 the mip
 chain takes about 5.3 MiB before driver padding. Each frame adds one
 half-resolution draw and mip generation. Run `./host/check` to verify the
 [pixel values](probe/prefilter.blood) with 1 and 4 samples per pixel.
+
+## Draw with less memory traffic and hidden work
+
+These options of `gpu.Target` are all off by default. Leave them out and a session draws
+the same pixels as before.
+
+| Option | What it saves | Worth it on |
+| --- | --- | --- |
+| `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
+
+`./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
+
+### Choose smaller targets
+
+A session with `post` draws into two outputs and depth. With the defaults and four samples
+that is 80 bytes per pixel, or 295 MB at 2560 x 1440. This takes 48 bytes, or 177 MB:
+
+```blood
+let target = gpu.Target {
+    width: 2560, height: 1440, r: 0.0, g: 0.0, b: 0.0, post: 1, samples: 4,
+    scene_format: gpu.TARGET_RG11B10F, second_format: gpu.TARGET_RGBA8,
+}
+```
+
+| `samples` | Defaults | RG11B10F and a 4-byte second output |
+| --- | --- | --- |
+| 1 | 20 bytes | 12 bytes |
+| 2 | 40 bytes | 24 bytes |
+| 4 | 80 bytes | 48 bytes |
+
+With 2 or 4 samples, the two resolved images that post reads add 16 bytes per pixel with the
+defaults and 8 with the small formats.
+
+- `TARGET_RG11B10F` keeps values above 1 up to about 65,000, but no alpha and nothing below 0.
+  It holds about 64 steps per doubling of brightness in red and green and 32 in blue. Dither in
+  post if a dark gradient shows bands.
+- `second_format` can be `TARGET_RGBA8` for four values from 0 to 1, or `TARGET_RG16F` for two
+  floats such as motion. `TARGET_RG16F` reads blue 0 and alpha 1.
+- No shader changes. Post reads both outputs at the same bindings.
+- The host always resolves inside the render pass and discards the samples. A tile GPU
+  therefore never writes them out. SDL has no memoryless textures, so they still take memory there.
 
 ## Draw a 2D overlay
 

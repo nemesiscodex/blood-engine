@@ -1,0 +1,124 @@
+namespace lean
+
+// One vertex of 16 floats: clip position, color, a second value and padding.
+priv fn corner(mut data: Vec<f32>, x: f32, y: f32, z: f32, color: [f32; 4], other: [f32; 4]) {
+    let vertex: [f32; 16] = [
+        x, y, z, 1.0, color[0], color[1], color[2], color[3],
+        other[0], other[1], other[2], other[3], 0.0, 0.0, 0.0, 0.0,
+    ]
+    for value in vertex { data.push(value) }
+}
+
+// A triangle over the whole target.
+priv fn cover(mut data: Vec<f32>, z: f32, color: [f32; 4], other: [f32; 4]) {
+    corner(mut data, -1.0, -1.0, z, color, other)
+    corner(mut data, 3.0, -1.0, z, color, other)
+    corner(mut data, -1.0, 3.0, z, color, other)
+}
+
+// Open a surface session with two unused 1x1 texture arrays.
+priv fn open(capacity: u64, target: gpu.Target, window: bool) -> bool needs { gpu.Gpu } {
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    gpu.Gpu.surface(capacity, target, window, size, white, size, white)
+}
+
+priv fn capture(target: gpu.Target) -> Vec<u8> needs { gpu.Gpu } {
+    let size = 3 * target.width.to_u64() * target.height.to_u64()
+    let rgb = Vec.filled<u8>(size, 0)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, size))
+    rgb
+}
+
+priv fn near(got: u8, want: u64) -> bool { got.to_u64() <= want + 1 && want <= got.to_u64() + 1 }
+
+// Show (value - offset) * gain of one output's RGB, or of its alpha, for a 1x1 target.
+priv fn shows(target: gpu.Target, output: f32, offset: f32, gain: f32, alpha: bool, want: [u64; 3]) -> bool needs { gpu.Gpu } {
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = output
+    params[1] = offset
+    params[2] = gain
+    params[3] = if alpha { 1.0 } else { 0.0 }
+    assert gpu.Gpu.params(params)
+    let rgb = capture(target)
+    near(rgb[0], want[0]) && near(rgb[1], want[1]) && near(rgb[2], want[2])
+}
+
+// Tell the formats apart by what each one loses: range, sign, precision and channels.
+priv fn stored_values(scene_format: u32, second_format: u32, samples: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, samples, post: 1, scene_format, second_format }
+    assert open(3, target, false)
+    defer gpu.Gpu.close()
+    let data: Vec<f32> = []
+    // 1 + 1/256 needs 8 bits of mantissa.
+    cover(mut data, 0.5, [1.00390625, 6.0, -0.5, 0.4], [1.00390625, -0.5, 0.6, 0.4])
+    assert gpu.Gpu.upload(data)
+
+    let small = scene_format == gpu.TARGET_RG11B10F
+    assert shows(target, 0.0, 1.0, 64.0, false, [if small { 0 } else { 64 }, 255, 0])
+    assert shows(target, 0.0, -1.0, 0.1, false, [51, 178, if small { 26 } else { 13 }])
+    assert shows(target, 0.0, 0.0, 1.0, true, if small { [255, 255, 255] } else { [102, 102, 102] })
+
+    let bytes = second_format == gpu.TARGET_RGBA8
+    let pair = second_format == gpu.TARGET_RG16F
+    assert shows(target, 1.0, 1.0, 64.0, false, [if bytes { 0 } else { 64 }, 0, 0])
+    assert shows(target, 1.0, -1.0, 0.4, false, [204, if bytes { 102 } else { 51 }, if pair { 102 } else { 163 }])
+    assert shows(target, 1.0, 0.0, 1.0, true, if pair { [255, 255, 255] } else { [102, 102, 102] })
+}
+
+// A slanted white edge takes the values of whole samples only.
+priv fn edge_samples(samples: u32, post: u32) needs { gpu.Gpu } {
+    let formats = post * gpu.TARGET_RG11B10F
+    let target = gpu.Target { width: 32, height: 32, r: 0.0, g: 0.0, b: 0.0, samples, post, scene_format: formats }
+    assert open(3, target, false)
+    defer gpu.Gpu.close()
+    let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let data: Vec<f32> = []
+    corner(mut data, -0.93, -0.81, 0.5, white, white)
+    corner(mut data, 0.97, -0.33, 0.5, white, white)
+    corner(mut data, -0.21, 0.95, 0.5, white, white)
+    assert gpu.Gpu.upload(data)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[2] = 1.0
+    assert gpu.Gpu.params(params)
+
+    let rgb = capture(target)
+    let steps = samples.to_u64()
+    let seen = Vec.filled<u64>(steps + 1, 0)
+    for i in 0u64..32 * 32 {
+        let nearest = (rgb[3 * i].to_u64() * steps + 127) / 255
+        assert near(rgb[3 * i], 255 * nearest / steps)
+        seen[nearest] += 1
+    }
+    for count in seen { assert count > 0 }
+}
+
+priv fn refuse(target: gpu.Target, reason: str) needs { gpu.Gpu } {
+    assert !open(3, target, false)
+    assert gpu.error_text().contains(reason)
+}
+
+priv fn check_formats() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, post: 1 }
+    let bad = target
+    bad.scene_format = gpu.TARGET_RGBA8
+    refuse(bad, "scene_format cannot be RGBA8")
+    bad.scene_format = 4
+    refuse(bad, "scene_format 4 is unknown")
+    bad = target
+    bad.second_format = gpu.TARGET_RG11B10F
+    refuse(bad, "second_format cannot be RG11B10F")
+    bad = target
+    bad.samples = 3
+    refuse(bad, "samples must be 1, 2 or 4")
+
+    let scenes: [u32; 2] = [gpu.TARGET_RGBA16F, gpu.TARGET_RG11B10F]
+    let seconds: [u32; 3] = [gpu.TARGET_RGBA16F, gpu.TARGET_RGBA8, gpu.TARGET_RG16F]
+    let counts: [u32; 3] = [1, 2, 4]
+    for samples in counts {
+        for scene in scenes {
+            for second in seconds { stored_values(scene, second, samples) }
+        }
+        edge_samples(samples, 1)
+    }
+}

@@ -9,14 +9,24 @@ pub struct Vertex {
     pub r: f32, pub g: f32, pub b: f32
 }
 
+/// Red, green, blue and alpha as 16-bit floats. Eight bytes per sample.
+pub const TARGET_RGBA16F: u32 = 0
+/// Red and green as 11-bit and blue as 10-bit floats. Four bytes per sample. No alpha (reads 1)
+/// and no sign: negative values become 0. Red and green keep 6 bits of mantissa, blue 5.
+pub const TARGET_RG11B10F: u32 = 1
+/// Four values from 0 to 1 in steps of 1/255, clamped. Four bytes per sample.
+pub const TARGET_RGBA8: u32 = 2
+/// Red and green as 16-bit floats. Four bytes per sample. Blue reads 0 and alpha 1.
+pub const TARGET_RG16F: u32 = 3
+
 /// Pixel dimensions, clear color in [0, 1] and samples per pixel.
-/// Sessions accept 1 (default) or 4 (MSAA) and reject unsupported counts.
+/// Sessions accept 1 (default), 2 or 4 (MSAA) and reject unsupported counts.
 /// Surface sessions require D32_FLOAT depth. Solid sessions require D16_UNORM.
 /// Set post to 1 on either surface session to add a fullscreen pass. Default 0 draws
 /// directly. Reject other values, and any nonzero value on open or reserve.
 ///
-/// With post, the surface fragment shader writes two RGBA16_FLOAT outputs at locations
-/// 0 and 1. They clear to the target color with alpha 1 and to all zeros. Both resolve
+/// With post, the surface fragment shader writes two outputs at locations 0 and 1, both
+/// RGBA16_FLOAT unless scene_format and second_format say otherwise. They clear to the target color with alpha 1 and to all zeros. Both resolve
 /// to one sample. The final pass draws three vertices into the RGBA8 frame used by
 /// capture and presentation. It loads post.vert and post.frag beside the executable,
 /// with the same extensions and entry points as the surface shaders. The vertex shader
@@ -41,6 +51,13 @@ pub struct Target {
     /// post.frag reads this image and its mip levels down to 1x1 at sampler slot 2
     /// (trilinear, clamp to edge).
     pub prefilter: u32 = 0
+    /// Format of output 0 with post: TARGET_RGBA16F or TARGET_RG11B10F. Other values fail to
+    /// open. So does anything but the default without post, or a format the GPU cannot draw into.
+    /// Shaders need no change. The prefilter pyramid stays RGBA16_FLOAT.
+    pub scene_format: u32 = TARGET_RGBA16F
+    /// Format of output 1 with post: TARGET_RGBA16F, TARGET_RGBA8 or TARGET_RG16F. The same
+    /// checks apply.
+    pub second_format: u32 = TARGET_RGBA16F
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.

@@ -147,6 +147,8 @@ if [ "$(uname -s)" = Linux ]; then
     LD_PRELOAD=target/layers2/no_blocks.so target/layers/layers target/layers/materials --offscreen 0 target/layers/plain.ppm
     test "$(wc -c <target/layers/plain.ppm)" -eq 2880016
 fi
+# Options that save memory traffic and hidden work.
+./lean-check
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

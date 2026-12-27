@@ -1,0 +1,52 @@
+#include "targets.h"
+
+SDL_COMPILE_TIME_ASSERT(target_size, sizeof(Target) == 48);
+
+// Indexed by the TARGET constants in gpu.blood. Bit 0 of outputs allows the scene, bit 1 the second.
+static const struct { SDL_GPUTextureFormat format; const char *name; Uint32 outputs; } formats[] = {
+    { SCENE, "RGBA16F", 3 },
+    { SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT, "RG11B10F", 1 },
+    { COLOR, "RGBA8", 2 },
+    { SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, "RG16F", 2 },
+};
+
+static Uint32 chosen(const Target *target, Uint32 output) {
+    return output ? target->second_format : target->scene_format;
+}
+
+SDL_GPUSampleCount sample_count(const Target *target) {
+    return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4
+         : target->samples == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
+}
+
+SDL_GPUTextureFormat output_format(const Target *target, Uint32 output) {
+    return target->post ? formats[chosen(target, output)].format : COLOR;
+}
+
+bool targets_valid(const Target *target) {
+    for (Uint32 i = 0; i < 2; ++i) {
+        const char *field = i ? "second_format" : "scene_format";
+        Uint32 format = chosen(target, i);
+        if (format >= SDL_arraysize(formats)) return SDL_SetError("GPU target %s %u is unknown", field, format);
+        if (!(formats[format].outputs >> i & 1))
+            return SDL_SetError("GPU target %s cannot be %s", field, formats[format].name);
+        if (format && !target->post) return SDL_SetError("GPU target %s requires post", field);
+    }
+    return true;
+}
+
+bool targets_supported(SDL_GPUDevice *device, const Target *target, SDL_GPUTextureFormat depth) {
+    SDL_GPUSampleCount samples = sample_count(target);
+    for (Uint32 i = 0; i <= target->post; ++i) {
+        SDL_GPUTextureFormat format = output_format(target, i);
+        const char *name = target->post ? formats[chosen(target, i)].name : "RGBA8";
+        if (!SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D,
+                                          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))
+            return SDL_SetError("GPU cannot draw into %s", name);
+        if (target->samples > 1 && !SDL_GPUTextureSupportsSampleCount(device, format, samples))
+            return SDL_SetError("GPU does not support %ux MSAA for %s", target->samples, name);
+    }
+    if (target->samples > 1 && !SDL_GPUTextureSupportsSampleCount(device, depth, samples))
+        return SDL_SetError("GPU does not support %ux MSAA for depth", target->samples);
+    return true;
+}

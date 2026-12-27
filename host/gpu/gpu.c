@@ -1,11 +1,11 @@
 #include "instances.h"
 #include "layers.h"
+#include "targets.h"
 #include <stddef.h>
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { float x, y, u, v, r, g, b, a; } OverlayVertex;
-typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post, shadow_size, uniform_vec4s, prefilter; } Target;
 typedef struct { Uint32 x, y, width, height; } Rect;
 typedef struct { Uint32 first, count, cull_back, premultiplied, shader; } Span;
 typedef struct { Uint32 first, count, faces; } Caster;
@@ -186,8 +186,6 @@ static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 
     return result;
 }
 
-#define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
-#define SCENE SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
 #define SHADOW SDL_GPU_TEXTUREFORMAT_R32_FLOAT
 #define SURFACE_DEPTH SDL_GPU_TEXTUREFORMAT_D32_FLOAT
 
@@ -239,10 +237,6 @@ static SDL_GPUVertexInputState vertex_input(VertexLayout *layout, int input) {
     };
 }
 
-static SDL_GPUSampleCount sample_count(const Target *target) {
-    return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
-}
-
 static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
     if (!gpu.fs[fragment]) {
         char name[16];
@@ -251,8 +245,9 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool p
         if (!gpu.fs[fragment]) return NULL;
     }
     VertexLayout layout;
-    SDL_GPUTextureFormat format = gpu.target.post ? SCENE : COLOR;
-    SDL_GPUColorTargetDescription outputs[2] = { { .format = format }, { .format = format } };
+    SDL_GPUColorTargetDescription outputs[2] = {
+        { .format = output_format(&gpu.target, 0) }, { .format = output_format(&gpu.target, 1) },
+    };
     if (premultiplied) {
         outputs[0].blend_state = (SDL_GPUColorTargetBlendState){
             .enable_blend = true,
@@ -331,9 +326,11 @@ static SDL_GPUSampler *trilinear(Uint32 levels, SDL_GPUSamplerAddressMode addres
 static bool open_post(SDL_GPUTextureCreateInfo texture) {
     for (int i = 0; i < 2; ++i) {
         gpu.scene[i].sampler = gpu.nearest;
+        texture.format = output_format(&gpu.target, (Uint32)i);
         if (!(gpu.scene[i].texture = SDL_CreateGPUTexture(gpu.device, &texture))) return false;
     }
     if (gpu.target.prefilter) {
+        texture.format = SCENE;
         texture.width = (texture.width + 1) / 2;
         texture.height = (texture.height + 1) / 2;
         gpu.prefilter_size = (ImageSize){ texture.width, texture.height };
@@ -663,8 +660,8 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     Uint32 w = target->width, h = target->height;
     if (!w || !h || w > UINT32_MAX / 4 / h)
         return SDL_SetError("invalid GPU target dimensions");
-    if (target->samples != 1 && target->samples != 4)
-        return SDL_SetError("GPU target samples must be 1 or 4");
+    if (target->samples != 1 && target->samples != 2 && target->samples != 4)
+        return SDL_SetError("GPU target samples must be 1, 2 or 4");
     if (target->post > 1 || (target->post && !surface))
         return SDL_SetError("GPU target post must be 0, or 1 for a surface session");
     if (target->prefilter > 1 || (target->prefilter && !target->post))
@@ -674,7 +671,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     if (target->uniform_vec4s < MIN_UNIFORM_VEC4S || target->uniform_vec4s > MAX_UNIFORM_VEC4S ||
         (target->uniform_vec4s != MIN_UNIFORM_VEC4S && !surface))
         return SDL_SetError("GPU target uniform_vec4s must be 8, or 8 to 16 for a surface session");
-    SDL_GPUSampleCount samples = sample_count(target);
+    if (!targets_valid(target)) return false;
     if (!gpu.device) {
 #ifdef SDL_PLATFORM_LINUX
         if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
@@ -703,13 +700,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
         goto fail;
     }
     if (!layers_supported(gpu.device, arrays, array_count)) goto fail;
-    SDL_GPUTextureFormat output = target->post ? SCENE : COLOR;
-    if (samples == SDL_GPU_SAMPLECOUNT_4 &&
-        (!SDL_GPUTextureSupportsSampleCount(gpu.device, output, samples) ||
-         !SDL_GPUTextureSupportsSampleCount(gpu.device, depth_format(), samples))) {
-        SDL_SetError("GPU does not support 4x MSAA for color and depth");
-        goto fail;
-    }
+    if (!targets_supported(gpu.device, target, depth_format())) goto fail;
     // A window from an earlier scene keeps its size. Frames scale to fill it.
     if (window && !gpu.window) {
         gpu.window = SDL_CreateWindow("Blood Engine", w, h, 0);
@@ -723,7 +714,6 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     gpu.color = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.color) goto fail;
     // Presentation and readback always consume the single-sample color texture.
-    texture.format = output;
     if (target->post || target->shadow_size) {
         gpu.nearest = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
             .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
@@ -735,11 +725,13 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     }
     if (target->shadow_size && !open_shadow()) goto fail;
     if (target->post && !open_post(texture)) goto fail;
-    texture.sample_count = samples;
-    if (samples == SDL_GPU_SAMPLECOUNT_4) {
+    texture.sample_count = sample_count(target);
+    if (target->samples > 1) {
         texture.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        for (Uint32 i = 0; i <= target->post; ++i)
+        for (Uint32 i = 0; i <= target->post; ++i) {
+            texture.format = output_format(target, i);
             if (!(gpu.msaa[i] = SDL_CreateGPUTexture(gpu.device, &texture))) goto fail;
+        }
     }
     texture.format = depth_format();
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
@@ -1247,6 +1239,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         outputs[i].texture = gpu.msaa[i] ? gpu.msaa[i] : single;
         outputs[i].resolve_texture = gpu.msaa[i] ? single : NULL;
         outputs[i].load_op = SDL_GPU_LOADOP_CLEAR;
+        // Resolve inside the pass and drop the samples. A tile GPU never writes them to memory.
         outputs[i].store_op = gpu.msaa[i] ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
     }
     SDL_GPUDepthStencilTargetInfo z = {
