@@ -43,7 +43,7 @@ At 1280 × 720 and 30 fps, each packet has 2,764,800 image bytes followed by
 and recorder must agree on the channel count. Step the game by `1 / fps`
 seconds per packet so playback speed stays independent of rendering time.
 
-## Mix short cues
+## Mix sound
 
 Create one `audio.Mix.new()` and keep the bank of PCM byte buffers unchanged
 while cues play. Choose the play method by cue format and the render method
@@ -56,7 +56,9 @@ by recorder output. Check the result of every call.
 
 `audio.Mix.play_stereo` shares four voices with `play`. Mono output averages
 each stereo cue's channels. `audio.Mix.render_stereo` sends mono cues to both
-channels.
+channels. For loops, longer cues, gains and handles, start voices with
+`audio.Mix.start` and render them with the same two methods. See
+[the sound guide](README.md#mix-loops-long-cues-and-moving-sources).
 
 At 60 Hz each tick needs 800 samples per channel. Give the mixer a 1,600-byte
 mono buffer or a 3,200-byte stereo buffer. At 30 fps, concatenate two ticks

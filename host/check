@@ -6,6 +6,13 @@ blood check
 blood --json lint >target/lint.json
 jq -e '.count == 0' target/lint.json >/dev/null
 SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy blood test --release
+# Mixed sound must be the same on every platform, and a device must get the same bytes.
+# SDL's disk driver stands in for the device and writes what it plays to a file.
+blood build sound.main --release -o target/sound
+target/sound >target/sound.json
+cat target/sound.json
+jq -e '. == {"frames":480000,"xxh64":"58b2204771c0226d"}' target/sound.json >/dev/null
+SDL_AUDIO_DRIVER=disk SDL_AUDIO_DISK_OUTPUT_FILE=target/sound.raw target/sound --device target/sound.raw
 # Compile a probe shader. The optional third argument sets its uniform block length.
 probe_shader() {
     glslc "-DVEC4S=${3:-8}" "probe/$1" -o "$2.spv"

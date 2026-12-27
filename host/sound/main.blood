@@ -1,0 +1,142 @@
+namespace sound
+
+priv const TICK_FRAMES: u64 = 800
+// The device check queues two parts of one second each.
+priv const PART: u64 = 48000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, audio.Output } {
+        let args = std.os.args()
+        try {
+            if args.len() == 0 { return hash()? }
+            if args.len() == 1 && args[0] == "--play" { return play() }
+            if args.len() == 1 && args[0] == "--measure" { return measure()? }
+            if args.len() == 2 && args[0] == "--device" { return device(args[1])? }
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Cannot use '$path'")
+                return 1
+            },
+        }
+        std.sys.Stdio.eprintln("Usage: sound [--play | --measure | --device CAPTURE]")
+        2
+    }
+}
+
+/// Mix the scene offline and print a hash of its stereo bytes.
+priv fn hash() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bank = cues()
+    let scene = Scene.new()
+    let pcm = Vec.filled<u8>(TICK_FRAMES * 4, 0)
+    let sum = std.hash.Xxh64.new(0)
+    for tick in 0..TICKS {
+        scene.step(tick, bank)
+        if !scene.mix.render_stereo(bank, mut pcm) { return 1 }
+        sum.update(pcm)
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"frames\":${TICKS * TICK_FRAMES},\"xxh64\":\"")
+    line.push_hex(sum.finish(), 16, .Lower)
+    line.push_str("\"}\n")
+    std.sys.Stdio.write_out(line)?
+    0
+}
+
+/// Play the scene on the default device, one step and one feed per tick.
+priv fn play() -> u8 needs { audio.Output, std.sys.Clock, std.sys.Stdio } {
+    let bank = cues()
+    let scene = Scene.new()
+    if !audio.Output.open() {
+        std.sys.Stdio.eprintln("Cannot open the audio device")
+        return 1
+    }
+    defer audio.Output.close()
+    for tick in 0..TICKS {
+        scene.step(tick, bank)
+        if !scene.mix.feed(bank, 2400) { return 1 }
+        std.sys.Clock.sleep(std.time.nanos(16_666_667))
+    }
+    0
+}
+
+/// Feed SDL's disk driver, which writes what a device would play to the CAPTURE file, and
+/// compare that with the same scene mixed offline.
+priv fn device(path: str) -> u8 needs { audio.Output, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bank = cues()
+    let live = Scene.new()
+    if !audio.Output.open() {
+        std.sys.Stdio.eprintln("Cannot open the audio device")
+        return 1
+    }
+    defer audio.Output.close()
+    live.step(0, bank)
+    if !live.mix.feed(bank, PART) { return 1 }
+    // Change voices while the first part plays, then queue on without a gap.
+    std.sys.Clock.sleep(std.time.millis(500))
+    live.step(240, bank)
+    if !live.mix.feed(bank, PART) { return 1 }
+    while audio.Output.queued() > 0 { std.sys.Clock.sleep(std.time.millis(10)) }
+    std.sys.Clock.sleep(std.time.millis(100))
+    audio.Output.close()
+    let offline = Scene.new()
+    let expected = Vec.filled<u8>(PART * 8, 0)
+    offline.step(0, bank)
+    if !offline.mix.render_stereo(bank, mut expected.items.slice_mut(0, PART * 4)) { return 1 }
+    offline.step(240, bank)
+    if !offline.mix.render_stereo(bank, mut expected.items.slice_mut(PART * 4, PART * 8)) { return 1 }
+    let captured = std.sys.Fs.read(path)?
+    let played = sounding(captured)
+    // The second feed only tops up what had played by then, so its end is cut short.
+    let whole = sounding(expected)
+    if played.len() < PART * 5 || played.len() > whole.len() || !std.bytes.eq(played, whole[..played.len()]) {
+        std.sys.Stdio.eprintln("Device output differs from the offline mix")
+        return 1
+    }
+    std.sys.Stdio.write_out("Device output matches the offline mix for ${played.len() / 4} frames.\n")?
+    0
+}
+
+/// The bytes from the first frame with sound to the last.
+priv fn sounding(pcm: [u8]) -> [u8] {
+    let first: u64 = 0
+    let end = pcm.len() / 4 * 4
+    while first < end && std.bytes.load_u32_le(pcm, first) == 0 { first += 4 }
+    while end > first && std.bytes.load_u32_le(pcm, end - 4) == 0 { end -= 4 }
+    pcm[first..end]
+}
+
+/// Time one 60 Hz tick with 32 voices.
+priv fn measure() -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let bank = cues()
+    std.sys.Stdio.write_out("32 looping voices, one 800-frame stereo tick, microseconds, median (10% to 90%)\n")?
+    // One in 32 stays under the knee. Full level keeps the limiter busy.
+    std.sys.Stdio.write_out("  steady gains:       ${timing(bank, 0.03125, false)}\n")?
+    std.sys.Stdio.write_out("  all gains moving:   ${timing(bank, 0.03125, true)}\n")?
+    std.sys.Stdio.write_out("  moving and limited: ${timing(bank, 1.0, true)}\n")?
+    0
+}
+
+priv fn timing(bank: [std.bytes.Bytes], level: f32, moving: bool) -> str needs { std.sys.Clock } {
+    let mix = audio.Mix.new()
+    let voices: Vec<audio.Voice> = []
+    for i in 0..audio.VOICES {
+        let stereo = i % 2 == 0
+        let playback = audio.Playback { gain: audio.Gain.pan(level, 0.0), stereo, loops: true }
+        if mix.start(if stereo { WASH } else { DRONE }, bank, playback) is .Some(voice) { voices.push(voice) }
+    }
+    let pcm = Vec.filled<u8>(TICK_FRAMES * 4, 0)
+    let times: Vec<u64> = []
+    for tick in 0..2000 {
+        let place: f32 = if tick % 2 == 0 { -0.5 } else { 0.5 }
+        let start = std.sys.Clock.now()
+        if moving {
+            for voice in voices { let _ = mix.set_gain(voice, audio.Gain.pan(level, place)) }
+        }
+        let _ = mix.render_stereo(bank, mut pcm)
+        times.push(std.sys.Clock.now() - start)
+    }
+    times.sort()
+    "${tenths(times[1000])} (${tenths(times[200])} to ${tenths(times[1800])})"
+}
+
+priv fn tenths(ns: u64) -> str { "${ns / 1000}.${ns % 1000 / 100}" }

@@ -6,8 +6,9 @@ a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [scene switching example](scenes/main.blood), a
 [texture layer example](layers/main.blood), an
 [example of fog, fire and bloom](effects/main.blood), the
-[tool that compresses layers](compress/main.blood) and the
-[checks and measurements of lean frames](lean/main.blood).
+[tool that compresses layers](compress/main.blood), the
+[checks and measurements of lean frames](lean/main.blood) and a
+[layered sound example](sound/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -1366,7 +1367,7 @@ same result. The list persists until replaced. Pass `[]` to clear it.
 The [overlay probe](probe/overlay.blood) draws two overlapping shapes and
 checks the resulting RGB bytes with and without post-processing.
 
-## Play short sounds
+## Play sound
 
 For sound alone, point a dependency named `audio` at `host/audio` with
 `allow_ffi: true`. It links SDL3 and needs no shader tools. Inside
@@ -1374,8 +1375,15 @@ For sound alone, point a dependency named `audio` at `host/audio` with
 If it succeeds, use `defer audio.Output.close()`. Video and audio sessions
 can close in either order.
 
-Supply signed 16-bit little-endian PCM at 48 kHz without a file header. A cue
-lasts up to three seconds.
+Supply signed 16-bit little-endian PCM at 48 kHz without a file header.
+
+There are two ways to play it. `audio.Output.play` starts a short cue at a fixed
+gain in one call. `audio.Mix` has loops, long cues, a gain for each side and a
+handle to every voice, and can also run without a device.
+
+### Play a short cue
+
+A cue lasts up to three seconds.
 
 - `audio.Output.play(bytes)` copies one to 144,000 mono samples and plays them
   equally in both channels.
@@ -1387,11 +1395,79 @@ false for malformed input, a closed device, four busy voices or a queue error.
 Closing discards queued sound. `./host/check` exercises this with a silent SDL
 driver.
 
+### Mix loops, long cues and moving sources
+
+Load every cue once into a `Vec<std.bytes.Bytes>`, the bank. Your game owns it
+and passes it to each call. The mixer reads the bank and never copies a cue, so
+starting a 60-second one costs the same as a click. Append to the bank at any
+time, but keep playing cues unchanged at their indexes.
+
+```blood
+let mix = audio.Mix.new()
+let rain = mix.start(RAIN, bank, audio.Playback {
+    gain: audio.Gain.pan(0.5, 0.0), stereo: true, loops: true,
+})
+let motor = mix.start(MOTOR, bank, audio.Playback { gain: audio.Gain.pan(0.3, -1.0), loops: true })
+let _ = mix.start(DOOR, bank, audio.Playback { gain: audio.Gain { left: 0.2, right: 0.6 } })
+
+// Once per tick: move a source, then keep 50 ms of sound ready.
+if motor is .Some(voice) { let _ = mix.set_gain(voice, audio.Gain.pan(0.3, position)) }
+let playing = mix.feed(bank, 2400)
+
+// Leaving the rain.
+if rain is .Some(voice) { let _ = mix.stop(voice) }
+```
+
+- `start(index, bank, playback)` returns a handle, or none for an unusable cue or
+  when all 32 voices are busy. Set `stereo` to match the cue's data, because the
+  bank does not record a channel count.
+- `set_gain(voice, gain)` moves in a straight line over 256 frames (5.3 ms), so
+  it does not click. Gains run from 0 to 1. `audio.Gain.pan(level, position)`
+  keeps the nearer side at `level` and lowers the other one.
+- `stop(voice)` fades over the same 256 frames. The voice is free after them.
+- `playing(voice)` tells whether the voice still runs.
+
+A handle goes stale when its voice ends or is stopped. From then on every call
+with it returns false and does nothing, also after a new voice took its place.
+
+`feed` runs on the main thread. It mixes blocks of up to 256 frames until
+`lead` frames wait, and SDL's audio thread only takes finished blocks. A change
+is heard after the frames that already wait. If the next `feed` comes later than
+they last, the sound breaks up. Raise the lead once before you load a scene, up to ten seconds.
+`feed` returns false without an open session and then no voice advances. If game
+logic waits for `playing`, call `render_stereo` once per tick instead.
+
+Voices add up, so choose gains that leave room. A sum that stays below three
+quarters of full scale is untouched. A louder one is turned down as a whole,
+approaches full scale without clipping, and recovers over about a tenth of a
+second. Both sides are turned down together, which keeps positions.
+
+The [example](sound/scene.blood) runs a scene of ten seconds. Build it from `host`.
+
+```sh
+blood build sound.main --release -o target/sound
+target/sound --play
+target/sound
+target/sound --measure
+```
+
+The first run plays the scene. The second mixes it offline and prints a hash,
+which must be `58b2204771c0226d` on every platform. The third times a tick with
+32 voices. On a Linux desktop CPU, one 800-frame tick took a median of 42 µs with
+steady gains and 55 µs with all gains moving and the limiter at work. That is
+0.3% of a 60 Hz tick. `./host/check` compares the hash and also plays into SDL's
+disk driver, whose capture must equal the offline mix byte for byte.
+
 ### Mix the same sounds offline
 
-`audio.Mix` applies the same limits and gain without a device. Keep the bank of
-cues unchanged while they play. Start each cue with the method that matches its
-data, because the bank does not record a channel count.
+A `Mix` needs no device. `render_stereo` returns the bytes that `feed` would queue
+for the same calls at the same frames, whatever the block sizes. To record what
+you play, call `render_stereo` yourself, keep the block and pass it to
+`audio.Output.queue`.
+
+`play` and `play_stereo` apply the limits and gain of `audio.Output.play`. They
+have four voices of their own, take cues of up to three seconds and return no
+handle. Start each cue with the method that matches its data.
 
 ```blood
 let mix = audio.Mix.new()
@@ -1409,4 +1485,5 @@ At 60 Hz, one tick is 800 frames. That is 3,200 bytes for `render_stereo` and
 | Stereo | Left and right stay separate | The average of left and right |
 
 You can alternate the two methods. Each advances every voice by the time it
-renders. A false result leaves the output and all voices unchanged.
+renders. A false result leaves the output and all voices unchanged. The average
+of a mono block is taken after each side's gain.

@@ -1,0 +1,89 @@
+namespace sound
+
+/// Ticks in the whole scene: ten seconds at 60 Hz.
+pub const TICKS: u64 = 600
+
+priv const WASH: u64 = 0
+priv const TONE: u64 = 1
+priv const PING: u64 = 2
+priv const DRONE: u64 = 3
+
+/// Every cue, generated from integers so that all platforms build the same bytes.
+pub fn cues() -> Vec<std.bytes.Bytes> { [wash(), tone(), ping(), drone()] }
+
+/// Two seconds of soft stereo noise that loops.
+priv fn wash() -> std.bytes.Bytes {
+    let cue = std.bytes.Bytes.with_capacity(384000)
+    let seed: u32 = 1
+    let level: i32 = 0
+    for _ in 0..192000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        level += ((seed >> 16).to_i32() - 32768 - level) / 8
+        cue.push_u16_le(level.to_u16())
+    }
+    cue
+}
+
+/// One period of a 100 Hz triangle wave, for looping.
+priv fn tone() -> std.bytes.Bytes {
+    let cue = std.bytes.Bytes.with_capacity(960)
+    for i in 0..480 { cue.push_u16_le(triangle(i, 480).to_u16()) }
+    cue
+}
+
+/// A quarter second at 600 Hz that dies away.
+priv fn ping() -> std.bytes.Bytes {
+    let cue = std.bytes.Bytes.with_capacity(24000)
+    for i in 0..12000 {
+        cue.push_u16_le((triangle(i, 80) * (12000 - i).to_i32() / 12000).to_u16())
+    }
+    cue
+}
+
+/// The longest cue a mix takes: 60 seconds, slowly swelling.
+priv fn drone() -> std.bytes.Bytes {
+    let cue = std.bytes.Bytes.with_capacity(audio.MAX_CUE * 2)
+    for i in 0..audio.MAX_CUE {
+        let swell = (triangle(i, 96000) + 16000) / 32
+        cue.push_u16_le((triangle(i, 320) * swell / 1000).to_u16())
+    }
+    cue
+}
+
+/// A triangle wave between -16000 and 16000.
+priv fn triangle(i: u64, period: u64) -> i32 {
+    let at = (i % period * 64000 / period).to_i32()
+    if at < 32000 { at - 16000 } else { 48000 - at }
+}
+
+/// Loops, moving sources, overlapping short cues, a loud burst and a fade.
+pub struct Scene {
+    pub mix: audio.Mix
+    priv wash: Option<audio.Voice>
+    priv tone: Option<audio.Voice>
+}
+
+pub fn Scene.new() -> Scene { Scene { mix: audio.Mix.new(), wash: .None, tone: .None } }
+
+/// Make this tick's changes. Render or feed afterwards.
+pub fn Scene.step(mut s: Scene, tick: u64, bank: [std.bytes.Bytes]) {
+    if tick == 0 {
+        s.wash = s.mix.start(WASH, bank, audio.Playback {
+            gain: audio.Gain.pan(0.5, 0.0), stereo: true, loops: true,
+        })
+        s.tone = s.mix.start(TONE, bank, audio.Playback { gain: audio.Gain.pan(0.0, 0.0), loops: true })
+        let _ = s.mix.start(DRONE, bank, audio.Playback { gain: audio.Gain.pan(0.25, 0.0) })
+    }
+    // The tone crosses from left to right in five seconds and comes back.
+    let place = triangle(tick, TICKS).to_f32() / 16000.0
+    if s.tone is .Some(voice) { let _ = s.mix.set_gain(voice, audio.Gain.pan(0.375, place)) }
+    if tick % 6 == 0 {
+        let side: f32 = if tick % 12 == 0 { -0.75 } else { 0.75 }
+        let _ = s.mix.start(PING, bank, audio.Playback { gain: audio.Gain.pan(0.25, side) })
+    }
+    // More than the free voices, all at full level.
+    if tick == 240 {
+        for _ in 0..40 { let _ = s.mix.start(PING, bank, audio.Playback { gain: audio.Gain.pan(1.0, 0.0) }) }
+    }
+    if tick == 480 && s.wash is .Some(voice) { let _ = s.mix.stop(voice) }
+}
