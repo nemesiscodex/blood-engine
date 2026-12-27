@@ -9,7 +9,8 @@ static const char *const scene_names[] = { "SCENE_COLOR", "SCENE_SECOND", "SCENE
 static bool matches(const Uint32 *words, size_t count, const char *name, const Pass *pass, Uint32 inputs, Uint32 outputs) {
     enum { DECORATE = 71, EXECUTION_MODE = 16, LOCAL_SIZE = 17, BINDING = 33, DESCRIPTOR_SET = 34 };
     Uint32 bound = words[3];
-    if (bound > count) return SDL_SetError("invalid shader: %s.comp", name);
+    // SPIR-V allows no more ids. An optimized shader leaves gaps, so its bound can exceed its length.
+    if (bound > 0x3fffff) return SDL_SetError("invalid shader: %s.comp", name);
     // Set and binding of every id, plus one.
     Uint32 (*places)[2] = SDL_calloc(bound, sizeof(*places));
     if (!places) return false;

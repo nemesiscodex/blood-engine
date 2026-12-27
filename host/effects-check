@@ -54,6 +54,10 @@ if [ "$step" != --run ]; then
     shader surface.vert surface.vert
     shader passes.frag surface.frag
     for name in cells sum scene; do shader $name.comp $name.comp; done
+    # An optimizer can leave gaps in the ids. Claim 4096 of them, more than this shader has words.
+    if [ -f "$out/sum.comp.spv" ]; then
+        printf '\000\020\000\000' | dd of="$out/sum.comp.spv" bs=1 seek=12 conv=notrunc 2>/dev/null
+    fi
     probe_dir passes-post
     shader surface.vert surface.vert
     shader hdr.frag surface.frag
