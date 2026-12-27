@@ -1,6 +1,6 @@
 #include "targets.h"
 
-SDL_COMPILE_TIME_ASSERT(target_size, sizeof(Target) == 52);
+SDL_COMPILE_TIME_ASSERT(target_size, sizeof(Target) == 56);
 
 // Indexed by the TARGET constants in gpu.blood. Bit 0 of outputs allows the scene, bit 1 the second.
 static const struct { SDL_GPUTextureFormat format; const char *name; Uint32 outputs; } formats[] = {
@@ -32,6 +32,10 @@ bool targets_valid(const Target *target) {
             return SDL_SetError("GPU target %s cannot be %s", field, formats[format].name);
         if (format && !target->post) return SDL_SetError("GPU target %s requires post", field);
     }
+    if (target->shadow_format > SHADOW_D16)
+        return SDL_SetError("GPU target shadow_format %u is unknown", target->shadow_format);
+    if (target->shadow_format && !target->shadow_size)
+        return SDL_SetError("GPU target shadow_format requires shadow_size");
     return true;
 }
 
@@ -48,5 +52,9 @@ bool targets_supported(SDL_GPUDevice *device, const Target *target, SDL_GPUTextu
     }
     if (target->samples > 1 && !SDL_GPUTextureSupportsSampleCount(device, depth, samples))
         return SDL_SetError("GPU does not support %ux MSAA for depth", target->samples);
+    if (target->shadow_format == SHADOW_D16 &&
+        !SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D,
+                                      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))
+        return SDL_SetError("GPU cannot sample D16 shadow maps");
     return true;
 }

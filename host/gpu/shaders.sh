@@ -3,7 +3,7 @@ set -eu
 case "$#:${3:-}" in
     2:) stages= ;;
     3:overlay) stages="overlay.vert overlay.frag" ;;
-    3:depth) stages="depth.frag" ;;
+    3:depth) stages="depth.frag cover.vert" ;;
     *)
         echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR [overlay|depth]" >&2
         exit 2

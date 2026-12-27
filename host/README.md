@@ -548,7 +548,8 @@ assert gpu.Gpu.casters([gpu.Caster { first: 0, count: 3, faces: 5 }])
 Omit `faces` for all six. Ranges must be ascending, disjoint whole triangles.
 An invalid selection leaves the previous one intact. A patch preserves it.
 A full upload or `Gpu.casters([])` leaves the atlas clear (1) on the next frame.
-See `probe/shadow.blood` for a complete readback test.
+See `probe/shadow.blood` for a complete readback test. For a quarter of the memory and faces
+that stay from the last frame, see [Draw shadow faces as depth only](#draw-shadow-faces-as-depth-only).
 
 ## Draw many copies and skinned figures
 
@@ -761,6 +762,7 @@ the same pixels as before.
 | --- | --- | --- |
 | `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
 | `prepass` | Shading of hidden surfaces | Desktop GPUs with costly shaders. Measure first |
+| `shadow_format`, `keep_faces` | Three quarters of the shadow memory, redrawn faces | Every GPU |
 
 `./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
 
@@ -843,6 +845,53 @@ without color, and then shades only the visible ones.
   so expect a loss there.
 - **Metal.** SDL compiles shaders without the option that makes `invariant` binding there. Run
   `./host/lean-check` on the Mac you target. If its pre-pass step fails, leave this off.
+
+### Draw shadow faces as depth only
+
+By default `shadow.frag` writes a number into an R32_FLOAT atlas with a D32_FLOAT depth buffer
+beside it, eight bytes per texel. With `shadow_format: gpu.SHADOW_D16` the atlas is the depth
+buffer itself, two bytes per texel, and no shadow fragment shader runs.
+
+1. Compile `depth.frag` and `cover.vert`: `sh "$src/shaders.sh" "$src" target depth`. Keep your
+   shadow vertex shaders. `shadow.frag` is no longer read.
+2. Change what the receiver compares. The atlas now holds `gl_Position.z / gl_Position.w` of the
+   shadow vertex shader. For a face with near distance `n` and far distance `f`, that is
+
+   ```glsl
+   float stored_depth(float along_axis) { return f / (f - n) * (1.0 - n / along_axis); }
+   ```
+
+   where `along_axis` is the receiver's distance along the axis of the face, not the length of the
+   light vector. Subtract a small bias as before. D16 has 65,535 steps, most of them near the
+   light, so choose `n` as large as the scene allows.
+3. Read plain depth at binding 2 as before, or let the hardware compare and blend 2 x 2 texels:
+
+   ```glsl
+   layout(set=2,binding=4) uniform sampler2DShadow compared;
+   float light = textureLod(compared, vec3(atlas_uv, stored_depth(d) - bias), 0);
+   ```
+
+| Binding in set 2 | `SHADOW_R32F` | `SHADOW_D16` |
+| --- | --- | --- |
+| 2 | `sampler2D`, the number from `shadow.frag` | `sampler2D`, stored depth |
+| 3 | Third texture array, if any | The same |
+| 4 | Not available | `sampler2DShadow` on the same atlas |
+
+The comparison clamps to the whole atlas, not to one face. Keep its footprint half a texel
+inside the tile.
+
+**Keep faces.** `gpu.Gpu.keep_faces(mask)` leaves faces as the last frame drew them, with the
+same bits as `Caster.faces`. This redraws only faces 1 and 4:
+
+```blood
+assert gpu.Gpu.keep_faces(63 & ~((1 << 1) | (1 << 4)))
+```
+
+- The mask stays until you change it. The host cannot see that a caster, joint, light or
+  uniform moved, so clear the bit of every face such a change can reach.
+- `keep_faces(63)` skips the shadow pass. Any other nonzero mask makes a tile GPU read the whole
+  atlas and write it back, 12 MB each at 1024. That still saves the vertex work.
+- `upload`, `meshes` and `instances` replace the casters and set the mask to 0.
 
 ## Draw a 2D overlay
 

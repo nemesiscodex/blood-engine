@@ -19,6 +19,7 @@ compile() {
 }
 compile heavy.vert surface.vert
 compile heavy.frag surface.frag
+compile heavy.frag surface_1.frag -DCOMPARED
 compile heavy.vert shadow.vert -DSHADOW
 compile heavy_shadow.frag shadow.frag
 compile ../probe/post.vert post.vert

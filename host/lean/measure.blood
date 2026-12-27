@@ -10,6 +10,8 @@ priv const BLADES: u64 = 8000
 priv struct Choice {
     name: str
     target: gpu.Target
+    shader: u32 = 0
+    keep: u32 = 0
 }
 
 priv fn default_target() -> gpu.Target {
@@ -33,7 +35,10 @@ priv fn choices() -> Vec<Choice> {
     one.samples = 1
     let first = base
     first.prepass = 1
+    let depth = base
+    depth.shadow_format = gpu.SHADOW_D16
     let all = small
+    all.shadow_format = gpu.SHADOW_D16
     all.samples = 2
     all.prepass = 1
     let shaded = all
@@ -44,8 +49,11 @@ priv fn choices() -> Vec<Choice> {
         Choice { name: "2 samples", target: two },
         Choice { name: "1 sample", target: one },
         Choice { name: "pre-pass", target: first },
-        Choice { name: "everything, 2 samples", target: all },
-        Choice { name: "everything but the pre-pass", target: shaded },
+        Choice { name: "D16 shadows, compared", target: depth, shader: 1 },
+        Choice { name: "D16, five faces kept", target: depth, shader: 1, keep: 31 },
+        Choice { name: "D16, all faces kept", target: depth, shader: 1, keep: 63 },
+        Choice { name: "everything, 2 samples", target: all, shader: 1, keep: 31 },
+        Choice { name: "everything but the pre-pass", target: shaded, shader: 1, keep: 31 },
     ]
 }
 
@@ -87,7 +95,8 @@ priv fn heavy_scene() -> Vec<f32> {
 priv fn load(choice: Choice, scene: [f32]) -> bool needs { gpu.Gpu } {
     let vertices = scene.len() / 16
     open(vertices, choice.target, false) && gpu.Gpu.upload(scene) &&
-        gpu.Gpu.casters([gpu.Caster { first: 0, count: vertices.to_u32() }])
+        gpu.Gpu.casters([gpu.Caster { first: 0, count: vertices.to_u32() }]) && gpu.Gpu.shade(choice.shader) &&
+        (choice.keep == 0 || gpu.Gpu.keep_faces(choice.keep))
 }
 
 // Milliseconds per frame of one choice in a fresh session.
@@ -132,11 +141,13 @@ priv fn padded(text: str, width: u64) -> str {
     out
 }
 
-// Bytes that the main pass keeps per pixel, over all samples, and what post reads.
-priv fn pixel_bytes(target: gpu.Target) -> u64 {
+// The main pass over all samples, what post reads, and the shadow atlas.
+priv fn target_bytes(target: gpu.Target) -> u64 {
     let outputs: u64 = (if target.scene_format == gpu.TARGET_RGBA16F { 8 } else { 4 }) +
         (if target.second_format == gpu.TARGET_RGBA16F { 8 } else { 4 })
-    (outputs + 4) * target.samples.to_u64() + (if target.samples > 1 { outputs } else { 0 })
+    let main = (outputs + 4) * target.samples.to_u64() + (if target.samples > 1 { outputs } else { 0 })
+    let texel: u64 = if target.shadow_format == gpu.SHADOW_D16 { 2 } else { 8 }
+    main * 2560 * 1440 + texel * 6 * 1024 * 1024
 }
 
 // Write one PPM per choice into an existing directory, to compare them by eye.
@@ -174,7 +185,7 @@ priv fn measure() -> bool needs { gpu.Gpu, std.sys.Stdio } fails { std.sys.IoErr
         let sorted = times[i].clone()
         sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let spread = "${hundredths(sorted[ROUNDS / 2])} (${hundredths(sorted[0])} to ${hundredths(sorted[ROUNDS - 1])})"
-        let megabytes = pixel_bytes(table[i].target) * 2560 * 1440 / 1_000_000
+        let megabytes = target_bytes(table[i].target) / 1_000_000
         std.sys.Stdio.write_out("${padded(table[i].name, 30)}${padded(spread, 44)}$megabytes\n")?
     }
     std.sys.Stdio.write_out("Each value is one fence wait after 10 to 400 equal frames, about 150 ms, divided by their number.\n")?

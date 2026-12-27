@@ -51,6 +51,24 @@ test "only surface sessions accept the pre-pass" {
     }
 }
 
+test "depth-only shadow faces need a shadow size, and kept faces need them" {
+    provide { Gpu } {
+        let target = plain()
+        assert target.shadow_format == SHADOW_R32F
+        target.shadow_format = SHADOW_D16
+        assert refused(target, "shadow_format requires shadow_size")
+        assert !Gpu.reserve(3, target, false)
+        target.shadow_size = 16
+        for format in [2u32, std.u32.MAX] {
+            target.shadow_format = format
+            assert refused(target, "is unknown")
+        }
+        Gpu.close()
+        assert !Gpu.keep_faces(0) && error_text().contains("keep_faces requires")
+        assert Gpu.time_frames(true, 1) == 0
+    }
+}
+
 test "sessions take 1, 2 or 4 samples" {
     provide { Gpu } {
         for samples in [0u32, 3, 5, 8, std.u32.MAX] {

@@ -29,6 +29,7 @@ compile flat.vert "$out/surface.vert"
 compile flat.frag "$out/surface.frag" -DPOST
 post
 "$out/lean" --formats
+"$out/lean" --refuse-shadow-depth 2>"$out/refused.log"
 # Shader 1 has holes, so the pre-pass must leave out everything it draws.
 for mode in prepass prepass-post; do
     directory "$mode"
@@ -49,4 +50,17 @@ sh gpu/shaders.sh gpu "$out" depth
 compile flat.vert "$out/surface.vert" -DVARIANT
 compile flat.frag "$out/surface.frag"
 "$out/lean" --refuse-prepass 2>"$out/refused.log"
+# Depth-only faces need no shadow.frag. The comparison keeps its slot with a third array.
+for mode in shadow-depth shadow-depth-third; do
+    directory "$mode"
+    define=-DTWO
+    if [ "$mode" = shadow-depth-third ]; then define=-DTHIRD; fi
+    sh gpu/shaders.sh gpu "$out" depth
+    compile flat.vert "$out/surface.vert"
+    compile receive.frag "$out/surface.frag" "$define"
+    compile cast.vert "$out/shadow.vert"
+    sh gpu/instance.sh gpu surface lean/flat.vert "$out" -DPLACED
+    sh gpu/instance.sh gpu shadow lean/cast.vert "$out" -DPLACED
+    "$out/lean" "--$mode"
+done
 echo "Lean frame options passed."

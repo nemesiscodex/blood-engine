@@ -1,0 +1,135 @@
+namespace lean
+
+priv const PLAIN: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+
+// Red, green or blue of all six pixels, one per face, for one question to receive.frag.
+priv fn six(channel: u64, offset: f32, gain: f32, reference: f32, x: f32) -> [u8; 6] needs { gpu.Gpu } {
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = offset
+    params[1] = gain
+    params[2] = reference
+    params[4] = x
+    params[5] = 0.5
+    assert gpu.Gpu.params(params)
+    let rgb = Vec.filled<u8>(18, 0)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 18))
+    [rgb[channel], rgb[3 + channel], rgb[6 + channel], rgb[9 + channel], rgb[12 + channel], rgb[15 + channel]]
+}
+
+// Depth in hundredths at the center of each face. 100 is an empty one.
+priv fn depths(want: [u64; 6]) -> bool needs { gpu.Gpu } {
+    let got = six(0, 0.0, 100.0 / 255.0, 0.0, 0.5)
+    for i in 0..6 { if got[i].to_u64() != want[i] { return false } }
+    true
+}
+
+priv fn open_shadow(target: gpu.Target, third: bool) needs { gpu.Gpu } {
+    if !third {
+        assert open(12, target, false)
+        return
+    }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let array = gpu.TextureArray { size, layers: 1 }
+    assert gpu.Gpu.surface_layers(12, target, false, true, [array, array, array])
+    for i in 0u32..3 { assert gpu.Gpu.layer(i, 0, [if i == 2 { 0 } else { 255 }, 255, 255, 255]) }
+}
+
+priv fn check_shadow_depth(third: bool) needs { gpu.Gpu } {
+    let target = gpu.Target {
+        width: 3, height: 2, r: 0.0, g: 0.0, b: 0.0, shadow_size: 8, shadow_format: gpu.SHADOW_D16,
+    }
+    open_shadow(target, third)
+    defer gpu.Gpu.close()
+    let data: Vec<f32> = []
+    cover(mut data, 0.9, PLAIN, PLAIN)
+    cover(mut data, 0.3, PLAIN, PLAIN)
+    assert gpu.Gpu.upload(data)
+    assert gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }])
+    let caster = gpu.Caster { first: 3, count: 3 }
+    assert depths([100, 100, 100, 100, 100, 100])
+
+    // A face that no frame has drawn is drawn even when asked to stay.
+    gpu.Gpu.close()
+    open_shadow(target, third)
+    assert gpu.Gpu.upload(data) && gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }])
+    assert gpu.Gpu.casters([caster]) && gpu.Gpu.keep_faces(63)
+    assert depths([30, 35, 40, 45, 50, 55])
+    assert std.bytes.eq(six(2, 0.0, 0.0, 0.0, 0.5), [255, 255, 255, 255, 255, 255])
+
+    // Now it stays, whatever happens to its casters.
+    let moved: Vec<f32> = []
+    cover(mut moved, 0.6, PLAIN, PLAIN)
+    assert gpu.Gpu.patch(3, moved)
+    assert depths([30, 35, 40, 45, 50, 55])
+    assert !gpu.Gpu.keep_faces(64) && gpu.error_text().contains("0 to 63")
+    assert gpu.Gpu.keep_faces(63 & ~((1 << 1) | (1 << 3) | (1 << 5)))
+    assert depths([30, 65, 40, 75, 50, 85])
+    assert gpu.Gpu.casters([])
+    assert depths([30, 100, 40, 100, 50, 100])
+    assert gpu.Gpu.keep_faces(0)
+    assert depths([100, 100, 100, 100, 100, 100])
+
+    // The hardware comparison: nearer than or at the stored depth is lit.
+    assert gpu.Gpu.casters([caster])
+    assert std.bytes.eq(six(1, 0.0, 0.0, 0.7001, 0.5), [0, 0, 0, 255, 255, 255])
+    assert std.bytes.eq(six(1, 0.0, 0.0, 0.5, 0.5), [255, 255, 255, 255, 255, 255])
+
+    // Cover the left half of each face. Between a shadowed and a lit texel half the light passes,
+    // while the plain read next to it stays on one side.
+    let half: Vec<f32> = []
+    corner(mut half, -1.0, -1.0, 0.2, PLAIN, PLAIN)
+    corner(mut half, 0.0, -1.0, 0.2, PLAIN, PLAIN)
+    corner(mut half, 0.0, 1.0, 0.2, PLAIN, PLAIN)
+    corner(mut half, -1.0, -1.0, 0.2, PLAIN, PLAIN)
+    corner(mut half, 0.0, 1.0, 0.2, PLAIN, PLAIN)
+    corner(mut half, -1.0, 1.0, 0.2, PLAIN, PLAIN)
+    let both = data[..48].to_vec()
+    for value in half { both.push(value) }
+    assert gpu.Gpu.upload(both)
+    assert gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }])
+    assert gpu.Gpu.casters([gpu.Caster { first: 3, count: 6 }])
+    for lit in six(1, 0.0, 0.0, 0.5, 0.5) { assert near(lit, 128) }
+    assert std.bytes.eq(six(1, 0.0, 0.0, 0.5, 0.3), [0, 0, 0, 0, 0, 0])
+    assert std.bytes.eq(six(1, 0.0, 0.0, 0.5, 0.8), [255, 255, 255, 255, 255, 255])
+    assert std.bytes.eq(six(0, 0.5, 2.0, 0.0, 0.51), [255, 255, 255, 255, 255, 255])
+    assert std.bytes.eq(six(0, 0.5, 2.0, 0.0, 0.49), [0, 0, 0, 0, 0, 0])
+
+    // 1000.4 steps of D16 store as 1000.
+    let fine: Vec<f32> = []
+    cover(mut fine, 1000.4 / 65535.0, PLAIN, PLAIN)
+    assert gpu.Gpu.patch(3, fine) && gpu.Gpu.casters([caster])
+    assert six(0, 1000.0 / 65535.0, 65535.0, 0.0, 0.5)[0] <= 2
+
+    // A new upload draws every face again.
+    assert gpu.Gpu.keep_faces(63)
+    assert gpu.Gpu.upload(data) && gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }]) && gpu.Gpu.casters([caster])
+    assert depths([30, 35, 40, 45, 50, 55])
+
+    // Instances cast into the same faces and are kept with them.
+    let mesh = gpu.Mesh { first_index: 0, index_count: 3, first_vertex: 0, vertex_count: 3 }
+    assert gpu.Gpu.meshes([mesh], data[48..], [0, 1, 2], [], 1, 0)
+    let at = moved_by(0.1)
+    assert gpu.Gpu.instances([at]) && gpu.Gpu.visible([])
+    assert gpu.Gpu.casters([]) && gpu.Gpu.visible_casters([gpu.InstanceCaster { instance: 0, faces: 3 }])
+    assert depths([40, 45, 100, 100, 100, 100])
+    assert gpu.Gpu.keep_faces(1) && gpu.Gpu.patch_instances(0, [moved_by(0.2)])
+    assert depths([40, 55, 100, 100, 100, 100])
+}
+
+priv fn moved_by(z: f32) -> gpu.Instance {
+    gpu.Instance { transform: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,z], mesh: 0 }
+}
+
+// Beside shaders without shadows and without cover.vert.
+priv fn refuse_shadow_depth() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, post: 1 }
+    assert !gpu.Gpu.keep_faces(0)
+    assert open(3, target, false)
+    assert !gpu.Gpu.keep_faces(1) && gpu.error_text().contains("SHADOW_D16")
+    gpu.Gpu.close()
+    target.shadow_format = gpu.SHADOW_D16
+    refuse(target, "shadow_format requires shadow_size")
+    target.shadow_size = 1
+    target.shadow_format = 2
+    refuse(target, "shadow_format 2 is unknown")
+}
