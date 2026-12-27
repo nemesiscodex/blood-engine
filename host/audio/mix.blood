@@ -1,107 +1,346 @@
 namespace audio
 
+/// Sound that `Mix.start` can overlap. `Mix.play` and `Mix.play_stereo` have four more voices.
+pub const VOICES: u64 = 32
+
+/// The longest cue `Mix.start` takes, in frames: 60 seconds at 48 kHz.
+pub const MAX_CUE: u64 = 2880000
+
+/// Frames over which a gain change or a stop takes effect, about 5.3 ms.
+pub const RAMP: u32 = 256
+
+/// The most `Mix.feed` keeps ahead of the device, in frames: 10 seconds.
+pub const MAX_LEAD: u64 = 480000
+
+priv const CUES: u64 = 4
+// Gains and sums carry 16 fraction bits.
+priv const ONE: i64 = 65536
+// Sums up to three quarters of full scale pass through unchanged.
+priv const KNEE: i64 = 24576
+priv const ROOM: i64 = 8191
+priv const BLOCK: u64 = 256
+
+/// How loud a voice is on each side, from 0 for silence to 1 for the cue's own level.
+/// Values outside that range take the nearest end. Not-a-number is silence.
 @derive(Copy)
-priv struct Voice {
+pub struct Gain {
+    pub left: f32
+    pub right: f32
+}
+
+/// The same level on both sides at position 0. Moving to -1 fades the right side to
+/// silence and moving to 1 fades the left. The nearer side keeps its level.
+pub fn Gain.pan(level: f32, position: f32) -> Gain {
+    Gain { left: level * unit(1.0 - position), right: level * unit(1.0 + position) }
+}
+
+/// How `Mix.start` plays a cue. `stereo` must match the cue's data: false reads one sample
+/// per frame, true reads a left and a right one. A looping voice plays until it is stopped.
+@derive(Copy)
+pub struct Playback {
+    pub gain: Gain
+    pub stereo: bool = false
+    pub loops: bool = false
+}
+
+/// A handle to one started voice. Use it only with the mix that returned it. It goes stale when the voice
+/// ends or is stopped. A stale handle does nothing, even after a new voice takes its place.
+@derive(Copy, Eq)
+pub struct Voice {
+    priv slot: u64
+    priv id: u64
+}
+
+/// A gain with 16 fraction bits.
+@derive(Copy, Eq)
+priv struct Level {
+    left: i32
+    right: i32
+}
+
+// Free while at == end.
+@derive(Copy)
+priv struct Slot {
+    // The handle that controls it, or 0 for none.
+    id: u64
     index: u64
     at: u64
     end: u64
     // Bytes per frame: two for mono, four for stereo.
     frame: u64
+    loops: bool
+    from: Level
+    to: Level
+    // Frames left until the gain reaches `to`.
+    ramp: u32
+    // Free the slot when the ramp ends.
+    stops: bool
 }
 
-/// Four offline voices, each mono or stereo, for 48 kHz signed 16-bit little-endian PCM.
+/// The mixer for live and recorded sound, for 48 kHz signed 16-bit little-endian PCM.
 /// Stereo interleaves left then right.
-/// The caller owns the bank and must keep playing cues unchanged at their indexes.
+///
+/// It has 32 voices for `start`, and four more for `play` and `play_stereo`.
+/// The caller owns the bank of cues, which the mixer never copies. Append to it freely, but
+/// keep playing cues unchanged at their indexes.
+///
+/// Output depends only on the calls made and the frame each was made at. How the frames are
+/// split into blocks changes nothing, and every platform gives the same bytes.
+///
+/// Voices add up. A sum whose peak stays under three quarters of full scale is untouched. A
+/// louder one is turned down at once, never past full scale, and recovers over about a tenth of a
+/// second. Both sides are turned down together, so positions hold.
 pub struct Mix {
-    priv voices: [Voice; 4]
+    priv slots: [Slot; 36]
+    priv started: u64
+    // Recent peak of the sum, in samples.
+    priv peak: i64
 }
 
 /// Start silent. All playback state fits in the mixer.
 pub fn Mix.new() -> Mix {
-    let idle = Voice { index: 0, at: 0, end: 0, frame: 2 }
-    Mix { voices: [idle, idle, idle, idle] }
-}
-
-/// Start the zero-based mono cue at the next sample. Return false without changing
-/// playback for a missing, empty, odd-sized or over-three-second cue, or four busy voices.
-pub fn Mix.play(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
-    start(mut mix, index, bank, 2)
-}
-
-/// Start the zero-based stereo cue at the next sample. It shares the four voices with
-/// play. Return false without changing playback for a missing, empty or over-three-second
-/// cue, a partial four-byte frame, or four busy voices.
-pub fn Mix.play_stereo(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
-    start(mut mix, index, bank, 4)
-}
-
-priv fn start(mut mix: Mix, index: u64, bank: [std.bytes.Bytes], frame: u64) -> bool {
-    if index >= bank.len() { return false }
-    let end = bank[index].len()
-    if end == 0 || end % frame != 0 || end > 144000 * frame { return false }
-    for voice in mut mix.voices {
-        if voice.at == voice.end {
-            voice = Voice { index, at: 0, end, frame }
-            return true
-        }
+    let silent = Level { left: 0, right: 0 }
+    let idle = Slot {
+        id: 0, index: 0, at: 0, end: 0, frame: 2, loops: false,
+        from: silent, to: silent, ramp: 0, stops: false,
     }
-    false
+    Mix { slots: [idle; 36], started: 0, peak: 0 }
 }
 
-/// Overwrite pcm with the next mono block, including silence. A stereo voice adds the
-/// average of its two channels. Apply one eighth gain to the sum, rounding once toward
-/// zero. An odd output length or a missing or resized active cue returns false without
-/// writing output or advancing any voice.
+/// Start the zero-based cue at the next frame, at its full gain. Return its handle, or none
+/// without changing playback for a missing or empty cue, a partial frame, a cue over 60 seconds,
+/// or 32 busy voices. A stopped voice stays busy until its fade ends.
+pub fn Mix.start(mut mix: Mix, index: u64, bank: [std.bytes.Bytes], playback: Playback) -> Option<Voice> {
+    let frame: u64 = if playback.stereo { 4 } else { 2 }
+    if !fits(index, bank, frame, MAX_CUE) { return .None }
+    let .Some(slot) = free(mix, CUES, CUES + VOICES) else { return .None }
+    mix.started += 1
+    let id = mix.started
+    let gain = level(playback.gain)
+    mix.slots[slot] = Slot {
+        id, index, at: 0, end: bank[index].len(), frame, loops: playback.loops,
+        from: gain, to: gain, ramp: 0, stops: false,
+    }
+    .Some(Voice { slot, id })
+}
+
+/// Move a voice to a new gain in a straight line over the next 256 frames. A change made
+/// during another one starts from the gain reached so far. Return false for a stale handle.
+/// Call it once per tick to follow a moving source. To fade in, start at zero gain.
+pub fn Mix.set_gain(mut mix: Mix, voice: Voice, gain: Gain) -> bool {
+    if !mix.playing(voice) { return false }
+    let to = level(gain)
+    // A ramp that already leads there keeps its pace.
+    if mix.slots[voice.slot].to != to { head(mut mix.slots[voice.slot], to) }
+    true
+}
+
+/// Fade a voice to silence over the next 256 frames. The handle is stale at once.
+/// Return false for a handle that already was.
+pub fn Mix.stop(mut mix: Mix, voice: Voice) -> bool {
+    if !mix.playing(voice) { return false }
+    head(mut mix.slots[voice.slot], Level { left: 0, right: 0 })
+    mix.slots[voice.slot].id = 0
+    mix.slots[voice.slot].stops = true
+    true
+}
+
+/// Whether the voice has frames left to mix and was not stopped. With `feed`, its last frames
+/// can still be waiting for the device.
+pub fn Mix.playing(mix: Mix, voice: Voice) -> bool {
+    let slot = mix.slots[voice.slot]
+    slot.id == voice.id && slot.at != slot.end
+}
+
+/// Start the zero-based mono cue at the next sample, at one eighth gain. Return false without
+/// changing playback for a missing, empty, odd-sized or over-three-second cue, or four busy
+/// voices.
+pub fn Mix.play(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
+    play_eighth(mut mix, index, bank, 2)
+}
+
+/// Start the zero-based stereo cue at the next sample, at one eighth gain. It shares the four
+/// voices with play. Return false without changing playback for a missing, empty or
+/// over-three-second cue, a partial four-byte frame, or four busy voices.
+pub fn Mix.play_stereo(mut mix: Mix, index: u64, bank: [std.bytes.Bytes]) -> bool {
+    play_eighth(mut mix, index, bank, 4)
+}
+
+/// Overwrite pcm with the next mono block, including silence. Each sample is the average of
+/// the two sides, rounded once toward zero. An odd output length or a missing or resized active
+/// cue returns false without writing output or advancing any voice.
 pub fn Mix.render(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -> bool {
     if pcm.len() % 2 != 0 || !intact(mix, bank) { return false }
+    let left: [i64; 256] = [0; 256]
+    let right: [i64; 256] = [0; 256]
     let at: u64 = 0
     while at < pcm.len() {
-        let (left, right) = next(mut mix, bank)
-        // A mono voice counts once per side, so halving the total averages both kinds.
-        std.bytes.store_u16_le_slice(mut pcm, at, ((left + right) / 16).to_u16())
-        at = at + 2
+        let frames = std.num.min(BLOCK, (pcm.len() - at) / 2)
+        sum(mut mix, bank, mut left[..frames], mut right[..frames])
+        for i in 0..frames {
+            let middle = (left[i] + right[i]) / (2 * ONE)
+            let (out, _) = limit(mut mix.peak, middle, middle)
+            std.bytes.store_u16_le_slice(mut pcm, at + 2 * i, out.to_u16())
+        }
+        at += 2 * frames
     }
     true
 }
 
-/// Overwrite pcm with the next stereo block, including silence. A mono voice adds the
-/// same samples to both channels. Apply one eighth gain to each channel's sum, rounding
-/// toward zero. A partial four-byte output frame or a missing or resized active cue
-/// returns false without writing output or advancing any voice.
+/// Overwrite pcm with the next stereo block, including silence, rounding toward zero. A mono
+/// voice adds the same samples to both channels, each at its own gain. A partial four-byte output
+/// frame or a missing or resized active cue returns false without writing output or advancing any
+/// voice.
 /// Blocks from render and render_stereo can alternate. Both advance one frame per sample time.
 pub fn Mix.render_stereo(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -> bool {
     if pcm.len() % 4 != 0 || !intact(mix, bank) { return false }
+    let left: [i64; 256] = [0; 256]
+    let right: [i64; 256] = [0; 256]
     let at: u64 = 0
     while at < pcm.len() {
-        let (left, right) = next(mut mix, bank)
-        std.bytes.store_u16_le_slice(mut pcm, at, (left / 8).to_u16())
-        std.bytes.store_u16_le_slice(mut pcm, at + 2, (right / 8).to_u16())
-        at = at + 4
+        let frames = std.num.min(BLOCK, (pcm.len() - at) / 4)
+        sum(mut mix, bank, mut left[..frames], mut right[..frames])
+        for i in 0..frames {
+            let (l, r) = limit(mut mix.peak, left[i] / ONE, right[i] / ONE)
+            std.bytes.store_u16_le_slice(mut pcm, at + 4 * i, l.to_u16())
+            std.bytes.store_u16_le_slice(mut pcm, at + 4 * i + 2, r.to_u16())
+        }
+        at += 4 * frames
     }
     true
+}
+
+/// Render and queue stereo blocks until `lead` frames wait for the device. Call it
+/// once per tick on the main thread. The device then plays exactly what `render_stereo` gives
+/// for the same calls at the same frames.
+///
+/// A change is heard after the queued frames, and the sound breaks up if the next call comes
+/// later than they last. At 60 Hz, 2,400 frames (50 ms) cover two missed ticks. Pass a longer
+/// lead once before work that blocks the thread, such as loading.
+///
+/// Return false without advancing any voice when no session is open, for a lead over ten
+/// seconds, or for a missing or resized active cue. A queue failure also returns false and
+/// loses one block of up to 256 frames.
+pub fn Mix.feed(mut mix: Mix, bank: [std.bytes.Bytes], lead: u64) -> bool needs { Output } {
+    if lead > MAX_LEAD { return false }
+    let waiting = Output.queued()
+    if waiting < 0 { return false }
+    let pcm: [u8; 1024] = [0; 1024]
+    let ahead = waiting.to_u64()
+    while ahead < lead {
+        let frames = std.num.min(BLOCK, lead - ahead)
+        if !mix.render_stereo(bank, mut pcm[..frames * 4]) || !Output.queue(pcm[..frames * 4]) { return false }
+        ahead += frames
+    }
+    true
+}
+
+priv fn play_eighth(mut mix: Mix, index: u64, bank: [std.bytes.Bytes], frame: u64) -> bool {
+    if !fits(index, bank, frame, 144000) { return false }
+    let .Some(slot) = free(mix, 0, CUES) else { return false }
+    let eighth = level(Gain.pan(0.125, 0.0))
+    mix.slots[slot] = Slot {
+        id: 0, index, at: 0, end: bank[index].len(), frame, loops: false,
+        from: eighth, to: eighth, ramp: 0, stops: false,
+    }
+    true
+}
+
+/// Whether the bank has this cue in whole frames, at least one and at most `longest`.
+priv fn fits(index: u64, bank: [std.bytes.Bytes], frame: u64, longest: u64) -> bool {
+    if index >= bank.len() { return false }
+    let end = bank[index].len()
+    end != 0 && end % frame == 0 && end <= longest * frame
+}
+
+priv fn free(mix: Mix, first: u64, end: u64) -> Option<u64> {
+    for i in first..end {
+        if mix.slots[i].at == mix.slots[i].end { return .Some(i) }
+    }
+    .None
 }
 
 /// Whether every active cue is still in the bank at the size it started with.
 priv fn intact(mix: Mix, bank: [std.bytes.Bytes]) -> bool {
-    for voice in mix.voices {
-        if voice.at == voice.end { continue }
-        if voice.index >= bank.len() || bank[voice.index].len() != voice.end { return false }
+    for slot in mix.slots {
+        if slot.at == slot.end { continue }
+        if slot.index >= bank.len() || bank[slot.index].len() != slot.end { return false }
     }
     true
 }
 
-/// Sum the next frame of every active voice into (left, right) and advance them.
-priv fn next(mut mix: Mix, bank: [std.bytes.Bytes]) -> (i32, i32) {
-    let left: i32 = 0
-    let right: i32 = 0
-    for voice in mut mix.voices {
-        if voice.at == voice.end { continue }
-        let first = std.bytes.load_i16_le(bank[voice.index], voice.at).to_i32()
-        left = left + first
-        right = right + if voice.frame == 2 { first } else {
-            std.bytes.load_i16_le(bank[voice.index], voice.at + 2).to_i32()
-        }
-        voice.at = voice.at + voice.frame
+/// Clamp to 0..1, with not-a-number as 0.
+priv fn unit(x: f32) -> f32 {
+    if x >= 1.0 { 1.0 } else if x > 0.0 { x } else { 0.0 }
+}
+
+priv fn level(gain: Gain) -> Level {
+    Level {
+        left: (unit(gain.left) * 65536.0 + 0.5).to_i32(),
+        right: (unit(gain.right) * 65536.0 + 0.5).to_i32(),
     }
-    (left, right)
+}
+
+/// The gain for the next frame.
+priv fn Slot.level(slot: Slot) -> Level {
+    if slot.ramp == 0 { return slot.to }
+    let left = slot.ramp.to_i32()
+    let whole = RAMP.to_i32()
+    Level {
+        left: slot.to.left + (slot.from.left - slot.to.left) * left / whole,
+        right: slot.to.right + (slot.from.right - slot.to.right) * left / whole,
+    }
+}
+
+/// Ramp to a gain from the current one.
+priv fn head(mut slot: Slot, to: Level) {
+    slot.from = slot.level()
+    slot.to = to
+    slot.ramp = RAMP
+}
+
+/// Overwrite both sides with the sum of the next frames of every voice and advance them.
+priv fn sum(mut mix: Mix, bank: [std.bytes.Bytes], mut left: [i64], mut right: [i64]) {
+    for i in 0..left.len() {
+        left[i] = 0
+        right[i] = 0
+    }
+    for slot in mut mix.slots {
+        if slot.at != slot.end { add(mut slot, bank[slot.index], mut left, mut right) }
+    }
+}
+
+/// Add one voice in runs that a loop point, a ramp's end or the block's end cuts short.
+priv fn add(mut slot: Slot, cue: [u8], mut left: [i64], mut right: [i64]) {
+    let done: u64 = 0
+    while done < left.len() && slot.at != slot.end {
+        let run = std.num.min(left.len() - done, (slot.end - slot.at) / slot.frame)
+        if slot.ramp > 0 { run = std.num.min(run, slot.ramp.to_u64()) }
+        let data = cue[slot.at..slot.at + run * slot.frame]
+        let second = slot.frame - 2
+        for i in 0..run {
+            let gain = slot.level()
+            let at = i * slot.frame
+            left[done + i] += std.bytes.load_i16_le(data, at).to_i64() * gain.left.to_i64()
+            right[done + i] += std.bytes.load_i16_le(data, at + second).to_i64() * gain.right.to_i64()
+            if slot.ramp > 0 { slot.ramp -= 1 }
+        }
+        slot.at += run * slot.frame
+        done += run
+        if slot.stops && slot.ramp == 0 {
+            slot.at = slot.end
+        } else if slot.loops && slot.at == slot.end {
+            slot.at = 0
+        }
+    }
+}
+
+/// Turn a frame down so that its recent peak fits. The peak rises at once and falls by
+/// 1/4096 per frame. Above the knee the output peak approaches full scale without reaching it.
+priv fn limit(mut peak: i64, left: i64, right: i64) -> (i64, i64) {
+    peak = std.num.max(peak - peak / 4096, std.num.max(left.abs(), right.abs()))
+    if peak <= KNEE { return (left, right) }
+    let over = peak - KNEE
+    let fits = KNEE + over * ROOM / (over + ROOM)
+    (left * fits / peak, right * fits / peak)
 }

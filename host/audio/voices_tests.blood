@@ -1,0 +1,292 @@
+namespace audio
+
+priv fn samples(values: [i16]) -> std.bytes.Bytes {
+    let cue = std.bytes.Bytes.new()
+    for value in values { cue.push_u16_le(value.to_u16()) }
+    cue
+}
+
+/// A mono cue holding one value.
+priv fn flat(frames: u64, value: i16) -> std.bytes.Bytes { samples(Vec.filled<i16>(frames, value)) }
+
+priv fn full(loops: bool) -> Playback { Playback { gain: Gain.pan(1.0, 0.0), loops } }
+
+/// Render stereo frames and return one side of each.
+priv fn side(mut mix: Mix, bank: [std.bytes.Bytes], frames: u64, right: bool) -> Vec<i16> {
+    let pcm = Vec.filled<u8>(frames * 4, 1)
+    assert mix.render_stereo(bank, mut pcm)
+    let out: Vec<i16> = []
+    let offset: u64 = if right { 2 } else { 0 }
+    for i in 0..frames { out.push(std.bytes.load_i16_le(pcm, i * 4 + offset)) }
+    out
+}
+
+test "a loop repeats without a gap across every block border" {
+    let bank: Vec<std.bytes.Bytes> = [samples([10, 20, 30, 40, 50, 60, 70])]
+    let mix = Mix.new()
+    let .Some(voice) = mix.start(0, bank, full(true)) else { assert false; return }
+    let at: u64 = 0
+    // Blocks of 1 to 40 frames, then one past the mixer's own block of 256.
+    for size in 1..=41 {
+        for value in side(mut mix, bank, if size == 41 { 700 } else { size }, false) {
+            assert value.to_u64() == (at % 7 + 1) * 10
+            at += 1
+        }
+    }
+    assert mix.playing(voice)
+}
+
+test "a cue without a loop ends on its last frame and its handle goes stale" {
+    let bank: Vec<std.bytes.Bytes> = [samples([5, 6, 7])]
+    let mix = Mix.new()
+    let .Some(voice) = mix.start(0, bank, full(false)) else { assert false; return }
+    assert side(mut mix, bank, 2, false) == [5, 6]
+    assert mix.playing(voice)
+    assert side(mut mix, bank, 3, false) == [7, 0, 0]
+    assert !mix.playing(voice)
+    assert !mix.set_gain(voice, Gain.pan(1.0, 0.0))
+    assert !mix.stop(voice)
+}
+
+test "a gain change ramps in even steps and can turn around halfway" {
+    let bank: Vec<std.bytes.Bytes> = [flat(480, 16000)]
+    let mix = Mix.new()
+    let .Some(voice) = mix.start(0, bank, Playback { gain: Gain.pan(0.0, 0.0), loops: true })
+        else { assert false; return }
+    assert mix.set_gain(voice, Gain.pan(1.0, 0.0))
+    let heard = side(mut mix, bank, 100, false)
+    assert heard[0] == 0
+    // Asking for the same gain again must not restart the ramp.
+    assert mix.set_gain(voice, Gain.pan(1.0, 0.0))
+    for value in side(mut mix, bank, 50, false) { heard.push(value) }
+    let top = heard[149]
+    assert mix.set_gain(voice, Gain.pan(0.5, 0.0))
+    for value in side(mut mix, bank, 300, false) { heard.push(value) }
+    assert top == 9312
+    assert heard[150] == 9375
+    assert heard[449] == 8000
+    for i in 1..heard.len() {
+        // A full ramp climbs 16000 in 256 steps, so no step exceeds 63.
+        assert std.num.max(heard[i], heard[i - 1]) - std.num.min(heard[i], heard[i - 1]) <= 63
+    }
+}
+
+test "a stop fades out, frees the voice and never touches the next one" {
+    let bank: Vec<std.bytes.Bytes> = [flat(480, 16000), flat(480, 100)]
+    let mix = Mix.new()
+    let .Some(old) = mix.start(0, bank, full(true)) else { assert false; return }
+    let _ = side(mut mix, bank, 10, false)
+    assert mix.stop(old)
+    assert !mix.playing(old)
+    assert !mix.stop(old)
+    let fade = side(mut mix, bank, 260, false)
+    assert fade[0] == 16000
+    for i in 1..260 {
+        assert fade[i] <= fade[i - 1] && fade[i - 1] - fade[i] <= 63
+    }
+    assert fade[255] > 0 && fade[256] == 0
+    // The new voice takes the same place. The old handle must not reach it.
+    let .Some(new) = mix.start(1, bank, full(true)) else { assert false; return }
+    assert new.slot == old.slot && new != old
+    assert !mix.playing(old)
+    assert !mix.set_gain(old, Gain.pan(0.0, 0.0))
+    assert !mix.stop(old)
+    assert side(mut mix, bank, 2, false) == [100, 100]
+    assert mix.playing(new)
+}
+
+test "a stop during a fade to silence goes on from the gain reached" {
+    let bank: Vec<std.bytes.Bytes> = [flat(480, 16000)]
+    let mix = Mix.new()
+    let .Some(voice) = mix.start(0, bank, full(true)) else { assert false; return }
+    assert mix.set_gain(voice, Gain.pan(0.0, 0.0))
+    let before = side(mut mix, bank, 129, false)
+    assert mix.stop(voice)
+    let after = side(mut mix, bank, 257, false)
+    assert before[128] == 8000 && after[0] <= 8000 && after[0] >= 7937
+    assert after[256] == 0
+}
+
+test "pan keeps the nearer side level, and a stereo cue keeps its sides" {
+    let bank: Vec<std.bytes.Bytes> = [flat(4, 1000), samples([400, -800, 400, -800])]
+    let mix = Mix.new()
+    let place: [f32; 5] = [-1.0, -0.5, 0.0, 0.25, 1.0]
+    let left: Vec<i16> = [500, 500, 500, 375, 0]
+    let right: Vec<i16> = [0, 250, 500, 500, 500]
+    for i in 0..5 {
+        let mono = Mix.new()
+        let _ = mono.start(0, bank, Playback { gain: Gain.pan(0.5, place[i]) })
+        let pcm: [u8; 4] = [0, 0, 0, 0]
+        assert mono.render_stereo(bank, mut pcm)
+        assert std.bytes.load_i16_le(pcm, 0) == left[i]
+        assert std.bytes.load_i16_le(pcm, 2) == right[i]
+    }
+    let playback = Playback { gain: Gain { left: 0.5, right: 0.25 }, stereo: true }
+    assert mix.start(1, bank, playback).is_some()
+    let pcm: [u8; 4] = [0, 0, 0, 0]
+    assert mix.render_stereo(bank, mut pcm)
+    assert std.bytes.load_i16_le(pcm, 0) == 200
+    assert std.bytes.load_i16_le(pcm, 2) == -200
+    // A mono block averages the sides after their gains.
+    let mono: [u8; 2] = [9, 9]
+    assert mix.render(bank, mut mono)
+    assert std.bytes.eq(mono, [0, 0])
+}
+
+test "gains outside the range take the nearest end" {
+    let bank: Vec<std.bytes.Bytes> = [flat(1, 1000)]
+    for (gain, want) in [
+        (Gain { left: 7.0, right: -3.0 }, (1000i16, 0i16)),
+        (Gain { left: std.f32.NAN, right: std.f32.INFINITY }, (0i16, 1000i16)),
+        (Gain.pan(1.0, -9.0), (1000i16, 0i16)),
+        (Gain.pan(1.0, std.f32.NAN), (0i16, 0i16)),
+    ] {
+        let mix = Mix.new()
+        assert mix.start(0, bank, Playback { gain }).is_some()
+        let pcm: [u8; 4] = [0, 0, 0, 0]
+        assert mix.render_stereo(bank, mut pcm)
+        assert (std.bytes.load_i16_le(pcm, 0), std.bytes.load_i16_le(pcm, 2)) == want
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill_voices(bank: [std.bytes.Bytes], mut pcm: [u8]) {
+    let mix = Mix.new()
+    let .Some(first) = mix.start(0, bank, full(true)) else { assert false; return }
+    for _ in 1..VOICES { assert mix.start(0, bank, full(true)).is_some() }
+    assert mix.start(0, bank, full(true)).is_none()
+    // The four voices of play are separate.
+    for _ in 0..4 { assert mix.play(0, bank) }
+    assert !mix.play(0, bank)
+    assert mix.playing(first)
+    // A stopped voice is free once its fade was mixed.
+    assert mix.stop(first)
+    assert mix.start(0, bank, full(true)).is_none()
+    assert mix.render_stereo(bank, mut pcm[..1020])
+    assert mix.start(0, bank, full(true)).is_none()
+    assert mix.render_stereo(bank, mut pcm[..4])
+    let .Some(next) = mix.start(0, bank, full(true)) else { assert false; return }
+    assert mix.playing(next) && !mix.playing(first)
+}
+
+test "start refuses a voice beyond 32 and bad cues without allocations" {
+    let pcm = Vec.filled<u8>(1024, 0)
+    fill_voices([flat(300, 1)], mut pcm)
+    let bank: Vec<std.bytes.Bytes> = [samples([]), std.bytes.Bytes.zeroed(3), std.bytes.Bytes.zeroed(6)]
+    let mix = Mix.new()
+    let stereo = Playback { gain: Gain.pan(1.0, 0.0), stereo: true }
+    for index in 0..4 {
+        assert mix.start(index, bank, stereo).is_none()
+        if index != 2 { assert mix.start(index, bank, full(true)).is_none() }
+    }
+}
+
+test "cues last up to 60 seconds, mono or stereo" {
+    let longest = std.bytes.Bytes.zeroed(MAX_CUE * 4)
+    longest.put_u16_le(MAX_CUE * 4 - 4, 300)
+    longest.put_u16_le(MAX_CUE * 4 - 2, 500)
+    let bank: Vec<std.bytes.Bytes> = [
+        longest, std.bytes.Bytes.zeroed(MAX_CUE * 4 + 4), std.bytes.Bytes.zeroed(MAX_CUE * 2 + 2),
+    ]
+    let mix = Mix.new()
+    let stereo = Playback { gain: Gain.pan(1.0, 0.0), stereo: true }
+    assert mix.start(1, bank, stereo).is_none()
+    assert mix.start(2, bank, full(false)).is_none()
+    let .Some(voice) = mix.start(0, bank, stereo) else { assert false; return }
+    let pcm = Vec.filled<u8>(48000 * 4, 0)
+    for _ in 0..60 {
+        assert mix.playing(voice)
+        assert mix.render_stereo(bank, mut pcm)
+    }
+    assert std.bytes.load_i16_le(pcm, 191996) == 300
+    assert std.bytes.load_i16_le(pcm, 191998) == 500
+    assert !mix.playing(voice)
+}
+
+test "a loud sum is turned down smoothly, keeps its shape and recovers" {
+    // Rises from -32768 to 32512 and falls back.
+    let wave: Vec<i16> = []
+    for i in 0..256 { wave.push((i.to_i32() * 256 - 32768).to_i16()) }
+    for i in 0..256 { wave.push((32512 - i.to_i32() * 256).to_i16()) }
+    let bank: Vec<std.bytes.Bytes> = [samples(wave), flat(48000, 1000)]
+    let mix = Mix.new()
+    let voices: Vec<Voice> = []
+    for _ in 0..VOICES {
+        if mix.start(0, bank, full(true)) is .Some(voice) { voices.push(voice) }
+    }
+    let _ = side(mut mix, bank, 512, false)
+    let loud = side(mut mix, bank, 512, false)
+    let flat_steps: u64 = 0
+    for i in 1..512 {
+        assert loud[i].to_i32() >= -32767 && loud[i].to_i32() <= 32767
+        // Clipping would hold nearly every frame at full scale. Only the tips may touch.
+        if loud[i] == loud[i - 1] { flat_steps += 1 }
+        assert (loud[i].to_i32() - loud[i - 1].to_i32()).abs() < 600
+    }
+    assert flat_steps <= 10
+    for voice in voices { assert mix.stop(voice) }
+    let _ = side(mut mix, bank, 256, false)
+    assert mix.start(1, bank, full(true)).is_some()
+    assert side(mut mix, bank, 1, false)[0] < 1000
+    let _ = side(mut mix, bank, 24000, false)
+    assert side(mut mix, bank, 1, false)[0] == 1000
+}
+
+/// One second of changes at fixed frames, rendered in blocks whose sizes follow the seed.
+priv fn second(bank: [std.bytes.Bytes], seed: u64) -> u64 {
+    let mix = Mix.new()
+    let hash = std.hash.Xxh64.new(0)
+    let pcm = Vec.filled<u8>(4000, 0)
+    let voices: Vec<Voice> = []
+    let random = seed
+    for tick in 0..60 {
+        for i in 0..5 {
+            let playback = Playback { gain: Gain.pan(0.4, i.to_f32() / 2.0 - 1.0), stereo: i == 1, loops: i == 2 }
+            if mix.start(i % 2, bank, playback) is .Some(voice) { voices.push(voice) }
+        }
+        let _ = mix.play(0, bank)
+        let _ = mix.set_gain(voices[tick], Gain.pan(0.9, 0.5))
+        let _ = mix.stop(voices[tick * 2])
+        let left: u64 = 800
+        while left > 0 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let frames = if seed == 0 { 800 } else { std.num.min(left, (random >> 40) % 1000 + 1) }
+            assert mix.render_stereo(bank, mut pcm[..frames * 4])
+            hash.update(pcm[..frames * 4])
+            left -= frames
+        }
+    }
+    hash.finish()
+}
+
+test "block sizes never change the sound" (seed: u64) {
+    let wave: Vec<i16> = []
+    for i in 0..5000 { wave.push(((i * 7919 % 40000).to_i32() - 20000).to_i16()) }
+    let bank: Vec<std.bytes.Bytes> = [samples(wave), samples(wave[..3002])]
+    assert second(bank, seed) == second(bank, 0)
+}
+
+test "feed keeps the lead, and refuses a closed session without moving the mix" {
+    provide { std.sys.Host, Output } {
+        let bank: Vec<std.bytes.Bytes> = [flat(600, 100)]
+        let mix = Mix.new()
+        let .Some(voice) = mix.start(0, bank, full(false)) else { assert false; return }
+        Output.close()
+        for _ in 0..3 { assert !mix.feed(bank, 1024) }
+        assert mix.playing(voice)
+        if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
+        assert Output.open()
+        defer Output.close()
+        assert !mix.feed(bank, MAX_LEAD + 1)
+        assert !mix.feed([], 1024)
+        assert mix.feed(bank, 0)
+        assert mix.playing(voice)
+        assert Output.queued() == 0
+        // The cue of 600 frames ends within the lead.
+        assert mix.feed(bank, 48000)
+        assert !mix.playing(voice)
+        assert Output.queued() > 24000 && Output.queued() <= 48000
+        // The device has taken an odd number of frames by now. The longest lead must still fit.
+        assert mix.feed(bank, MAX_LEAD)
+    }
+}
