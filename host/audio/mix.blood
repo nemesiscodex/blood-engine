@@ -220,11 +220,16 @@ pub fn Mix.render_stereo(mut mix: Mix, bank: [std.bytes.Bytes], mut pcm: [u8]) -
 ///
 /// Return false without advancing any voice when no session is open, for a lead over ten
 /// seconds, or for a missing or resized active cue. A queue failure also returns false and
-/// loses one block of up to 256 frames.
+/// loses one block of up to 256 frames, or the whole lead when no frames were waiting.
 pub fn Mix.feed(mut mix: Mix, bank: [std.bytes.Bytes], lead: u64) -> bool needs { Output } {
     if lead > MAX_LEAD { return false }
     let waiting = Output.queued()
     if waiting < 0 { return false }
+    if waiting == 0 && lead > 0 {
+        // The device already waits, so it could run dry between two blocks. Hand over the whole lead at once.
+        let all = Vec.filled<u8>(lead * 4, 0)
+        return mix.render_stereo(bank, mut all) && Output.queue(all)
+    }
     let pcm: [u8; 1024] = [0; 1024]
     let ahead = waiting.to_u64()
     while ahead < lead {

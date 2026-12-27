@@ -1433,7 +1433,9 @@ with it returns false and does nothing, also after a new voice took its place.
 `feed` runs on the main thread. It mixes blocks of up to 256 frames until
 `lead` frames wait, and SDL's audio thread only takes finished blocks. A change
 is heard after the frames that already wait. If the next `feed` comes later than
-they last, the sound breaks up. Raise the lead once before you load a scene, up to ten seconds.
+they last, there is a gap of silence. That call then hands over the whole lead in
+one piece, as the first one does, and the sound goes on where it stopped. Raise
+the lead once before you load a scene, up to ten seconds.
 `feed` returns false without an open session and then no voice advances. If game
 logic waits for `playing`, call `render_stereo` once per tick instead.
 
