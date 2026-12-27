@@ -38,6 +38,19 @@ test "output formats need post and a value their output can hold" {
     }
 }
 
+test "only surface sessions accept the pre-pass" {
+    provide { Gpu } {
+        let target = plain()
+        assert target.prepass == 0
+        target.prepass = 1
+        assert !Gpu.reserve(3, target, false) && error_text().contains("prepass must be 0")
+        for value in [2u32, std.u32.MAX] {
+            target.prepass = value
+            assert refused(target, "prepass must be 0, or 1")
+        }
+    }
+}
+
 test "sessions take 1, 2 or 4 samples" {
     provide { Gpu } {
         for samples in [0u32, 3, 5, 8, std.u32.MAX] {

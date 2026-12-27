@@ -10,7 +10,8 @@ compile() {
     shift 2
     glslc "$@" "lean/$source" -o "$name.spv"
     if [ "$(uname -s)" = Darwin ]; then
-        spirv-cross "$name.spv" --msl --msl-decoration-binding --output "$name.metal"
+        # An invariant position needs Metal 2.1.
+        spirv-cross "$name.spv" --msl --msl-version 20100 --msl-decoration-binding --output "$name.metal"
     fi
 }
 # Every directory holds the shaders of one kind of session beside its own copy of the program.
@@ -19,10 +20,33 @@ directory() {
     mkdir -p "$out"
     cp target/lean "$out/lean"
 }
+post() {
+    compile ../probe/post.vert "$out/post.vert"
+    compile show.frag "$out/post.frag"
+}
 directory formats
 compile flat.vert "$out/surface.vert"
-compile flat.frag "$out/surface.frag"
-compile ../probe/post.vert "$out/post.vert"
-compile show.frag "$out/post.frag"
+compile flat.frag "$out/surface.frag" -DPOST
+post
 "$out/lean" --formats
+# Shader 1 has holes, so the pre-pass must leave out everything it draws.
+for mode in prepass prepass-post; do
+    directory "$mode"
+    define=-DDIRECT
+    if [ "$mode" = prepass-post ]; then
+        define=-DPOST
+        post
+    fi
+    sh gpu/shaders.sh gpu "$out" depth
+    compile flat.vert "$out/surface.vert"
+    compile flat.frag "$out/surface.frag" "$define"
+    compile flat.frag "$out/surface_1.frag" "$define" -DHOLES
+    sh gpu/instance.sh gpu surface lean/flat.vert "$out" -DPLACED
+    "$out/lean" "--$mode"
+done
+directory refuse
+sh gpu/shaders.sh gpu "$out" depth
+compile flat.vert "$out/surface.vert" -DVARIANT
+compile flat.frag "$out/surface.frag"
+"$out/lean" --refuse-prepass 2>"$out/refused.log"
 echo "Lean frame options passed."

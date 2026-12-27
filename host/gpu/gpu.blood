@@ -58,6 +58,15 @@ pub struct Target {
     /// Format of output 1 with post: TARGET_RGBA16F, TARGET_RGBA8 or TARGET_RG16F. The same
     /// checks apply.
     pub second_format: u32 = TARGET_RGBA16F
+    /// 1 draws opaque spans and meshes into depth first, then shades only what stays visible with
+    /// an equal test. Default 0 shades in submission order. Reject other values, and 1 on solid
+    /// sessions. Frames without depth ignore it.
+    ///
+    /// Loads depth.frag from beside the executable. Every surface vertex shader must declare
+    /// `invariant gl_Position;`, or opening it fails. Spans and meshes whose fragment shader
+    /// contains discard, writes depth or uses the sample mask stay out and draw as before. The host
+    /// reads that from the shader. Of two opaque surfaces at exactly equal depth the last one shows.
+    pub prepass: u32 = 0
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.

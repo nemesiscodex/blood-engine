@@ -760,6 +760,7 @@ the same pixels as before.
 | Option | What it saves | Worth it on |
 | --- | --- | --- |
 | `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
+| `prepass` | Shading of hidden surfaces | Desktop GPUs with costly shaders. Measure first |
 
 `./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
 
@@ -792,6 +793,32 @@ defaults and 8 with the small formats.
 - No shader changes. Post reads both outputs at the same bindings.
 - The host always resolves inside the render pass and discards the samples. A tile GPU
   therefore never writes them out. SDL has no memoryless textures, so they still take memory there.
+
+### Draw depth first
+
+A desktop GPU shades every opaque surface that is nearest so far, so a scene drawn back to
+front shades each pixel many times. `prepass: 1` draws all opaque triangles into depth first,
+without color, and then shades only the visible ones.
+
+1. Add `invariant gl_Position;` to every surface vertex shader, also to the one you give to
+   `instance.sh`. Both passes must compute the same depth to the last bit. The host reads the
+   shader and refuses the session without it.
+2. Compile the empty fragment shader: `sh "$src/shaders.sh" "$src" target depth`.
+3. On macOS pass `--msl-version 20100` to SPIRV-Cross for those vertex shaders.
+   `instance.sh` does that by itself.
+4. Set `prepass: 1`.
+
+- **Holes stay out.** The host looks for `discard`, `gl_FragDepth` and `gl_SampleMask` in each
+  fragment shader. Spans and meshes with such a shader draw as before, after the pre-pass. One
+  `discard` in the main shader keeps the whole scene out, even in a branch that never runs.
+  [Give holes their own shader](#keep-the-main-shader-small) and use `#if` for the variants.
+- **Blending** stays out too and sees the finished depth.
+- **Equal depths.** Without the pre-pass the first of two surfaces at the same depth shows,
+  with it the last.
+- **Cost.** All opaque vertices run twice. A tile GPU already hides covered surfaces by itself,
+  so expect a loss there.
+- **Metal.** SDL compiles shaders without the option that makes `invariant` binding there. Run
+  `./host/lean-check` on the Mac you target. If its pre-pass step fails, leave this off.
 
 ## Draw a 2D overlay
 

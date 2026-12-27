@@ -8,7 +8,7 @@ typedef struct {
     Uint32 width, height;
     float r, g, b;
     Uint32 samples, post, shadow_size, uniform_vec4s, prefilter;
-    Uint32 scene_format, second_format;
+    Uint32 scene_format, second_format, prepass;
 } Target;
 
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
