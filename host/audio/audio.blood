@@ -1,6 +1,7 @@
 namespace audio
 
-/// One main-thread session for up to four overlapping sound cues.
+/// The main thread's session with the default playback device. It plays the blocks that a `Mix`
+/// has finished, and up to four short cues on its own.
 pub extern service Output {
     /// Open the default playback device. Return false on a second open or device failure.
     fn open() -> bool = "audio_open"
@@ -15,6 +16,14 @@ pub extern service Output {
     /// Return false for empty input, a partial four-byte frame, more than 576,000 bytes,
     /// a closed session, four busy voices or a queue failure.
     fn play_stereo(samples: [u8]) -> bool = "audio_play_stereo"
-    /// Discard pending cues and release the session. Safe to call again.
+    /// Copy the next finished block of the same stereo PCM. Blocks play back to back at full
+    /// level, added to any cues from play. `Mix.feed` calls this for you.
+    /// Return false for empty input, a partial four-byte frame, a closed session, more than
+    /// ten seconds waiting in total or a queue failure.
+    fn queue(block: [u8]) -> bool = "audio_queue"
+    /// Queued frames the device has not taken yet, or -1 for a closed session.
+    /// At zero the device plays silence until the next block.
+    fn queued() -> i64 = "audio_queued"
+    /// Discard pending cues and blocks and release the session. Safe to call again.
     fn close() = "audio_close"
 }

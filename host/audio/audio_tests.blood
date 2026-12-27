@@ -55,3 +55,25 @@ test "dummy output bounds stereo cues and shares four voices with mono" {
         assert Output.play_stereo([0, 128, 255, 127])
     }
 }
+
+test "dummy output bounds finished blocks and keeps them apart from cues" {
+    provide { std.sys.Host, Output } {
+        Output.close()
+        assert Output.queued() == -1
+        assert !Output.queue([1, 2, 3, 4])
+        if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
+        assert Output.open()
+        defer Output.close()
+        assert Output.queued() == 0
+        let samples = Vec.filled<u8>(1920004, 0)
+        for size in [0u64, 1, 2, 3, 6, 1920004] { assert !Output.queue(samples[..size]) }
+        assert Output.queue(samples[..1920000])
+        assert Output.queued() > 240000 && Output.queued() <= 480000
+        // Ten seconds is the limit in total.
+        assert !Output.queue(samples[..1920000])
+        for _ in 0..4 { assert Output.play([1, 0]) }
+        assert !Output.play([1, 0])
+        Output.close()
+        assert Output.queued() == -1
+    }
+}
