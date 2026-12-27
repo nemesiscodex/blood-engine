@@ -560,7 +560,7 @@ a layer again later, for example to stream or change baked light.
 | `FORMAT_R8`, `FORMAT_RG8`, `FORMAT_RGBA8` | 1, 2, 4 | 0 to 1 |
 | `FORMAT_RGBA16F` | 8 | Four half floats |
 | `FORMAT_R11G11B10F` | 4 | Three small floats, never negative |
-| `FORMAT_D16` | 2 | Red from 0 to 1. The shader compares depths itself |
+| `FORMAT_D16` | 2 | Red from 0 to 1, other channels undefined. The shader compares depths itself |
 | `FORMAT_BC4` | 0.5 | Red from 0 to 1 |
 | `FORMAT_BC5`, `FORMAT_BC7` | 1 | As in [surface arrays](#choose-a-format) |
 | `FORMAT_BC6H` | 1 | Three half floats, never negative |

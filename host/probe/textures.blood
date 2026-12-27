@@ -154,12 +154,14 @@ priv fn same_texels(index: u32, t: gpu.ExtraTexture, slice: u32, level: u32, rgb
     // Bytes stored as n / 256 come back as n.
     params[27] = if t.format == gpu.FORMAT_RGBA16F || t.format == gpu.FORMAT_R11G11B10F { 256.0 / 255.0 } else { 1.0 }
     let shown = picture(params)
+    // Metal defines only the red channel of a depth texture.
+    let channels: u64 = if t.format == gpu.FORMAT_D16 { 1 } else { 3 }
     let width = bigger(t.size.width, level)
     for y in 0..bigger(t.size.height, level) {
         for x in 0..width {
             // A cube shows the texel in the middle of each face everywhere.
             let texel = if t.shape == gpu.SHAPE_CUBE { width * (width / 2) + width / 2 } else { width * y + x }
-            for channel in 0..3 {
+            for channel in 0..channels {
                 let wanted = rgb[3 * (from + texel) + channel].to_u64()
                 if channel == 2 { wanted = std.num.min(wanted + MARK, 255) }
                 assert shown[3 * (EDGE * y + x) + channel].to_u64() == wanted
