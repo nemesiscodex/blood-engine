@@ -1,0 +1,14 @@
+namespace scenes
+
+test "a GPU client's VRAM and GTT add up in bytes" {
+    let found = client("pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t6\ndrm-total-vram:\t3 MiB\ndrm-total-gtt:\t2 KiB\ndrm-resident-vram:\t9 MiB\ndrm-memory-vram:\t3 MiB\n")
+    assert found.client == "6"
+    assert found.held == 3 * 1_048_576 + 2048
+}
+
+test "other descriptors and unknown units count nothing" {
+    let plain = client("pos:\t0\nflags:\t02\nmnt_id:\t12\n")
+    assert plain.client.is_empty() && plain.held == 0
+    let odd = client("drm-client-id:\t1\ndrm-total-vram:\t3 pages\ndrm-total-gtt:\t12\n")
+    assert odd.held == 12
+}

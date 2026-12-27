@@ -1,0 +1,196 @@
+namespace scenes
+
+// Switch between two scenes ten times in one window. Each holds about 200 MB of GPU memory.
+
+priv const SWITCHES: u64 = 10
+
+// Scene 0 and scene 1 differ in target size, samples, textures, vertex capacity and culling.
+priv fn target(scene: u64) -> gpu.Target {
+    if scene == 0 {
+        gpu.Target { width: 1280, height: 720, r: 0.05, g: 0.08, b: 0.12, samples: 4 }
+    } else {
+        gpu.Target { width: 960, height: 540, r: 0.12, g: 0.05, b: 0.05 }
+    }
+}
+
+// Square RGBA layers of colored checks, one color per scene.
+priv fn checks(side: u64, layers: u64, scene: u64) -> Vec<u8> {
+    let pixels = Vec.filled<u8>(side * side * layers * 4, 255)
+    for i in 0..side * side * layers {
+        let odd = (i % side / 64 + i / side % side / 64) % 2 == 1
+        pixels[4 * i + scene] = if odd { 255 } else { 90 }
+        pixels[4 * i + 2] = if odd { 200 } else { 60 }
+    }
+    pixels
+}
+
+// Two triangles over most of the target, each vertex 16 floats as Gpu.upload expects.
+priv fn quad(scene: u64) -> Vec<f32> {
+    let half: f32 = if scene == 0 { 0.8 } else { 0.6 }
+    let corners: [f32; 12] = [-1.0,-1.0, 1.0,-1.0, 1.0,1.0, -1.0,-1.0, 1.0,1.0, -1.0,1.0]
+    let data = Vec.filled<f32>(6 * 16, 0.0)
+    for i in 0..6 {
+        let x = corners[2 * i]
+        let y = corners[2 * i + 1]
+        data[16 * i] = x * half
+        data[16 * i + 1] = y * half
+        data[16 * i + 2] = 0.5
+        data[16 * i + 3] = 1.0
+        data[16 * i + 4] = x + 1.0
+        data[16 * i + 5] = 1.0 - y
+    }
+    data
+}
+
+// The window session that shows loading progress over the previous scene's last frame.
+@derive(Copy)
+priv struct Loading {
+    window: bool
+    // Size of the loading picture, which is the previous scene's. Zero before the first load.
+    width: u32 = 0
+    height: u32 = 0
+    closed: bool = false
+}
+
+// Read events. Remember a close request, which also ends loading.
+priv fn stay_open(mut loading: Loading) -> bool needs { gpu.Gpu } {
+    if loading.window && gpu.Gpu.poll_input() == 1 { loading.closed = true }
+    !loading.closed
+}
+
+// Paint a progress line, show it and answer the desktop. False if the user asked to close
+// or the GPU failed.
+priv fn progress(mut loading: Loading, step: u32, steps: u32) -> bool needs { gpu.Gpu } {
+    if !stay_open(mut loading) { return false }
+    if loading.width == 0 { return true }
+    let one = gpu.ImageSize { width: 1, height: 1 }
+    let track = gpu.Rect {
+        x: loading.width / 8, y: loading.height - loading.height / 8,
+        width: loading.width / 4 * 3, height: loading.height / 40,
+    }
+    let done = track
+    done.width = track.width / steps * step
+    if !gpu.Gpu.loading_paint(track, one, [40, 40, 40, 255]) { return false }
+    if step > 0 && !gpu.Gpu.loading_paint(done, one, [240, 240, 240, 255]) { return false }
+    let shown = if loading.window { 0 } else { 3 * loading.width.to_u64() * loading.height.to_u64() }
+    let rgb = Vec.filled<u8>(shown, 0)
+    gpu.Gpu.loading_frame(mut rgb.items.slice_mut(0, shown))
+}
+
+// Load one scene into the session in steps, with progress between them.
+priv fn load(scene: u64, mut loading: Loading) -> bool needs { gpu.Gpu } {
+    let side: u64 = if scene == 0 { 1024 } else { 512 }
+    let layers: u64 = if scene == 0 { 32 } else { 96 }
+    let capacity: u64 = if scene == 0 { 200_000 } else { 600_000 }
+    if !progress(mut loading, 0, 3) { return false }
+    let pattern = checks(side, layers, scene)
+    if !progress(mut loading, 1, 3) { return false }
+    let tint = Vec.filled<u8>(8, 255)
+    let size = gpu.ImageSize { width: side.to_u32(), height: side.to_u32() }
+    let one = gpu.ImageSize { width: 1, height: 1 }
+    let opened = if scene == 0 {
+        gpu.Gpu.surface(capacity, target(scene), loading.window, size, pattern, one, tint)
+    } else {
+        gpu.Gpu.surface_no_cull(capacity, target(scene), loading.window, size, pattern, one, tint)
+    }
+    if !opened { return false }
+    if !progress(mut loading, 2, 3) { return false }
+    gpu.Gpu.upload(quad(scene)) && progress(mut loading, 3, 3)
+}
+
+// Draw the loaded scene. Offscreen frames are returned, window frames are only presented.
+priv fn draw(scene: u64, mut loading: Loading, frames: u64, mut rgb: Vec<u8>) -> bool needs { gpu.Gpu } {
+    let t = target(scene)
+    let window = loading.window
+    let len = if window { 0 } else { 3 * t.width.to_u64() * t.height.to_u64() }
+    rgb.clear()
+    for _ in 0..len { rgb.push(0) }
+    for _ in 0..frames {
+        if !stay_open(mut loading) { return false }
+        if !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, len)) { return false }
+    }
+    true
+}
+
+priv fn megabytes(bytes: u64) -> u64 { bytes / 1_048_576 }
+
+// Freed memory must not stay, and a scene must not grow from one load to the next. Allow
+// 16 MiB, under a tenth of either scene, for pools the driver keeps after the first loads.
+// Over hundreds of loads those pools can grow by about 25 MiB before they level off, so
+// raise this limit before raising SWITCHES far.
+priv fn same(now: u64, before: u64) -> bool { now <= before + 16_777_216 && before <= now + 16_777_216 }
+
+@derive(Copy)
+priv enum End {
+    Done
+    Closed
+    GpuFailed
+    Grew
+}
+
+// Load a scene, then switch SWITCHES times. Each scene stays up for the given frames.
+priv fn switch_scenes(window: bool, frames: u64) -> End needs { gpu.Gpu, std.sys.Fs, std.sys.Stdio } {
+    let loading = Loading { window }
+    let rgb: Vec<u8> = []
+    let first: Vec<Vec<u8>> = []
+    let held: Vec<u64> = []
+    let unloaded: u64 = 0
+    defer gpu.Gpu.close()
+    for i in 0..=SWITCHES {
+        let scene = i % 2
+        if !load(scene, mut loading) || !draw(scene, mut loading, frames, mut rgb) {
+            return if loading.closed { .Closed } else { .GpuFailed }
+        }
+        // A reloaded scene draws the same pixels as the first time.
+        if !window {
+            if first.len() == scene {
+                first.push(rgb.clone())
+            } else if !std.bytes.eq(rgb, first[scene]) {
+                std.sys.Stdio.eprintln("load $i: scene $scene drew different pixels")
+                return .GpuFailed
+            }
+        }
+        let loaded = gpu_memory()
+        if !gpu.Gpu.unload() { return .GpuFailed }
+        loading.width = target(scene).width
+        loading.height = target(scene).height
+        let after = gpu_memory()
+        if loaded is .Some(bytes) && after is .Some(free) {
+            std.sys.Stdio.eprintln("load $i: scene $scene holds ${megabytes(bytes)} MiB, ${megabytes(free)} MiB after unload")
+            if held.len() == scene { held.push(bytes) }
+            if i == 0 { unloaded = free }
+            if !same(bytes, held[scene]) || !same(free, unloaded) { return .Grew }
+        } else {
+            std.sys.Stdio.eprintln("load $i: scene $scene drawn, GPU memory is not reported here")
+        }
+    }
+    .Done
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gpu.Gpu } {
+        let args = std.os.args()
+        let one = args.len() == 1
+        if !args.is_empty() && !(one && (args[0] == "--offscreen" || args[0] == "--smoke")) {
+            std.sys.Stdio.eprintln("scenes [--offscreen | --smoke]\nEscape closes the window.")
+            return if one && args[0] == "--help" { 0 } else { 2 }
+        }
+        let offscreen = one && args[0] == "--offscreen"
+        let frames: u64 = if offscreen { 2 } else if one { 3 } else { 90 }
+        match switch_scenes(!offscreen, frames) {
+            .Done => {
+                std.sys.Stdio.eprintln("Switched scenes $SWITCHES times.")
+                0
+            },
+            .Closed => 0,
+            .GpuFailed => {
+                std.sys.Stdio.eprintln("GPU call failed: ${gpu.error_text()}")
+                1
+            },
+            .Grew => {
+                std.sys.Stdio.eprintln("GPU memory did not return to the same level")
+                1
+            },
+        }
+    }
+}

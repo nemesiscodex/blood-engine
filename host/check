@@ -82,6 +82,10 @@ target/scene/instances --offscreen target/scene/first.ppm
 target/scene/instances --offscreen target/scene/repeat.ppm
 cmp target/scene/first.ppm target/scene/repeat.ppm
 test "$(wc -c <target/scene/first.ppm)" -eq 6220817
+# Ten scene switches must keep the pixels and free each scene's GPU memory. The memory check
+# needs a driver that reports it in /proc, such as amdgpu. Others only check the pixels.
+sh scenes/build.sh
+target/scenes/scenes --offscreen
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

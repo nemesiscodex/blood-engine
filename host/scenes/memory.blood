@@ -1,0 +1,54 @@
+namespace scenes
+
+// Linux drivers such as amdgpu and i915 report what one open GPU client holds in
+// /proc/self/fdinfo. The NVIDIA proprietary driver and macOS do not.
+
+// Read "NUMBER", "NUMBER KiB" or "NUMBER MiB" as bytes. Anything else counts as zero.
+priv fn bytes(value: str) -> u64 {
+    let words = value.trim().split(" ")
+    let number = std.num.parse_u64(words.get_cloned(0) ?? "") catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    let unit = words.get_cloned(1) ?? ""
+    if unit == "KiB" { return number * 1024 }
+    if unit == "MiB" { return number * 1_048_576 }
+    if unit == "" { number } else { 0 }
+}
+
+/// What one fdinfo file says. client is empty unless it describes a GPU client.
+priv struct Client {
+    client: str = ""
+    held: u64 = 0
+}
+
+// Add VRAM and the system memory the GPU can reach.
+priv fn client(text: str) -> Client {
+    let found = Client {}
+    for line in text.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        if parts[0] == "drm-client-id" { found.client = parts[1].trim().clone() }
+        if parts[0] == "drm-total-vram" || parts[0] == "drm-total-gtt" { found.held += bytes(parts[1]) }
+    }
+    found
+}
+
+/// Bytes of GPU memory this process holds, or .None when the system does not report it.
+priv fn gpu_memory() -> Option<u64> needs { std.sys.Fs } {
+    // Only Linux has this directory.
+    let .Ok(entries) = try std.sys.Fs.list("/proc/self/fdinfo") else { return .None }
+    let seen: Vec<str> = []
+    let total: u64 = 0
+    for entry in entries {
+        // Listing the directory opens a descriptor that is gone by now.
+        let read: Option<str> = try std.sys.Fs.read_text("/proc/self/fdinfo/${entry.name}")
+        let .Some(text) = read else { continue }
+        let found = client(text)
+        // Duplicated descriptors report the same client.
+        if found.client.is_empty() || seen.contains(found.client) { continue }
+        seen.push(found.client.clone())
+        total += found.held
+    }
+    if total == 0 { .None } else { .Some(total) }
+}
