@@ -233,8 +233,8 @@ from SDL's queue. On Linux, `./host/check` runs it without a desktop.
 
 ## Smooth edges
 
-Set `samples: 4` in `gpu.Target` for four coverage samples per pixel. The
-host resolves the result before presentation or RGB readback. The default
+Set `samples: 4` in `gpu.Target` for four coverage samples per pixel, or 2 for
+two. The host resolves the result before presentation or RGB readback. The default
 is 1. Opening a session fails for other counts or if the requested count
 is unavailable for color or depth. The probe checks partial edge coverage
 and full color inside a triangle.
@@ -664,7 +664,7 @@ frame that needs them.
 | --- | --- | --- |
 | `SCENE_COLOR` | The main pass, before post and overlay | `after: 1` |
 | `SCENE_SECOND` | The second surface output | `after: 1`, `post: 1` |
-| `SCENE_DEPTH` | Depth from 0 near to 1 far | `after: 1`, `samples: 1` |
+| `SCENE_DEPTH` | Depth from 0 near to 1 far | `after: 1`, and [a source](#read-the-depth-of-a-multisampled-scene) with 2 or 4 samples |
 | `SHADOW_ATLAS` | The six shadow faces of this frame | `shadow_size` |
 
 **Outputs.** Up to eight textures with `written: 1`, 2D or 3D, each at one mip level. They start
@@ -738,7 +738,7 @@ distance.
 
 **Limits**
 
-- The target needs `samples: 1`, because SDL cannot resolve or read multisampled depth.
+- With 2 or 4 samples it needs [a source for the depth](#read-the-depth-of-a-multisampled-scene).
 - The layer covers the whole main pass. A span with `premultiplied: 1` in front of a flame ends
   up behind it. Draw both the same way.
 - `gl_FragCoord` counts half-size pixels in the layer, and only output 0 is kept.
@@ -746,6 +746,50 @@ distance.
 
 `./host/effects-check` compares both sizes around edges and poles at every offset, with depth on
 and off, one and two outputs, spans and meshes, and allows a difference of 1 in 255.
+
+### Read the depth of a multisampled scene
+
+The half-size layer and passes with `SCENE_DEPTH` need a depth they can read. SDL neither
+resolves nor samples a depth buffer with several samples. It does resolve the second output of
+the surface shader, so let that carry the distance and name its channel.
+
+1. Write one over the distance to the camera. With a perspective projection that is
+   `gl_FragCoord.w`.
+
+   ```glsl
+   layout(location=1) out vec4 second;
+   // ...
+   second.a = gl_FragCoord.w;
+   ```
+
+2. Name it before `half_layer` and `pass`, with the near and far distance of your projection.
+   Use `far: 0.0` for an infinite one.
+
+   ```blood
+   assert gpu.Gpu.depth_source(gpu.DepthSource { channel: 3, near: 0.1, far: 200.0 })
+   ```
+
+3. Compile the half-size shaders, also if only passes read the depth.
+
+With `samples: 1` the call changes nothing, so the same program works at every sample count. A
+frame that needs the depth converts it once, at full size.
+
+**Why the inverse.** Pixels that nothing covers keep the clear value 0, which is infinitely far.
+The average of two surfaces is also an exact mix, so the upscale works out how much of an edge
+pixel each side covers and blends the flame into that share. Pass `linear: 1` if the shader
+already writes the distance itself. Then draw something behind every pixel, such as a sky.
+
+**What is lost.** A pixel with one surface matches full-size blending exactly. In a pixel that
+an edge crosses:
+
+| Case | Difference from full size |
+| --- | --- |
+| A shape that fills at least one pixel across | None for light without opacity. With opacity `a`, at most `a / 4` of the contrast between both sides, because the scene is already resolved |
+| A shape too thin to fill any pixel | The flame covers all or nothing of the pixel, so up to its whole strength is wrong in the split pixels |
+| The outermost row or column | The same, because the other side is off the screen |
+
+`SCENE_DEPTH` holds the same average, so an edge pixel reads a distance between both surfaces.
+In an RGBA16F output a distance is exact to about 0.1%.
 
 ## Cast shadows from a point light
 

@@ -6,7 +6,8 @@ namespace gpu
 pub const SCENE_COLOR: u32 = 100
 /// The second output of the surface shader. Requires post. Filters like SCENE_COLOR.
 pub const SCENE_SECOND: u32 = 101
-/// The depth buffer, 0 near to 1 far, read as red from the nearest texel. Requires samples: 1.
+/// The depth buffer, 0 near to 1 far, read as red from the nearest texel. With samples above 1 it
+/// needs Gpu.depth_source first and holds an average of the samples.
 pub const SCENE_DEPTH: u32 = 102
 /// The six faces of the point light, read as red from the nearest texel. Requires shadow_size.
 /// Passes before and after the main one can read it.
@@ -32,6 +33,23 @@ pub struct Pass {
     pub vec4s: u32 = 0
     /// How many tables the shader reads, starting with table 0.
     pub tables: u32 = 0
+}
+
+/// Where the second surface output holds the distance to the camera, along its view direction, for
+/// sessions with 2 or 4 samples. See Gpu.depth_source.
+@repr(C)
+@derive(Copy)
+pub struct DepthSource {
+    /// 0 to 3 for red, green, blue or alpha of output 1.
+    pub channel: u32 = 3
+    /// 0 when the shader writes one over the distance, which is gl_FragCoord.w with a perspective
+    /// projection. Pixels that nothing covers hold 0, infinitely far. 1 when it writes the
+    /// distance itself. Then cover the whole background, because 0 counts as far, but an edge
+    /// pixel that averages 0 with a near surface looks nearer than both.
+    pub linear: u32 = 0
+    /// The near and far distance of the projection, for depths from 0 to 1. far: 0 is infinite.
+    pub near: f32
+    pub far: f32
 }
 
 /// One mip level of an extra texture with written: 1. A volume is written as a whole.

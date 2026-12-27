@@ -8,7 +8,7 @@ src=$1
 out=$2
 mkdir -p "$out"
 if [ "$#" -eq 3 ]; then
-    if [ "$3" = half ]; then set -- half.vert half_depth.frag half_over.frag; else set -- overlay.vert overlay.frag; fi
+    if [ "$3" = half ]; then set -- half.vert distance_depth.frag half_depth.frag half_over.frag; else set -- overlay.vert overlay.frag; fi
     for stage in "$@"; do
         glslc "$src/$stage" -o "$out/$stage.spv"
         if [ "$(uname -s)" = Darwin ]; then

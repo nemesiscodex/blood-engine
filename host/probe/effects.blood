@@ -29,12 +29,13 @@ priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
     }
     if args[0] == "--passes" {
         volumes()
-        after_scene(0)
+        after_scene(0, 1)
         refused_passes()
         return true
     }
     if args[0] == "--passes-post" {
-        after_scene(1)
+        after_scene(1, 1)
+        after_scene(1, 4)
         return true
     }
     if args[0] == "--half" || args[0] == "--half-post" {
@@ -42,7 +43,11 @@ priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
         silhouettes(post)
         gradient(post)
         half_meshes(post)
-        if post == 0 { refused_half() }
+        if post == 0 { refused_half() } else { refused_sources() }
+        return true
+    }
+    if args[0] == "--half-samples" || args[0] == "--half-linear" {
+        sampled_edges(if args[0] == "--half-linear" { 1 } else { 0 })
         return true
     }
     if args[0] == "--passes-shadow" {

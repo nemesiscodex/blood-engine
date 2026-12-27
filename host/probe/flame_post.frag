@@ -9,5 +9,8 @@ void main() {
     vec4 scene = texelFetch(first, at, 0);
     vec4 other = texelFetch(second, at, 0); // 0.25 from every surface, 0 where nothing was drawn.
     bool kept = scene.a == 1 && other == vec4(other.x) && (other.x == 0.25 || other.x == 0);
+#ifdef COPY
+    kept = true; // The second output holds distances here.
+#endif
     color = kept ? vec4(scene.rgb, 1) : vec4(1);
 }

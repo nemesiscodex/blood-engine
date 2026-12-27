@@ -10,7 +10,7 @@ pub struct Vertex {
 }
 
 /// Pixel dimensions, clear color in [0, 1] and samples per pixel.
-/// Sessions accept 1 (default) or 4 (MSAA) and reject unsupported counts.
+/// Sessions accept 1 (default), 2 or 4 (MSAA) and reject unsupported counts.
 /// Surface sessions require D32_FLOAT depth. Solid sessions require D16_UNORM.
 /// Set post to 1 on either surface session to add a fullscreen pass. Default 0 draws
 /// directly. Reject other values, and any nonzero value on open or reserve.
@@ -324,6 +324,15 @@ pub extern service Gpu {
     /// that frame still runs it once. What it wrote stays until it runs again. Changes nothing for
     /// a pass that runs with every frame. Reject an unknown pass.
     fn run(pass: u32) -> bool = "gpu_run"
+    /// Name the channel of the second output that holds each pixel's distance, so that the half-size
+    /// layer and SCENE_DEPTH work with 2 and 4 samples, whose depth buffer cannot be read. Call it
+    /// before half_layer and pass. Call it again when the projection changes. With samples: 1 the
+    /// exact depth buffer is used and this changes nothing, so a caller can always make the call.
+    ///
+    /// Blended spans leave the second output alone. A frame that needs the depth converts it once
+    /// at full size. Requires post: 1 and the shaders of half_layer beside the executable, also if
+    /// only passes read the depth. Reject other sessions and invalid values without a change.
+    fn depth_source(source: DepthSource) -> bool = "gpu_depth_source"
     /// Reserve a layer of half the target's width and height, rounded up, once per surface session.
     /// Spans and meshes with premultiplied: BLEND_HALF draw into it for about a quarter of the
     /// shading cost. Call this before spans or meshes ask for it.
@@ -336,8 +345,8 @@ pub extern service Gpu {
     /// geometry skips it. In the layer, gl_FragCoord counts half-size pixels and only output 0 is
     /// kept, as RGBA16F with opacity in alpha.
     ///
-    /// Requires samples: 1 and half.vert, half_depth.frag and half_over.frag beside the executable,
-    /// from `shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR half`. Rejection changes no pixel.
+    /// Requires samples: 1 or depth_source, and four shaders beside the executable, from
+    /// `shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR half`. Rejection changes no pixel.
     fn half_layer(edge: f32) -> bool = "gpu_half_layer"
     /// Replace surface triangles and select all of them with the session's winding rule.
     /// Each vertex has four float4 attributes at locations 0 to 3.

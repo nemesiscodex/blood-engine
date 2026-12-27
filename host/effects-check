@@ -56,6 +56,7 @@ if [ "$step" != --run ]; then
     shader passes.frag post.frag
     shader cells.comp cells.comp
     shader scene.comp scene.comp -DPOST
+    sh gpu/shaders.sh gpu "$out" half
     probe_dir passes-shadow
     shader surface.vert surface.vert
     shader passes.frag surface.frag
@@ -74,9 +75,19 @@ if [ "$step" != --run ]; then
     done
     shader post.vert post.vert
     shader flame_post.frag post.frag
+    for part in half-samples half-linear; do
+        probe_dir $part
+        sh gpu/shaders.sh gpu "$out" half
+        define=-DINVERSE
+        if [ $part = half-linear ]; then define=-DLINEAR; fi
+        shader surface.vert surface.vert
+        shader flame.frag surface.frag -DPOST $define
+        shader post.vert post.vert
+        shader flame_post.frag post.frag -DCOPY
+    done
 fi
 if [ "$step" != --build ]; then
-    for part in textures textures-shadow textures-post tables tables-post passes passes-post passes-shadow half half-post; do
+    for part in textures textures-shadow textures-post tables tables-post passes passes-post passes-shadow half half-post half-samples half-linear; do
         "target/effects/$part/probe" "--$part"
         echo "$part passed."
     done

@@ -157,6 +157,115 @@ priv fn half_meshes(post: u32) needs { gpu.Gpu } {
     assert shown[3 * 15] == 64 && shown[3 * 15 + 2] > 150
 }
 
+priv const NEAR: f32 = 0.1
+priv const FAR: f32 = 50.0
+
+// A standing or lying strip at one distance, with edges between pixels if need be.
+priv fn strip_at(mut data: Vec<f32>, upright: bool, from: f32, to: f32, distance: f32, color: [f32; 4]) {
+    let corners: [(f32, f32); 6] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let across: f32 = if upright { HALF_WIDTH.to_f32() } else { HALF_HEIGHT.to_f32() }
+    let depth = FAR / (FAR - NEAR) * (1.0 - NEAR / distance)
+    for corner in corners {
+        let along = 2.0 * (from + (to - from) * corner.0) / across - 1.0
+        let side = 2.0 * corner.1 - 1.0
+        let x = if upright { along } else { side }
+        let y = if upright { side } else { -along }
+        let vertex: [f32; 16] = [
+            x * distance, y * distance, depth * distance, distance,
+            0.0,0.0,0.0,0.0, color[0],color[1],0.0,0.0, color[2],color[3],0.0,0.0,
+        ]
+        for value in vertex { data.push(value) }
+    }
+}
+
+/// How far the half-size layer is from blending every sample at full size, in steps of 255.
+@derive(Copy)
+priv struct Error {
+    whole: u64 = 0 // Largest in a pixel that lies on one side of every edge.
+    split: u64 = 0 // Largest in a pixel with samples on both sides.
+}
+
+// A strip in front of a flame in front of a wall or nothing.
+priv fn strip_error(target: gpu.Target, upright: bool, from: f32, to: f32, sky: bool, flame: [f32; 4]) -> Error needs { gpu.Gpu } {
+    let data = Vec.with_capacity<f32>(3 * 96)
+    let length: f32 = if upright { HALF_WIDTH.to_f32() } else { HALF_HEIGHT.to_f32() }
+    strip_at(mut data, upright, from, to, 2.0, [0.0, 0.5, 0.0, 1.0])
+    strip_at(mut data, upright, 0.0, length, 20.0, [0.125, 0.0, 0.5, 1.0])
+    strip_at(mut data, upright, 0.0, length, 5.0, flame)
+    assert gpu.Gpu.upload(data)
+    let solids = quads(0, if sky { 1 } else { 2 }, 0)
+    assert gpu.Gpu.spans([solids, quads(2, 1, 1)])
+    let expected = capture(target, true)
+    assert gpu.Gpu.spans([solids, quads(2, 1, gpu.BLEND_HALF)])
+    let shown = capture(target, true)
+    let out = Error {}
+    for y in 0..HALF_HEIGHT.to_u64() {
+        for x in 0..HALF_WIDTH.to_u64() {
+            let at = (if upright { x } else { y }).to_f32()
+            let i = 3 * (HALF_WIDTH.to_u64() * y + x)
+            let step = largest_step(shown[i..i + 3], expected[i..i + 3])
+            let split = (at < from && from < at + 1.0) || (at < to && to < at + 1.0)
+            if split { out.split = std.num.max(out.split, step) } else { out.whole = std.num.max(out.whole, step) }
+        }
+    }
+    out
+}
+
+// With several samples the depth is an average, yet every pixel on one side of an edge must match
+// full size, and the average must tell how much of a split pixel the flame may cover.
+priv fn sampled_edges(linear: u32) needs { gpu.Gpu } {
+    let glow: [f32; 4] = [0.5, 0.25, 0.0, 0.0]
+    let flame: [f32; 4] = [0.5, 0.25, 0.0, 0.5]
+    for samples in [2u32, 4] {
+        let target = half_target(1)
+        target.samples = samples
+        let one = gpu.ImageSize { width: 1, height: 1 }
+        let white = Vec.filled<u8>(8, 255)
+        // Software Vulkan and some GPUs have four samples but not two.
+        if samples == 2 && !gpu.Gpu.surface(3, target, false, one, white, one, white) {
+            assert gpu.error_text() == "GPU does not support 2x MSAA for color and depth"
+            continue
+        }
+        gpu.Gpu.close()
+        open_half(target)
+        defer gpu.Gpu.close()
+        assert gpu.Gpu.depth_source(gpu.DepthSource { linear, near: NEAR, far: FAR })
+        assert gpu.Gpu.half_layer(gpu.HALF_EDGE)
+        for upright in [true, false] {
+            for sky in [false, true] {
+                if sky && linear == 1 { continue } // Uncovered pixels hold 0, which is no distance.
+                for quarter in 0..8 {
+                    let from = 4.0 + 0.25 * quarter.to_f32()
+                    for width in [0.5f32, 1.0, 1.5, 2.0, 3.25, 6.5] {
+                        let a = strip_error(target, upright, from, from + width, sky, glow)
+                        let b = strip_error(target, upright, from, from + width, sky, flame)
+                        assert a.whole <= 1 && b.whole <= 1
+                        // A strip that fills no pixel hides or shows all of the flame in a split one.
+                        let filled = std.f32.floor(from + width) - std.f32.ceil(from) >= 1.0
+                        // The opacity of a flame dims both sides of a split pixel, not only its own.
+                        if filled { assert a.split <= 4 && b.split <= 17 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn refused_sources() needs { gpu.Gpu } {
+    open_half(half_target(1))
+    defer gpu.Gpu.close()
+    let bad = [
+        gpu.DepthSource { channel: 4, near: NEAR, far: FAR }, gpu.DepthSource { linear: 2, near: NEAR, far: FAR },
+    ]
+    for source in bad { refused(gpu.Gpu.depth_source(source), "depth_source channel must be 0 to 3 and linear 0 or 1") }
+    for range in [(0.0f32, FAR), (NEAR, NEAR), (NEAR, std.f32.NAN), (std.f32.INFINITY, 0.0f32)] {
+        refused(gpu.Gpu.depth_source(gpu.DepthSource { near: range.0, far: range.1 }),
+            "depth_source near must be above 0, and far above near or 0")
+    }
+    // One sample needs no source, but naming one is no mistake.
+    assert gpu.Gpu.depth_source(gpu.DepthSource { near: NEAR, far: 0.0 })
+}
+
 priv fn refused_half() needs { gpu.Gpu } {
     refused(gpu.Gpu.half_layer(0.05), "half_layer requires a surface session without one")
     let target = half_target(0)
@@ -175,6 +284,7 @@ priv fn refused_half() needs { gpu.Gpu } {
     gpu.Gpu.close()
     target.samples = 4
     open_half(target)
-    refused(gpu.Gpu.half_layer(0.05), "reading the scene's depth requires samples: 1")
+    refused(gpu.Gpu.half_layer(0.05), "reading the scene's depth requires samples: 1, or depth_source first")
+    refused(gpu.Gpu.depth_source(gpu.DepthSource { near: 0.1, far: 10.0 }), "depth_source requires a surface session with post: 1")
     gpu.Gpu.close()
 }

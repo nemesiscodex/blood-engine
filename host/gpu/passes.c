@@ -167,6 +167,13 @@ bool passes_want(Passes *s, Uint32 pass) {
     return true;
 }
 
+bool passes_read(const Passes *s, Uint32 input) {
+    for (Uint32 i = 0; i < s->count; ++i)
+        for (Uint32 k = 0; s->items[i].wanted && k < s->items[i].input_count; ++k)
+            if (s->items[i].inputs[k] == input) return true;
+    return false;
+}
+
 void passes_run(const Passes *s, SDL_GPUCommandBuffer *cmd, bool after, const PassInputs *in) {
     for (Uint32 i = 0; i < s->count; ++i) {
         const ComputePass *p = &s->items[i];

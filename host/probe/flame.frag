@@ -13,7 +13,11 @@ void main() {
 #else
     first = gains;
 #endif
-#ifdef POST
+#if defined(LINEAR)
+    second = vec4(0, 0, 0, 1.0 / gl_FragCoord.w);
+#elif defined(INVERSE)
+    second = vec4(0, 0, 0, gl_FragCoord.w);
+#elif defined(POST)
     second = vec4(0.25);
 #endif
 }

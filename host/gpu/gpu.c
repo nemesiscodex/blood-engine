@@ -66,7 +66,8 @@ static struct Session {
     Textures textures;
     Tables tables;
     Passes passes;
-    bool depth_read; // depth can be sampled, and frames keep it after the main pass.
+    bool depth_read; // Passes can sample scene_depth.
+    SceneDistance distance; // Replaces depth there when depth has several samples.
     HalfLayer half;
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
@@ -131,6 +132,7 @@ static void release_scene(void) {
     tables_close(&gpu.tables, dev);
     passes_close(&gpu.passes, dev);
     half_close(&gpu.half, dev);
+    distance_close(&gpu.distance, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     SDL_free(gpu.spans.items);
@@ -245,7 +247,7 @@ static SDL_GPUVertexInputState vertex_input(VertexLayout *layout, int input) {
 }
 
 static SDL_GPUSampleCount sample_count(const Target *target) {
-    return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
+    return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : target->samples == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
 }
 
 static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, Uint32 blend, bool cull_back, bool depth) {
@@ -283,7 +285,8 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, Uint32
         .vertex_shader = gpu.vs[input], .fragment_shader = gpu.fs[fragment],
         .vertex_input_state = vertex_input(&layout, input),
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .multisample_state = { .sample_count = sample_count(&gpu.target) },
+        // The half-size layer always has one sample.
+        .multisample_state = { .sample_count = blend == BLEND_HALF ? SDL_GPU_SAMPLECOUNT_1 : sample_count(&gpu.target) },
         .depth_stencil_state = {
             .enable_depth_test = depth, .enable_depth_write = depth && !blend,
             .compare_op = SDL_GPU_COMPAREOP_LESS,
@@ -691,8 +694,8 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     Uint32 w = target->width, h = target->height;
     if (!w || !h || w > UINT32_MAX / 4 / h)
         return SDL_SetError("invalid GPU target dimensions");
-    if (target->samples != 1 && target->samples != 4)
-        return SDL_SetError("GPU target samples must be 1 or 4");
+    if (target->samples != 1 && target->samples != 2 && target->samples != 4)
+        return SDL_SetError("GPU target samples must be 1, 2 or 4");
     if (target->post > 1 || (target->post && !surface))
         return SDL_SetError("GPU target post must be 0, or 1 for a surface session");
     if (target->prefilter > 1 || (target->prefilter && !target->post))
@@ -732,10 +735,10 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     }
     if (!layers_supported(gpu.device, arrays, array_count)) goto fail;
     SDL_GPUTextureFormat output = target->post ? SCENE : COLOR;
-    if (samples == SDL_GPU_SAMPLECOUNT_4 &&
+    if (samples != SDL_GPU_SAMPLECOUNT_1 &&
         (!SDL_GPUTextureSupportsSampleCount(gpu.device, output, samples) ||
          !SDL_GPUTextureSupportsSampleCount(gpu.device, depth_format(), samples))) {
-        SDL_SetError("GPU does not support 4x MSAA for color and depth");
+        SDL_SetError("GPU does not support %ux MSAA for color and depth", target->samples);
         goto fail;
     }
     // A window from an earlier scene keeps its size. Frames scale to fill it.
@@ -764,7 +767,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     if (target->shadow_size && !open_shadow()) goto fail;
     if (target->post && !open_post(texture)) goto fail;
     texture.sample_count = samples;
-    if (samples == SDL_GPU_SAMPLECOUNT_4) {
+    if (samples != SDL_GPU_SAMPLECOUNT_1) {
         texture.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
         for (Uint32 i = 0; i <= target->post; ++i)
             if (!(gpu.msaa[i] = SDL_CreateGPUTexture(gpu.device, &texture))) goto fail;
@@ -927,10 +930,15 @@ bool gpu_texture_layer(Uint32 texture, Uint32 layer, const Uint8 *data, size_t b
     return textures_fill(&gpu.textures, gpu.device, texture, layer, data, bytes);
 }
 
-// Swap the depth buffer for one that later passes can read.
+// Swap the depth buffer for one that later passes can read. SDL cannot read or resolve one with
+// several samples, so make another from the source that the caller named.
 static bool readable_depth(void) {
     if (gpu.depth_read) return true;
-    if (gpu.target.samples != 1) return SDL_SetError("reading the scene's depth requires samples: 1");
+    if (gpu.target.samples != 1) {
+        if (gpu.distance.source.near_plane == 0)
+            return SDL_SetError("reading the scene's depth requires samples: 1, or depth_source first");
+        return gpu.depth_read = distance_open(&gpu.distance, gpu.device, gpu.target.width, gpu.target.height);
+    }
     SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
     if (!SDL_GPUTextureSupportsFormat(gpu.device, SURFACE_DEPTH, SDL_GPU_TEXTURETYPE_2D, usage))
         return SDL_SetError("GPU cannot read D32_FLOAT depth");
@@ -944,6 +952,22 @@ static bool readable_depth(void) {
     return gpu.depth_read = true;
 }
 
+static SDL_GPUTexture *scene_depth(void) { return gpu.distance.depth ? gpu.distance.depth : gpu.depth; }
+
+// How the pixels of scene_depth average samples, or NULL when they are exact.
+static const DepthSource *averaged_depth(void) { return gpu.distance.depth ? &gpu.distance.source : NULL; }
+
+bool gpu_depth_source(const DepthSource *source) {
+    if (!gpu.surface || !gpu.target.post) return SDL_SetError("depth_source requires a surface session with post: 1");
+    if (source->channel > 3 || source->linear > 1)
+        return SDL_SetError("depth_source channel must be 0 to 3 and linear 0 or 1");
+    float near_plane = source->near_plane, far_plane = source->far_plane;
+    if (!(near_plane > 0) || SDL_isinff(near_plane) || SDL_isinff(far_plane) || !(far_plane == 0 || far_plane > near_plane))
+        return SDL_SetError("depth_source near must be above 0, and far above near or 0");
+    gpu.distance.source = *source;
+    return true;
+}
+
 bool gpu_half_layer(float edge) {
     if (!gpu.surface || gpu.half.over) return SDL_SetError("half_layer requires a surface session without one");
     if (!(edge > 0 && edge <= 1)) return SDL_SetError("half_layer edge must be above 0 and at most 1");
@@ -955,7 +979,7 @@ static PassInputs pass_inputs(void) {
     bool post = gpu.target.post;
     return (PassInputs){
         .scene = { post ? gpu.scene[0].texture : gpu.color, post ? gpu.scene[1].texture : NULL,
-                   gpu.depth_read ? gpu.depth : NULL, gpu.shadow },
+                   gpu.depth_read ? scene_depth() : NULL, gpu.shadow },
         .textures = &gpu.textures, .tables = &gpu.tables, .params = gpu.params, .params_bytes = params_bytes(),
     };
 }
@@ -1337,19 +1361,23 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
     draw_instances(pass, DRAW_BLENDED, depth);
 }
 
-// Draw the half-size layer over the finished main pass, unless nothing visible belongs to it.
-static void draw_half(SDL_GPUCommandBuffer *cmd, bool depth) {
+// Whether this frame draws anything into the half-size layer.
+static bool half_visible(void) {
+    if (gpu.instances.batch_end[DRAW_HALF] > gpu.instances.batch_end[DRAW_BLENDED]) return true;
     const Span *spans = gpu.spans.items;
-    size_t count = gpu.half.over && gpu.use_spans ? gpu.spans.count : 0;
-    bool any = gpu.instances.batch_end[DRAW_HALF] > gpu.instances.batch_end[DRAW_BLENDED];
-    for (size_t i = 0; !any && i < count; ++i) any = spans[i].premultiplied == BLEND_HALF;
-    if (!any) return;
-    SDL_GPURenderPass *pass = half_begin(&gpu.half, cmd, gpu.depth);
+    for (size_t i = 0; gpu.half.over && gpu.use_spans && i < gpu.spans.count; ++i)
+        if (spans[i].premultiplied == BLEND_HALF) return true;
+    return false;
+}
+
+// Draw the half-size layer over the finished main pass.
+static void draw_half(SDL_GPUCommandBuffer *cmd, bool depth) {
+    SDL_GPURenderPass *pass = half_begin(&gpu.half, cmd, scene_depth(), averaged_depth());
     bind_surface(cmd, pass);
-    draw_spans(pass, spans, count, depth, true);
+    draw_spans(pass, gpu.spans.items, gpu.use_spans ? gpu.spans.count : 0, depth, true);
     draw_instances(pass, DRAW_HALF, depth);
     SDL_EndGPURenderPass(pass);
-    half_over(&gpu.half, cmd, gpu.target.post ? gpu.scene[0].texture : gpu.color, gpu.depth);
+    half_over(&gpu.half, cmd, gpu.target.post ? gpu.scene[0].texture : gpu.color, scene_depth(), averaged_depth());
 }
 
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
@@ -1400,12 +1428,15 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     SDL_GPUDepthStencilTargetInfo z = {
         .texture = gpu.depth, .clear_depth = 1,
         .load_op = SDL_GPU_LOADOP_CLEAR,
-        .store_op = gpu.depth_read ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE,
+        .store_op = gpu.depth_read && !gpu.distance.depth ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE,
     };
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, outputs, t.post + 1, &z);
     draw_main(cmd, pass, depth);
     SDL_EndGPURenderPass(pass);
-    draw_half(cmd, depth);
+    bool half = half_visible();
+    if (gpu.distance.depth && (half || passes_read(&gpu.passes, SCENE_DEPTH)))
+        distance_draw(&gpu.distance, cmd, gpu.scene[1].texture);
+    if (half) draw_half(cmd, depth);
     passes_run(&gpu.passes, cmd, true, &inputs);
     if (gpu.post) {
         if (gpu.prefilter) draw_prefilter(cmd);

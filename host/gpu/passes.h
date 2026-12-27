@@ -46,6 +46,8 @@ bool passes_add(Passes *s, SDL_GPUDevice *device, const char *name, const Pass *
 void passes_close(Passes *s, SDL_GPUDevice *device);
 bool passes_params(Passes *s, Uint32 pass, const float *values, size_t count);
 bool passes_want(Passes *s, Uint32 pass);
+// Whether a wanted pass reads this input.
+bool passes_read(const Passes *s, Uint32 input);
 // Record every wanted pass of one group outside of any other pass.
 void passes_run(const Passes *s, SDL_GPUCommandBuffer *cmd, bool after, const PassInputs *inputs);
 // Forget the requests once a frame has carried them out.

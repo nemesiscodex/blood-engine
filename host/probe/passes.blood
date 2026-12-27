@@ -30,8 +30,10 @@ priv fn pick(texture: u32, slice: u64, alpha: bool, bias: f32) -> Vec<f32> {
     params
 }
 
-priv fn open_passes(post: u32, shadow_size: u32) needs { gpu.Gpu } {
-    open_textured(textured_target(post, shadow_size), false)
+priv fn open_passes(post: u32, shadow_size: u32, samples: u32) needs { gpu.Gpu } {
+    let target = textured_target(post, shadow_size)
+    target.samples = samples
+    open_textured(target, false)
     let data = cover()
     for i in 0..3 {
         data[16 * i + 2] = 0.25
@@ -66,7 +68,7 @@ priv fn same_volumes(bias: u64, own: u64) needs { gpu.Gpu } {
 
 // Two passes in a row, every frame or only on request.
 priv fn volumes() needs { gpu.Gpu } {
-    open_passes(0, 0)
+    open_passes(0, 0, 1)
     defer gpu.Gpu.close()
     assert gpu.Gpu.pass("cells", CELLS, [], [out(0)])
     assert gpu.Gpu.pass("sum", FLAT, [0], [out(1)])
@@ -82,7 +84,7 @@ priv fn volumes() needs { gpu.Gpu } {
 
     // The same passes on request keep their result until the next request.
     assert gpu.Gpu.unload()
-    open_passes(0, 0)
+    open_passes(0, 0, 1)
     let cells = CELLS
     cells.every_frame = 0
     let sum = FLAT
@@ -108,9 +110,13 @@ priv fn volumes() needs { gpu.Gpu } {
 }
 
 // A pass after the main one reads its color and depth, and an earlier pass's volume.
-priv fn after_scene(post: u32) needs { gpu.Gpu } {
-    open_passes(post, 0)
+priv fn after_scene(post: u32, samples: u32) needs { gpu.Gpu } {
+    open_passes(post, 0, samples)
     defer gpu.Gpu.close()
+    if samples > 1 {
+        // hdr.frag writes 1 into the green channel, at a depth of 1 - 0.75 * 1.
+        assert gpu.Gpu.depth_source(gpu.DepthSource { channel: 1, near: 0.75, far: 0.0 })
+    }
     let after = FLAT
     after.after = 1
     let level = gpu.Output { texture: 2, level: 1 }
@@ -135,7 +141,7 @@ priv fn after_scene(post: u32) needs { gpu.Gpu } {
                 } else {
                     assert rgb[3 * i].to_u64() == MARK
                     // Without a depth test the buffer holds the far plane.
-                    assert rgb[3 * i + 1] == if depth { 64 } else { 255 }
+                    assert rgb[3 * i + 1] == if depth || samples > 1 { 64 } else { 255 }
                     assert rgb[3 * i + 2] == if post == 1 { 255 } else { 0 }
                 }
             }
@@ -145,7 +151,7 @@ priv fn after_scene(post: u32) needs { gpu.Gpu } {
 
 // Passes before the main one see the shadow faces of the same frame.
 priv fn shadow_input() needs { gpu.Gpu } {
-    open_passes(0, 4)
+    open_passes(0, 4, 1)
     defer gpu.Gpu.close()
     assert gpu.Gpu.pass("atlas", FLAT, [gpu.SHADOW_ATLAS], [out(0)])
     assert gpu.Gpu.casters([gpu.Caster { first: 0, count: 3, faces: 37 }]) // Faces 0, 2 and 5.
@@ -158,7 +164,7 @@ priv fn shadow_input() needs { gpu.Gpu } {
 
 priv fn refused_passes() needs { gpu.Gpu } {
     refused(gpu.Gpu.pass("sum", FLAT, [0], [out(1)]), "pass requires a surface session")
-    open_passes(0, 0)
+    open_passes(0, 0, 1)
     let good = FLAT
     refused(gpu.Gpu.pass("", good, [0], [out(1)]), "a pass name must have 1 to 63 letters, digits, _ or -")
     refused(gpu.Gpu.pass("../sum", good, [0], [out(1)]), "a pass name must have 1 to 63 letters, digits, _ or -")
@@ -220,6 +226,6 @@ priv fn refused_passes() needs { gpu.Gpu } {
     assert gpu.Gpu.textures(pass_textures())
     bad = good
     bad.after = 1
-    refused(gpu.Gpu.pass("sum", bad, [gpu.SCENE_DEPTH], [out(1)]), "reading the scene's depth requires samples: 1")
+    refused(gpu.Gpu.pass("sum", bad, [gpu.SCENE_DEPTH], [out(1)]), "reading the scene's depth requires samples: 1, or depth_source first")
     gpu.Gpu.close()
 }
