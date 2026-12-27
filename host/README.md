@@ -327,6 +327,19 @@ entry point `main`. On macOS translate to `surface.vert.metal` and
 to SPIRV-Cross for surface, prefilter and post shaders. Otherwise reading texture 1
 first can assign it to Metal slot 0. See [check](check) for commands.
 
+### Keep the main shader small
+
+A span or mesh can name its own fragment shader. `shader: 3` draws with `surface_3.frag` from beside the
+executable. 0 follows `gpu.Gpu.shade(n)`, which picks the shader for the whole scene, such as one built for
+the place it shows. All of them share the inputs, textures and uniform block of `surface.frag`, so one source
+with `#ifdef` can build them all.
+
+- **Move `discard` out.** Apple's GPUs skip surfaces hidden behind others, but only for shaders that cannot
+  discard. One rare effect with a `discard` in the main shader makes every hidden layer of the scene pay. Give
+  surfaces with holes their own shader. A blended effect can write zeros instead.
+- **Leave out what a scene cannot show.** Constants let the compiler drop whole branches.
+- **Draw each shader once while loading.** The first frame with a new one compiles it, which can take a second.
+
 ## Size the uniform block
 
 `Target.uniform_vec4s` sets how many float4 values `gpu.Gpu.params` copies to

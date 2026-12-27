@@ -1,0 +1,60 @@
+namespace probe
+
+priv fn full_triangle(mut data: Vec<f32>, z: f32) {
+    let corners: [[f32; 2]; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
+    for at in corners {
+        data.push(at[0])
+        data.push(at[1])
+        data.push(z)
+        data.push(1.0)
+        for _ in 0..12 { data.push(1.0) }
+    }
+}
+
+// Two pixels in a row, each from a different shader when one of them discards.
+priv fn two_pixels(expected: [u8]) needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(6, 9)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 6))
+    assert std.bytes.eq(rgb, expected)
+}
+
+// Spans and meshes choose their fragment shader, and shade chooses it for the rest.
+priv fn numbered_shaders() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 2, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    assert !gpu.Gpu.shade(0)
+    assert gpu.Gpu.surface(6, target, false, size, white, size, white)
+    defer gpu.Gpu.close()
+    let data = Vec.with_capacity<f32>(6 * 16)
+    full_triangle(mut data, 0.25)
+    full_triangle(mut data, 0.5)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = 1.0
+    assert gpu.Gpu.upload(data) && gpu.Gpu.params(params)
+
+    let red: [u8; 6] = [255, 0, 0, 255, 0, 0]
+    let green: [u8; 6] = [0, 255, 0, 0, 255, 0]
+    two_pixels(red)
+    assert gpu.Gpu.shade(1)
+    two_pixels(green)
+    // Shader 2 leaves a hole in the first pixel, where the span behind it shows.
+    let near = gpu.Span { first: 0, count: 3, shader: 2 }
+    let far = gpu.Span { first: 3, count: 3 }
+    assert gpu.Gpu.spans([near, far])
+    two_pixels([0, 255, 0, 0, 0, 255])
+    assert gpu.Gpu.shade(0)
+    two_pixels([255, 0, 0, 0, 0, 255])
+    assert !gpu.Gpu.shade(gpu.FRAGMENT_SHADERS)
+    let beyond = near
+    beyond.shader = gpu.FRAGMENT_SHADERS
+    assert !gpu.Gpu.spans([beyond])
+    two_pixels([255, 0, 0, 0, 0, 255])
+    // A missing file fails the frame by name and leaves the scene usable.
+    assert gpu.Gpu.shade(3)
+    let rgb = Vec.filled<u8>(6, 9)
+    assert !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 6))
+    assert gpu.error_text().contains("surface_3")
+    assert gpu.Gpu.shade(1)
+    two_pixels([0, 255, 0, 0, 0, 255])
+}

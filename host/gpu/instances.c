@@ -1,6 +1,6 @@
 #include "instances.h"
 
-SDL_COMPILE_TIME_ASSERT(mesh_size, sizeof(Mesh) == 28);
+SDL_COMPILE_TIME_ASSERT(mesh_size, sizeof(Mesh) == 32);
 SDL_COMPILE_TIME_ASSERT(skin_size, sizeof(Skin) == 12);
 SDL_COMPILE_TIME_ASSERT(instance_size, sizeof(Instance) == 72);
 
@@ -25,6 +25,8 @@ static bool valid_geometry(const Geometry *g) {
             return SDL_SetError("mesh %zu has an invalid vertex range", i);
         if (m.cull_back > 1 || m.premultiplied > 1)
             return SDL_SetError("mesh %zu: cull_back and premultiplied must be 0 or 1", i);
+        if (m.shader >= FRAGMENTS)
+            return SDL_SetError("mesh %zu has shader %u, but the last is %d", i, m.shader, FRAGMENTS - 1);
         if (m.joints > MAX_JOINTS || m.joints > g->joints)
             return SDL_SetError("mesh %zu has %u joints, above %d or the %u reserved",
                                 i, m.joints, MAX_JOINTS, g->joints);

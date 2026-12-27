@@ -97,6 +97,10 @@ pub struct Span {
     pub first: u32, pub count: u32
     pub cull_back: u32 = 0
     pub premultiplied: u32 = 0
+    /// Fragment shader for these triangles: N from 1 to 15 is `surface_N.frag`, 0 follows Gpu.shade.
+    /// Keep `discard` and rare effects out of the shader that draws most of the scene. A tile GPU
+    /// skips hidden surfaces only for shaders that cannot discard.
+    pub shader: u32 = 0
 }
 
 /// A range of whole surface triangles and a nonempty mask of atlas faces.
@@ -121,6 +125,8 @@ pub struct Mesh {
     pub joints: u32 = 0
     pub cull_back: u32 = 0
     pub premultiplied: u32 = 0
+    /// The same as in Span.
+    pub shader: u32 = 0
 }
 
 /// Four joints of one vertex, each below its mesh's joint count, and their weights in
@@ -163,6 +169,9 @@ pub struct OverlayVertex {
 }
 
 /// Physical key masks for Gpu.keys and Gpu.pressed, named by US layout.
+/// surface.frag and the numbered ones that Span.shader, Mesh.shader and Gpu.shade can name.
+pub const FRAGMENT_SHADERS: u32 = 16
+
 pub const KEY_LEFT: u32 = 1
 pub const KEY_RIGHT: u32 = 2
 pub const KEY_UP: u32 = 4
@@ -319,6 +328,13 @@ pub extern service Gpu {
     /// Initially zero. Pass exactly 4 * uniform_vec4s floats (32 by default).
     /// Reject other sessions or lengths without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"
+    /// Choose the fragment shader of every span and mesh whose shader is 0: N from 1 to 15 is
+    /// `surface_N.frag` beside the executable, 0 is `surface.frag`. All share the inputs, textures
+    /// and uniform block of `surface.frag`. It stays until the next call or the next scene.
+    /// A numbered shader loads and compiles with the first frame that draws with it, which can take
+    /// a second. Draw one frame with each while loading. A missing file fails that frame and
+    /// changes nothing. Rejects other sessions and larger numbers.
+    fn shade(shader: u32) -> bool = "gpu_shade"
     /// Present to the window when available. Pass an empty slice to skip capture in a window.
     /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.
     /// Capture waits for the same resolved frame before window scaling, even when minimized.

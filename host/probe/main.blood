@@ -377,6 +377,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             }
             return
         }
+        if args.len() == 1 && args[0] == "--numbered" {
+            numbered_shaders()
+            return
+        }
         if args.len() == 1 && args[0] == "--instances" {
             for noCull in [false, true] {
                 equal_pixels(1, noCull, 0, 8)

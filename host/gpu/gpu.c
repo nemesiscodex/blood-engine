@@ -7,7 +7,7 @@ typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { float x, y, u, v, r, g, b, a; } OverlayVertex;
 typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post, shadow_size, uniform_vec4s, prefilter; } Target;
 typedef struct { Uint32 x, y, width, height; } Rect;
-typedef struct { Uint32 first, count, cull_back, premultiplied; } Span;
+typedef struct { Uint32 first, count, cull_back, premultiplied, shader; } Span;
 typedef struct { Uint32 first, count, faces; } Caster;
 typedef struct { void *items; size_t count, capacity; } RangeList;
 enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
@@ -48,10 +48,11 @@ static struct Session {
     float dx, dy;
     float wheel; // Unspent fraction of a wheel step, positive away from the user.
     Instances instances;
-    SDL_GPUShader *vs[INPUTS], *fs;
-    // Indexed by vertex input, premultiplied, effective back-face culling and depth test.
-    SDL_GPUGraphicsPipeline *pipeline[INPUTS][2][2][2];
-    bool active[2][2]; // Blend and culling combinations in the current spans.
+    SDL_GPUShader *vs[INPUTS], *fs[FRAGMENTS]; // Numbered fragment shaders load on first use.
+    Uint32 samplers; // Of every fragment shader in this session.
+    Uint32 shade;    // The fragment shader of spans and meshes that ask for 0.
+    // Indexed by vertex input, fragment shader, premultiplied, effective back-face culling and depth test.
+    SDL_GPUGraphicsPipeline *pipeline[INPUTS][FRAGMENTS][2][2][2];
     bool cull_back;
     SDL_GPUTransferBuffer *download, *patch;
     Uint32 patch_bytes;
@@ -120,14 +121,15 @@ static void release_scene(void) {
         if (gpu.msaa[i]) SDL_ReleaseGPUTexture(dev, gpu.msaa[i]);
     }
     for (int input = 0; input < INPUTS; ++input) {
-        for (int i = 0; i < 8; ++i) {
-            SDL_GPUGraphicsPipeline *pipeline = gpu.pipeline[input][i >> 2][i >> 1 & 1][i & 1];
+        for (int i = 0; i < 8 * FRAGMENTS; ++i) {
+            SDL_GPUGraphicsPipeline *pipeline = gpu.pipeline[input][i >> 3][i >> 2 & 1][i >> 1 & 1][i & 1];
             if (pipeline) SDL_ReleaseGPUGraphicsPipeline(dev, pipeline);
         }
         if (gpu.shadow_pipeline[input]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.shadow_pipeline[input]);
         if (gpu.vs[input]) SDL_ReleaseGPUShader(dev, gpu.vs[input]);
     }
-    if (gpu.fs) SDL_ReleaseGPUShader(dev, gpu.fs);
+    for (int i = 0; i < FRAGMENTS; ++i)
+        if (gpu.fs[i]) SDL_ReleaseGPUShader(dev, gpu.fs[i]);
     gpu = (struct Session){
         .device = dev, .window = gpu.window, .claimed = gpu.claimed, .kept = gpu.kept,
         .picture = gpu.picture, .picture_download = gpu.picture_download, .picture_size = gpu.picture_size,
@@ -241,7 +243,13 @@ static SDL_GPUSampleCount sample_count(const Target *target) {
     return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
 }
 
-static SDL_GPUGraphicsPipeline *main_pipeline(int input, bool premultiplied, bool cull_back, bool depth) {
+static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
+    if (!gpu.fs[fragment]) {
+        char name[16];
+        SDL_snprintf(name, sizeof(name), "surface_%u", fragment);
+        gpu.fs[fragment] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, gpu.samplers, 0);
+        if (!gpu.fs[fragment]) return NULL;
+    }
     VertexLayout layout;
     SDL_GPUTextureFormat format = gpu.target.post ? SCENE : COLOR;
     SDL_GPUColorTargetDescription outputs[2] = { { .format = format }, { .format = format } };
@@ -260,7 +268,7 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, bool premultiplied, boo
         outputs[1].blend_state.enable_color_write_mask = true; // Zero mask preserves all channels.
     }
     SDL_GPUGraphicsPipelineCreateInfo info = {
-        .vertex_shader = gpu.vs[input], .fragment_shader = gpu.fs,
+        .vertex_shader = gpu.vs[input], .fragment_shader = gpu.fs[fragment],
         .vertex_input_state = vertex_input(&layout, input),
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .multisample_state = { .sample_count = sample_count(&gpu.target) },
@@ -285,12 +293,12 @@ static bool open_shaders(SDL_GPUCullMode cull, Uint32 arrays) {
     const char *name = gpu.surface ? "surface" : "solid";
     Uint32 uniforms = gpu.surface ? 1 : 0;
     // A third array always sits behind the shadow slot, so its binding never moves.
-    Uint32 samplers = arrays == 3 ? 4 : arrays && gpu.target.shadow_size ? 3 : arrays;
+    gpu.samplers = arrays == 3 ? 4 : arrays && gpu.target.shadow_size ? 3 : arrays;
     gpu.cull_back = cull == SDL_GPU_CULLMODE_BACK;
     gpu.vs[LIST] = shader(name, SDL_GPU_SHADERSTAGE_VERTEX, uniforms, 0, 0);
     if (!gpu.vs[LIST]) return false;
-    gpu.fs = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, uniforms, samplers, 0);
-    return gpu.fs != NULL;
+    gpu.fs[0] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, uniforms, gpu.samplers, 0);
+    return gpu.fs[0] != NULL;
 }
 
 static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *vs, const char *name,
@@ -476,8 +484,6 @@ static bool upload(const void *vertices, size_t count, bool surface) {
         return SDL_SetError("invalid GPU session or vertex list");
     if (!replace_vertices(&gpu.mesh, vertices, count, vertex_size(surface))) return false;
     gpu.use_spans = false;
-    SDL_zero(gpu.active);
-    gpu.active[0][gpu.cull_back] = true;
     gpu.casters.count = 0;
     return true;
 }
@@ -537,17 +543,14 @@ static bool copy_ranges(RangeList *list, const void *ranges, size_t count, size_
 bool gpu_spans(const Span *visible, size_t count) {
     if (!gpu.surface || !gpu.mesh.count || (count && !visible) || count > gpu.mesh.count / 3)
         return SDL_SetError("invalid surface session or span count");
-    bool active[2][2] = { 0 };
     Uint32 end = 0;
     for (size_t i = 0; i < count; ++i) {
         Span s = visible[i];
-        if (s.cull_back > 1 || s.premultiplied > 1 || !valid_range(s.first, s.count, end))
+        if (s.cull_back > 1 || s.premultiplied > 1 || s.shader >= FRAGMENTS || !valid_range(s.first, s.count, end))
             return SDL_SetError("invalid surface span at index %zu", i);
-        active[s.premultiplied][gpu.cull_back || s.cull_back] = true;
         end = s.first + s.count;
     }
     if (!copy_ranges(&gpu.spans, visible, count, sizeof(*visible))) return false;
-    SDL_memcpy(gpu.active, active, sizeof(active));
     gpu.use_spans = true;
     return true;
 }
@@ -623,6 +626,13 @@ size_t gpu_error(char *text, size_t len) {
 
 static Uint32 params_bytes(void) {
     return gpu.target.uniform_vec4s * 4 * sizeof(float);
+}
+
+bool gpu_shade(Uint32 fragment) {
+    if (!gpu.surface || fragment >= FRAGMENTS)
+        return SDL_SetError("shade needs a surface session and a shader from 0 to %d", FRAGMENTS - 1);
+    gpu.shade = fragment;
+    return true;
 }
 
 bool gpu_params(const float *values, size_t count) {
@@ -1046,8 +1056,19 @@ static void present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *image, Uint32 wid
     });
 }
 
+// The slot of a combination. It stays empty until ensure_pipeline fills it.
+static SDL_GPUGraphicsPipeline **pipeline_slot(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
+    return &gpu.pipeline[input][fragment ? fragment : gpu.shade][premultiplied][gpu.cull_back || cull_back][depth];
+}
+
+static bool ensure_pipeline(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
+    SDL_GPUGraphicsPipeline **slot = pipeline_slot(input, fragment, premultiplied, cull_back, depth);
+    if (!*slot) *slot = main_pipeline(input, fragment ? fragment : gpu.shade, premultiplied, gpu.cull_back || cull_back, depth);
+    return *slot != NULL;
+}
+
 static SDL_GPUGraphicsPipeline **mesh_pipeline(Mesh m, bool depth) {
-    return &gpu.pipeline[m.joints ? SKINNED : INSTANCED][m.premultiplied][gpu.cull_back || m.cull_back][depth];
+    return pipeline_slot(m.joints ? SKINNED : INSTANCED, m.shader, m.premultiplied, m.cull_back, depth);
 }
 
 // Draw one list of instances. Shadow faces ignore the depth, culling and blend choices.
@@ -1147,7 +1168,7 @@ static void draw_prefilter(SDL_GPUCommandBuffer *cmd) {
 }
 
 static SDL_GPUGraphicsPipeline *span_pipeline(Span s, bool depth) {
-    return gpu.pipeline[LIST][s.premultiplied][gpu.cull_back || s.cull_back][depth];
+    return *pipeline_slot(LIST, s.shader, s.premultiplied, s.cull_back, depth);
 }
 
 static void draw_spans(SDL_GPURenderPass *pass, const Span *spans, size_t count, bool depth) {
@@ -1196,21 +1217,16 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         return SDL_SetError("invalid GPU session or RGB buffer size");
     if (capture && !ensure_download()) return error("download buffer");
     // Keep completed pipelines on failure so a retry builds only missing modes.
-    for (int blend = 0; blend < 2; ++blend) {
-        for (int cull = 0; cull < 2; ++cull) {
-            SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[LIST][blend][cull][depth];
-            if (!gpu.active[blend][cull] || *slot) continue;
-            *slot = main_pipeline(LIST, blend, cull, depth);
-            if (!*slot) return error("main pipeline");
-        }
-    }
+    const Span whole = { 0 };
+    const Span *spans = gpu.use_spans ? gpu.spans.items : &whole;
+    for (size_t i = 0, count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0; i < count; ++i)
+        if (!ensure_pipeline(LIST, spans[i].shader, spans[i].premultiplied, spans[i].cull_back, depth))
+            return error("main pipeline");
     if (!instances_stage(&gpu.instances, gpu.device)) return error("map instances");
     for (Uint32 i = 0; i < gpu.instances.batch_end[DRAW_BLENDED]; ++i) {
         Mesh m = gpu.instances.meshes[gpu.instances.batches[i].mesh];
-        SDL_GPUGraphicsPipeline **slot = mesh_pipeline(m, depth);
-        if (*slot) continue;
-        *slot = main_pipeline(m.joints ? SKINNED : INSTANCED, m.premultiplied, gpu.cull_back || m.cull_back, depth);
-        if (!*slot) return error("instance pipeline");
+        if (!ensure_pipeline(m.joints ? SKINNED : INSTANCED, m.shader, m.premultiplied, m.cull_back, depth))
+            return error("instance pipeline");
     }
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("command buffer");
