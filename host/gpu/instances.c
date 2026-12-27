@@ -310,21 +310,19 @@ bool instances_stage(Instances *s, SDL_GPUDevice *device) {
     return stage(&s->instances, device) && stage(&s->joints, device) && stage(&s->order, device);
 }
 
-void instances_copy(const Instances *s, SDL_GPUCommandBuffer *cmd) {
+void instances_copy(const Instances *s, SDL_GPUCommandBuffer *cmd, SDL_GPUCopyPass **pass) {
     const Stream *streams[] = { &s->instances, &s->joints, &s->order };
-    SDL_GPUCopyPass *pass = NULL;
     for (size_t i = 0; i < SDL_arraysize(streams); ++i) {
         const Stream *stream = streams[i];
         Uint32 bytes = stream->to - stream->from;
         if (!bytes) continue;
-        if (!pass) pass = SDL_BeginGPUCopyPass(cmd);
+        if (!*pass) *pass = SDL_BeginGPUCopyPass(cmd);
         // A whole replacement can take fresh storage. A partial one must keep the other bytes,
         // and SDL orders it between the earlier frames and this one.
-        SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = stream->staging },
+        SDL_UploadToGPUBuffer(*pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = stream->staging },
             &(SDL_GPUBufferRegion){ .buffer = stream->buffer, .offset = stream->from, .size = bytes },
             bytes == stream->bytes);
     }
-    if (pass) SDL_EndGPUCopyPass(pass);
 }
 
 void instances_submitted(Instances *s) {

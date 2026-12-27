@@ -177,7 +177,7 @@ priv const FAR: f32 = 200.0
 /// Open the scene at this size with 1, 2 or 4 samples per pixel. On .None, read gpu.error_text
 /// and call Gpu.close.
 pub fn open(width: u32, height: u32, samples: u32, window: bool) -> Option<Scene> needs { gpu.Gpu } {
-    let target = gpu.Target { width, height, r: 0.0, g: 0.0, b: 0.0, post: 1, samples }
+    let target = gpu.Target { width, height, r: 0.0, g: 0.0, b: 0.0, post: 1, samples, fewer_copies: 1 }
     let one = gpu.ImageSize { width: 1, height: 1 }
     let white = Vec.filled<u8>(8, 255)
     let built = geometry()

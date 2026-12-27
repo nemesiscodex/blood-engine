@@ -14,6 +14,18 @@ static Uint32 chosen(const Target *target, Uint32 output) {
     return output ? target->second_format : target->scene_format;
 }
 
+bool upscales(const Target *target) {
+    return target->upscale && target->scale < 1;
+}
+
+static Uint32 scaled(Uint32 side, float scale) {
+    return SDL_max(1u, (Uint32)((double)side * scale + 0.5));
+}
+
+ImageSize scene_size(const Target *target) {
+    return (ImageSize){ scaled(target->width, target->scale), scaled(target->height, target->scale) };
+}
+
 SDL_GPUSampleCount sample_count(const Target *target) {
     return target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4
          : target->samples == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
@@ -41,6 +53,14 @@ bool targets_valid(const Target *target) {
         return SDL_SetError("GPU target shadow_format %u is unknown", target->shadow_format);
     if (target->shadow_format && !target->shadow_size)
         return SDL_SetError("GPU target shadow_format requires shadow_size");
+    // Written so that NaN fails too.
+    if (!(target->scale >= 0.5f && target->scale <= 1))
+        return SDL_SetError("GPU target scale must be 0.5 to 1");
+    if (target->scale < 1 && !target->post) return SDL_SetError("GPU target scale below 1 requires post");
+    if (target->upscale > 1 || (target->upscale && !target->post))
+        return SDL_SetError("GPU target upscale must be 0, or 1 with post");
+    if (!(target->sharpness >= 0 && target->sharpness <= 1))
+        return SDL_SetError("GPU target sharpness must be 0 to 1");
     return true;
 }
 

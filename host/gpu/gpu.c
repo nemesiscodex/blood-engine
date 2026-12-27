@@ -4,6 +4,7 @@
 #include "half.h"
 #include "passes.h"
 #include "targets.h"
+#include "uploads.h"
 #include <stddef.h>
 #include <stdio.h>
 
@@ -30,8 +31,9 @@ typedef struct {
 
 typedef struct {
     SDL_GPUTextureSamplerBinding atlas;
-    SDL_GPUGraphicsPipeline *pipeline;
+    SDL_GPUGraphicsPipeline *pipeline, *window_pipeline; // Into color, and straight into the window.
     VertexBuffer mesh;
+    bool waiting; // mesh.upload holds vertices for the next frame's copy pass.
 } Overlay;
 
 // One session on the main thread. No borrowed Blood storage survives a call.
@@ -42,7 +44,7 @@ static struct Session {
     bool claimed;
     bool kept;   // unload handed over this device and window. Only close releases them.
     bool loaded; // The scene below is open.
-    bool drawn;  // color holds a frame of this scene.
+    bool drawn;  // color holds a frame of this scene, unless the last one went straight to the window.
     // The loading picture: from unload or surface_layers until the scene draws its first frame.
     SDL_GPUTexture *picture;
     SDL_GPUTransferBuffer *picture_download;
@@ -66,6 +68,7 @@ static struct Session {
     bool cull_back;
     SDL_GPUTransferBuffer *download, *patch;
     Uint32 patch_bytes;
+    Uploads patches; // With fewer_copies, instead of patch.
     bool surface, use_spans;
     RangeList spans, casters;
     // The surface arrays in the caller's order. All share one sampler.
@@ -83,7 +86,10 @@ static struct Session {
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
     ImageSize prefilter_size;
-    SDL_GPUGraphicsPipeline *prefilter, *post;
+    SDL_GPUGraphicsPipeline *prefilter, *post, *window_post;
+    // Upscaled to the target size, then sharpened. Post reads the second one instead of scene[0].
+    SDL_GPUTexture *upscaled[2];
+    SDL_GPUGraphicsPipeline *upscale[2];
     SDL_GPUShader *post_vs, *post_fs;
     // Six point light faces, drawn before the surface pass that samples them. With SHADOW_D16
     // the atlas is its own depth buffer and shadow_depth stays empty.
@@ -94,6 +100,10 @@ static struct Session {
     Uint32 keep_faces, drawn_faces;           // Masks: requested to stay, and holding a drawn face.
     // Only the first target.uniform_vec4s float4 values are in use.
     float params[MAX_UNIFORM_VEC4S * 4];
+    // What the last frame needs to be finished again, into color, when it went straight to the window.
+    bool only_in_window;
+    float shown_params[MAX_UNIFORM_VEC4S * 4];
+    Uint32 shown_overlay;
 } gpu;
 
 static void release_vertices(VertexBuffer *buffer) {
@@ -106,6 +116,7 @@ static void release_overlay(Overlay *overlay) {
     if (overlay->atlas.texture) SDL_ReleaseGPUTexture(gpu.device, overlay->atlas.texture);
     if (overlay->atlas.sampler) SDL_ReleaseGPUSampler(gpu.device, overlay->atlas.sampler);
     if (overlay->pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu.device, overlay->pipeline);
+    if (overlay->window_pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu.device, overlay->window_pipeline);
 }
 
 static void release_picture(void) {
@@ -128,8 +139,9 @@ static void release_fragments(void) {
         gpu.fs[i] = NULL;
     }
     if (gpu.post) SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.post);
+    if (gpu.window_post) SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.window_post);
     if (gpu.post_fs) SDL_ReleaseGPUShader(gpu.device, gpu.post_fs);
-    gpu.post = NULL;
+    gpu.post = gpu.window_post = NULL;
     gpu.post_fs = NULL;
 }
 
@@ -156,6 +168,7 @@ static void release_scene(void) {
     distance_close(&gpu.distance, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
+    uploads_close(&gpu.patches, dev);
     SDL_free(gpu.spans.items);
     SDL_free(gpu.casters.items);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
@@ -176,6 +189,8 @@ static void release_scene(void) {
     for (int i = 0; i < 2; ++i) {
         if (gpu.scene[i].texture) SDL_ReleaseGPUTexture(dev, gpu.scene[i].texture);
         if (gpu.msaa[i]) SDL_ReleaseGPUTexture(dev, gpu.msaa[i]);
+        if (gpu.upscaled[i]) SDL_ReleaseGPUTexture(dev, gpu.upscaled[i]);
+        if (gpu.upscale[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.upscale[i]);
     }
     for (int input = 0; input < INPUTS; ++input) {
         for (int i = 0; i < 2; ++i)
@@ -386,10 +401,10 @@ static bool open_shaders(SDL_GPUCullMode cull, Uint32 arrays) {
     return open_vertex(LIST) && open_fragment(0);
 }
 
-// A fullscreen pass with post.vert and one output.
-static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *fs, SDL_GPUTextureFormat format) {
+// A fullscreen pass with one output.
+static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *vs, SDL_GPUShader *fs, SDL_GPUTextureFormat format) {
     return SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
-        .vertex_shader = gpu.post_vs, .fragment_shader = fs,
+        .vertex_shader = vs, .fragment_shader = fs,
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = { .enable_depth_clip = true },
         .target_info = {
@@ -397,6 +412,16 @@ static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *fs, SDL_GPUTextureF
             .num_color_targets = 1,
         },
     });
+}
+
+// The same with a fragment shader that needs no extra inputs.
+static SDL_GPUGraphicsPipeline *image_pipeline(SDL_GPUShader *vs, const char *name, SDL_GPUTextureFormat format,
+                                               Uint32 samplers) {
+    SDL_GPUShader *fs = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, 0);
+    if (!fs) return NULL;
+    SDL_GPUGraphicsPipeline *pipeline = post_pipeline(vs, fs, format);
+    SDL_ReleaseGPUShader(gpu.device, fs);
+    return pipeline;
 }
 
 // Load post.frag for the current sampler slots.
@@ -410,19 +435,39 @@ static bool post_shader(void) {
 
 // Build the pipeline with the first frame, once the session's extra inputs are known.
 static bool ensure_post(void) {
-    if (gpu.target.post && !gpu.post && post_shader()) gpu.post = post_pipeline(gpu.post_fs, COLOR);
+    if (gpu.target.post && !gpu.post && post_shader()) gpu.post = post_pipeline(gpu.post_vs, gpu.post_fs, COLOR);
     return !gpu.target.post || gpu.post;
 }
 
-static SDL_GPUSampler *trilinear(Uint32 levels, SDL_GPUSamplerAddressMode address) {
+static SDL_GPUSampler *trilinear(Uint32 levels, SDL_GPUSamplerAddressMode address, float bias) {
     return SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
         .min_filter = SDL_GPU_FILTER_LINEAR, .mag_filter = SDL_GPU_FILTER_LINEAR,
-        .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR, .max_lod = (float)(levels - 1),
+        .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR, .max_lod = (float)(levels - 1), .mip_lod_bias = bias,
         .address_mode_u = address, .address_mode_v = address,
     });
 }
 
+// Make both upscaling passes and their target-size images.
+static bool open_upscale(void) {
+    static const char *const names[2] = { "easu", "rcas" };
+    SDL_GPUShader *vs = shader("cover", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+    if (!vs) return false;
+    bool done = true;
+    for (int i = 0; i < 2 && done; ++i) {
+        SDL_GPUTextureFormat format = output_format(&gpu.target, 0);
+        gpu.upscaled[i] = SDL_CreateGPUTexture(gpu.device, &(SDL_GPUTextureCreateInfo){
+            .width = gpu.target.width, .height = gpu.target.height, .layer_count_or_depth = 1, .num_levels = 1,
+            .format = format, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        });
+        gpu.upscale[i] = image_pipeline(vs, names[i], format, 1);
+        done = gpu.upscaled[i] && gpu.upscale[i];
+    }
+    SDL_ReleaseGPUShader(gpu.device, vs);
+    return done;
+}
+
 static bool open_post(SDL_GPUTextureCreateInfo texture) {
+    if (upscales(&gpu.target) && !open_upscale()) return false;
     for (int i = 0; i < 2; ++i) {
         gpu.scene[i].sampler = gpu.nearest;
         texture.format = output_format(&gpu.target, (Uint32)i);
@@ -435,21 +480,15 @@ static bool open_post(SDL_GPUTextureCreateInfo texture) {
         gpu.prefilter_size = (ImageSize){ texture.width, texture.height };
         texture.num_levels = mip_levels(texture.width, texture.height);
         if (!(gpu.scene[2].texture = SDL_CreateGPUTexture(gpu.device, &texture))) return false;
-        gpu.scene[2].sampler = trilinear(texture.num_levels, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE);
+        gpu.scene[2].sampler = trilinear(texture.num_levels, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, 0);
         if (!gpu.scene[2].sampler) return false;
     }
     if (!(gpu.post_vs = shader("post", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0))) return false;
-    if (gpu.target.prefilter) {
-        SDL_GPUShader *fs = shader("prefilter", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2, 0);
-        if (!fs) return false;
-        gpu.prefilter = post_pipeline(fs, SCENE);
-        SDL_ReleaseGPUShader(gpu.device, fs);
-        if (!gpu.prefilter) return false;
-    }
+    if (gpu.target.prefilter && !(gpu.prefilter = image_pipeline(gpu.post_vs, "prefilter", SCENE, 2))) return false;
     return post_shader();
 }
 
-static SDL_GPUGraphicsPipeline *overlay_pipeline(void) {
+static SDL_GPUGraphicsPipeline *overlay_pipeline(SDL_GPUTextureFormat format) {
     SDL_GPUShader *vs = shader("overlay", SDL_GPU_SHADERSTAGE_VERTEX, 1, 0, 0);
     if (!vs) return NULL;
     SDL_GPUShader *fs = shader("overlay", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 1, 0);
@@ -460,7 +499,7 @@ static SDL_GPUGraphicsPipeline *overlay_pipeline(void) {
             { .location = 1, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = offsetof(OverlayVertex, r) },
         };
         SDL_GPUColorTargetDescription output = {
-            .format = COLOR,
+            .format = format,
             .blend_state = {
                 .enable_blend = true,
                 .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
@@ -615,6 +654,7 @@ static bool upload(const void *vertices, size_t count, bool surface) {
     if (!gpu.loaded || gpu.surface != surface || !count)
         return SDL_SetError("invalid GPU session or vertex list");
     if (!replace_vertices(&gpu.mesh, vertices, count, vertex_size(surface))) return false;
+    uploads_clear(&gpu.patches); // They changed the replaced list.
     gpu.use_spans = false;
     gpu.casters.count = 0;
     gpu.keep_faces = 0;
@@ -630,12 +670,30 @@ bool gpu_upload(const float *data, size_t count) {
     return upload(data, count / SURFACE_FLOATS, true);
 }
 
+// Send the waiting patches now, without a frame.
+static bool flush_patches(void) {
+    if (!uploads_stage(&gpu.patches, gpu.device)) return error("map patches");
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    if (!cmd) return error("patch command buffer");
+    SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
+    uploads_copy(&gpu.patches, pass, gpu.mesh.vertices);
+    SDL_EndGPUCopyPass(pass);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("patches");
+    uploads_clear(&gpu.patches);
+    return true;
+}
+
 bool gpu_patch(Uint32 first, const float *data, size_t count) {
     if (!gpu.surface || !data || !count || count % (3 * SURFACE_FLOATS) || first % 3 ||
         first > gpu.mesh.count || count / SURFACE_FLOATS > gpu.mesh.count - first)
         return SDL_SetError("invalid surface session or vertex patch");
     Uint32 stride = vertex_size(true);
     Uint32 bytes = (Uint32)(count / SURFACE_FLOATS) * stride;
+    if (gpu.target.fewer_copies) {
+        // Many patches without a frame must not pile up beyond the size of the list itself.
+        if (gpu.patches.bytes > gpu.mesh.capacity * stride - bytes && !flush_patches()) return false;
+        return uploads_add(&gpu.patches, first * stride, data, bytes);
+    }
     if (bytes > gpu.patch_bytes) {
         // Keep this apart from upload, which would cycle storage for the whole capacity.
         Uint32 size = (Uint32)SDL_min((Uint64)gpu.patch_bytes * 2, (Uint64)gpu.mesh.capacity * stride);
@@ -821,6 +879,8 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
         return SDL_SetError("GPU target shadow_size must be 0, or at most 2048 for a surface session");
     if (target->prepass > 1 || (target->prepass && !surface))
         return SDL_SetError("GPU target prepass must be 0, or 1 for a surface session");
+    if (target->fewer_copies > 1 || (target->fewer_copies && !surface))
+        return SDL_SetError("GPU target fewer_copies must be 0, or 1 for a surface session");
     if (target->uniform_vec4s < MIN_UNIFORM_VEC4S || target->uniform_vec4s > MAX_UNIFORM_VEC4S ||
         (target->uniform_vec4s != MIN_UNIFORM_VEC4S && !surface))
         return SDL_SetError("GPU target uniform_vec4s must be 8, or 8 to 16 for a surface session");
@@ -866,7 +926,11 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
     };
     gpu.color = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.color) goto fail;
-    // Presentation and readback always consume the single-sample color texture.
+    // Presentation and readback always consume the single-sample color texture. Everything
+    // below has the size of the scene.
+    ImageSize scene = scene_size(target);
+    texture.width = scene.width;
+    texture.height = scene.height;
     if (target->post || target->shadow_size) {
         gpu.nearest = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
             .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
@@ -940,7 +1004,9 @@ static bool upload_texture(SDL_GPUTextureSamplerBinding *binding, const SDL_GPUT
 static bool image_sampler(const SDL_GPUTextureCreateInfo *textures, Uint32 count) {
     Uint32 levels = 1;
     for (Uint32 i = 0; i < count; ++i) levels = SDL_max(levels, textures[i].num_levels);
-    SDL_GPUSampler *sampler = trilinear(levels, SDL_GPU_SAMPLERADDRESSMODE_REPEAT);
+    // Pick the mip level that the target size needs, so that upscaling has detail to work with.
+    float bias = upscales(&gpu.target) ? SDL_logf(gpu.target.scale) / SDL_logf(2) : 0;
+    SDL_GPUSampler *sampler = trilinear(levels, SDL_GPU_SAMPLERADDRESSMODE_REPEAT, bias);
     for (Uint32 i = 0; i < count; ++i) gpu.images[i].sampler = sampler;
     return sampler != NULL;
 }
@@ -1048,16 +1114,17 @@ bool gpu_texture_layer(Uint32 texture, Uint32 layer, const Uint8 *data, size_t b
 // several samples, so make another from the source that the caller named.
 static bool readable_depth(void) {
     if (gpu.depth_read) return true;
+    ImageSize size = scene_size(&gpu.target);
     if (gpu.target.samples != 1) {
         if (gpu.distance.source.near_plane == 0)
             return SDL_SetError("reading the scene's depth requires samples: 1, or depth_source first");
-        return gpu.depth_read = distance_open(&gpu.distance, gpu.device, gpu.target.width, gpu.target.height);
+        return gpu.depth_read = distance_open(&gpu.distance, gpu.device, size.width, size.height);
     }
     SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
     if (!SDL_GPUTextureSupportsFormat(gpu.device, SURFACE_DEPTH, SDL_GPU_TEXTURETYPE_2D, usage))
         return SDL_SetError("GPU cannot read D32_FLOAT depth");
     SDL_GPUTexture *depth = SDL_CreateGPUTexture(gpu.device, &(SDL_GPUTextureCreateInfo){
-        .width = gpu.target.width, .height = gpu.target.height, .layer_count_or_depth = 1, .num_levels = 1,
+        .width = size.width, .height = size.height, .layer_count_or_depth = 1, .num_levels = 1,
         .format = SURFACE_DEPTH, .usage = usage,
     });
     if (!depth) return false;
@@ -1088,7 +1155,8 @@ bool gpu_half_layer(float edge) {
     if (!gpu.surface || gpu.half.over) return SDL_SetError("half_layer requires a surface session without one");
     if (!(edge > 0 && edge <= 1)) return SDL_SetError("half_layer edge must be above 0 and at most 1");
     if (!readable_depth()) return false;
-    return half_open(&gpu.half, gpu.device, gpu.target.width, gpu.target.height, output_format(&gpu.target, 0), edge);
+    ImageSize size = scene_size(&gpu.target);
+    return half_open(&gpu.half, gpu.device, size.width, size.height, output_format(&gpu.target, 0), edge);
 }
 
 static PassInputs pass_inputs(void) {
@@ -1132,7 +1200,7 @@ bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capa
 
     Overlay overlay = { 0 };
     SDL_GPUTransferBuffer *staging = NULL;
-    overlay.pipeline = overlay_pipeline();
+    overlay.pipeline = overlay_pipeline(COLOR);
     if (!overlay.pipeline || !reserve_vertices(&overlay.mesh, (Uint32)capacity, sizeof(OverlayVertex))) goto fail;
     overlay.atlas.sampler = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
         .min_filter = SDL_GPU_FILTER_LINEAR, .mag_filter = SDL_GPU_FILTER_LINEAR,
@@ -1160,8 +1228,20 @@ fail:
 }
 
 bool gpu_overlay(const OverlayVertex *vertices, size_t count) {
+    VertexBuffer *mesh = &gpu.overlay.mesh;
     if (!gpu.overlay.pipeline) return SDL_SetError("overlay requires an atlas");
-    return replace_vertices(&gpu.overlay.mesh, vertices, count, sizeof(OverlayVertex));
+    if (!gpu.target.fewer_copies) return replace_vertices(mesh, vertices, count, sizeof(OverlayVertex));
+    if ((count && !vertices) || count % 3 || count > mesh->capacity) return SDL_SetError("invalid GPU vertex list");
+    if (count) {
+        // Earlier submissions can still read the staging buffer, so always cycle it.
+        void *p = SDL_MapGPUTransferBuffer(gpu.device, mesh->upload, true);
+        if (!p) return error("map overlay");
+        SDL_memcpy(p, vertices, count * sizeof(OverlayVertex));
+        SDL_UnmapGPUTransferBuffer(gpu.device, mesh->upload);
+    }
+    gpu.overlay.waiting = count != 0;
+    mesh->count = (Uint32)count;
+    return true;
 }
 
 bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool window) {
@@ -1428,8 +1508,9 @@ static void bind_extras(SDL_GPURenderPass *pass) {
     if (gpu.tables.count) SDL_BindGPUFragmentStorageBuffers(pass, 0, gpu.tables.buffers, gpu.tables.count);
 }
 
-static void draw_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
-                      SDL_GPUTexture *output, Uint32 samplers) {
+// Begin a pass that fills output from the images. Uniforms go to fragment slot 0.
+static SDL_GPURenderPass *begin_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline, SDL_GPUTexture *output,
+                      const SDL_GPUTextureSamplerBinding *images, Uint32 samplers, const void *uniforms, Uint32 bytes) {
     // Clear so that a discarded or uncovered pixel stays repeatable.
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
         .texture = output, .clear_color = { 0, 0, 0, 1 },
@@ -1437,15 +1518,15 @@ static void draw_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeli
     }, 1, NULL);
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
     bind_extras(pass);
-    SDL_BindGPUFragmentSamplers(pass, 0, gpu.scene, samplers);
-    SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, params_bytes());
+    SDL_BindGPUFragmentSamplers(pass, 0, images, samplers);
+    SDL_PushGPUFragmentUniformData(cmd, 0, uniforms, bytes);
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(pass);
+    return pass;
 }
 
 static void draw_prefilter(SDL_GPUCommandBuffer *cmd) {
     SDL_GPUTexture *pyramid = gpu.scene[2].texture;
-    draw_post(cmd, gpu.prefilter, pyramid, 2);
+    SDL_EndGPURenderPass(begin_post(cmd, gpu.prefilter, pyramid, gpu.scene, 2, gpu.params, params_bytes()));
     ImageSize size = gpu.prefilter_size;
 #ifdef SDL_PLATFORM_MACOS
     if (size.width > 1 || size.height > 1) SDL_GenerateMipmapsForGPUTexture(cmd, pyramid);
@@ -1463,6 +1544,17 @@ static void draw_prefilter(SDL_GPUCommandBuffer *cmd) {
         src = dst;
     }
 #endif
+}
+
+// Bring the resolved scene to the target size in two passes.
+static void draw_upscale(SDL_GPUCommandBuffer *cmd) {
+    const float uniforms[4] = {
+        (float)gpu.target.width, (float)gpu.target.height, gpu.target.sharpness,
+        output_format(&gpu.target, 0) == SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT,
+    };
+    const SDL_GPUTextureSamplerBinding blurred = { .texture = gpu.upscaled[0], .sampler = gpu.nearest };
+    SDL_EndGPURenderPass(begin_post(cmd, gpu.upscale[0], gpu.upscaled[0], &gpu.scene[0], 1, uniforms, sizeof(uniforms)));
+    SDL_EndGPURenderPass(begin_post(cmd, gpu.upscale[1], gpu.upscaled[1], &blurred, 1, uniforms, sizeof(uniforms)));
 }
 
 static SDL_GPUGraphicsPipeline *span_pipeline(Span s, bool depth, bool prepass) {
@@ -1569,13 +1661,42 @@ static bool prepare_frame(bool depth) {
         if (!ensure_pipeline(m.joints ? SKINNED : INSTANCED, m.shader, m.premultiplied, m.cull_back, depth))
             return error("instance pipeline");
     }
+    if (!uploads_stage(&gpu.patches, gpu.device)) return error("map patches");
     return true;
 }
 
-// Record everything from the uploads to the finished RGBA8 color texture.
-static void record_frame(SDL_GPUCommandBuffer *cmd, bool depth) {
+// Create the pipelines that draw straight into the window's image format.
+static bool prepare_window(void) {
+    SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(gpu.device, gpu.window);
+    if (!gpu.window_post && !(post_shader() && (gpu.window_post = post_pipeline(gpu.post_vs, gpu.post_fs, format))))
+        return error("window pipeline");
+    if (gpu.overlay.pipeline && !gpu.overlay.window_pipeline &&
+        !(gpu.overlay.window_pipeline = overlay_pipeline(format))) return error("window pipeline");
+    return true;
+}
+
+// Record one copy pass for everything that waits.
+static void copy_waiting(SDL_GPUCommandBuffer *cmd) {
+    SDL_GPUCopyPass *pass = NULL;
+    if (gpu.patches.count) {
+        pass = SDL_BeginGPUCopyPass(cmd);
+        uploads_copy(&gpu.patches, pass, gpu.mesh.vertices);
+    }
+    const VertexBuffer *overlay = &gpu.overlay.mesh;
+    if (gpu.overlay.waiting) {
+        if (!pass) pass = SDL_BeginGPUCopyPass(cmd);
+        SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = overlay->upload },
+            &(SDL_GPUBufferRegion){ .buffer = overlay->vertices, .size = overlay->count * (Uint32)sizeof(OverlayVertex) },
+            true);
+    }
+    instances_copy(&gpu.instances, cmd, &pass);
+    if (pass) SDL_EndGPUCopyPass(pass);
+}
+
+// Record everything from the uploads to the images that post reads, or to color without post.
+static void record_scene(SDL_GPUCommandBuffer *cmd, bool depth) {
     Target t = gpu.target;
-    instances_copy(&gpu.instances, cmd);
+    copy_waiting(cmd);
     if (gpu.shadow) draw_shadow(cmd);
     PassInputs inputs = pass_inputs();
     passes_run(&gpu.passes, cmd, false, &inputs);
@@ -1602,28 +1723,54 @@ static void record_frame(SDL_GPUCommandBuffer *cmd, bool depth) {
         distance_draw(&gpu.distance, cmd, gpu.scene[1].texture);
     if (half) draw_half(cmd, depth);
     passes_run(&gpu.passes, cmd, true, &inputs);
+    if (gpu.prefilter) draw_prefilter(cmd);
+    if (gpu.upscaled[1]) draw_upscale(cmd);
+}
+
+static void draw_overlay(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, SDL_GPUGraphicsPipeline *pipeline,
+                         Uint32 vertices) {
+    if (!vertices) return;
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.overlay.mesh.vertices }, 1);
+    SDL_BindGPUFragmentSamplers(pass, 0, &gpu.overlay.atlas, 1);
+    float size[4] = { (float)gpu.target.width, (float)gpu.target.height };
+    SDL_PushGPUVertexUniformData(cmd, 0, size, sizeof(size));
+    SDL_DrawGPUPrimitives(pass, vertices, 1, 0, 0);
+}
+
+// Record post and overlay in one pass, into the window's image or into color.
+static void record_finish(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *window, const float *params, Uint32 overlay) {
+    SDL_GPURenderPass *pass = NULL;
     if (gpu.post) {
-        if (gpu.prefilter) draw_prefilter(cmd);
-        draw_post(cmd, gpu.post, gpu.color, 2 + t.prefilter);
-    }
-    if (gpu.overlay.mesh.count) {
+        SDL_GPUTextureSamplerBinding images[3] = { gpu.scene[0], gpu.scene[1], gpu.scene[2] };
+        if (gpu.upscaled[1]) images[0].texture = gpu.upscaled[1];
+        pass = begin_post(cmd, window ? gpu.window_post : gpu.post, window ? window : gpu.color, images,
+                          2 + gpu.target.prefilter, params, params_bytes());
+    } else if (overlay) {
         pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
             .texture = gpu.color, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE,
         }, 1, NULL);
-        SDL_BindGPUGraphicsPipeline(pass, gpu.overlay.pipeline);
-        SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.overlay.mesh.vertices }, 1);
-        SDL_BindGPUFragmentSamplers(pass, 0, &gpu.overlay.atlas, 1);
-        float size[4] = { (float)t.width, (float)t.height };
-        SDL_PushGPUVertexUniformData(cmd, 0, size, sizeof(size));
-        SDL_DrawGPUPrimitives(pass, gpu.overlay.mesh.count, 1, 0, 0);
-        SDL_EndGPURenderPass(pass);
     }
+    if (!pass) return;
+    draw_overlay(cmd, pass, window ? gpu.overlay.window_pipeline : gpu.overlay.pipeline, overlay);
+    SDL_EndGPURenderPass(pass);
+}
+
+// Record one frame into color.
+static void record_frame(SDL_GPUCommandBuffer *cmd, bool depth) {
+    record_scene(cmd, depth);
+    record_finish(cmd, NULL, gpu.params, gpu.overlay.mesh.count);
 }
 
 // The GPU has the frame. Its uploads are done and its results can be kept.
-static void frame_submitted(void) {
+static void frame_submitted(bool only_in_window) {
     instances_submitted(&gpu.instances);
     passes_submitted(&gpu.passes);
+    uploads_clear(&gpu.patches);
+    gpu.overlay.waiting = false;
+    gpu.only_in_window = only_in_window;
+    SDL_memcpy(gpu.shown_params, gpu.params, params_bytes());
+    gpu.shown_overlay = gpu.overlay.mesh.count;
     gpu.drawn_faces = (1u << SHADOW_FACES) - 1;
     gpu.drawn = true;
 }
@@ -1637,6 +1784,8 @@ static bool draw_frame(bool depth, Uint8 *rgb, size_t len, SDL_GPUFence **fence)
         return SDL_SetError("invalid RGB buffer size for the %ux%u target", t.width, t.height);
     if (capture && !ensure_download()) return error("download buffer");
     if (!prepare_frame(depth)) return false;
+    bool direct = t.fewer_copies && t.post && !capture && !fence;
+    if (direct && !prepare_window()) return false;
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("command buffer");
     SDL_GPUTexture *swap = NULL;
@@ -1647,14 +1796,17 @@ static bool draw_frame(bool depth, Uint8 *rgb, size_t len, SDL_GPUFence **fence)
         SDL_Delay(16);
         return SDL_SubmitGPUCommandBuffer(cmd);
     }
-    record_frame(cmd, depth);
-    if (swap) present(cmd, gpu.color, t.width, t.height, swap, w, h);
+    // A window of another size still needs the scaled copy.
+    direct = direct && swap && w == t.width && h == t.height;
+    record_scene(cmd, depth);
+    record_finish(cmd, direct ? swap : NULL, gpu.params, gpu.overlay.mesh.count);
+    if (swap && !direct) present(cmd, gpu.color, t.width, t.height, swap, w, h);
     if (capture) {
         if (!readback(cmd, gpu.color, gpu.download, t.width, t.height, rgb)) return false;
     } else if (fence) {
         if (!(*fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd))) return error("submit");
     } else if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("present");
-    frame_submitted();
+    frame_submitted(direct);
     release_picture(); // This scene has its own picture now.
     return true;
 }
@@ -1694,7 +1846,7 @@ Uint64 gpu_time_frames(bool depth, Uint32 frames) {
         record_frame(cmd, depth);
         if (i + 1 == frames ? !(fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) : !SDL_SubmitGPUCommandBuffer(cmd))
             return error("submit"), 0;
-        frame_submitted();
+        frame_submitted(false);
     }
     bool done = SDL_WaitForGPUFences(gpu.device, true, &fence, 1);
     Uint64 elapsed = SDL_GetTicksNS() - start;
@@ -1754,9 +1906,18 @@ static bool blank_picture(void) {
     return false;
 }
 
+// Finish the last frame once more into color. Its images and overlay vertices are still there.
+static bool fetch_window_frame(void) {
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    if (!cmd) return false;
+    record_finish(cmd, NULL, gpu.shown_params, gpu.shown_overlay);
+    return SDL_SubmitGPUCommandBuffer(cmd);
+}
+
 bool gpu_unload(void) {
     if (!gpu.device) return SDL_SetError("unload requires an open session");
     if (!gpu.loaded) return true;
+    if (gpu.only_in_window && !(ensure_post() && fetch_window_frame())) return error("loading picture");
     if (gpu.drawn) {
         release_picture();
         gpu.picture = gpu.color;

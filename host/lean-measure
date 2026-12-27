@@ -25,6 +25,7 @@ compile heavy_shadow.frag shadow.frag
 compile ../probe/post.vert post.vert
 compile heavy_post.frag post.frag
 sh gpu/shaders.sh gpu "$out" depth
+sh gpu/shaders.sh gpu "$out" upscale
 if [ "${1:-}" = --pictures ]; then
     "$out/lean" --pictures "$out"
     echo "Pictures: host/$out/0.ppm and up, in the order of the table."

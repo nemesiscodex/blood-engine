@@ -187,7 +187,7 @@ priv fn every_shape() -> Vec<gpu.ExtraTexture> {
 }
 
 // Read every texel of every shape, format, layer and level, then change one layer.
-priv fn extra_texels(third: bool, shadow_size: u32, shadow_format: u32) needs { gpu.Gpu } {
+priv fn extra_texels(third: bool, shadow_size: u32, shadow_format: u8) needs { gpu.Gpu } {
     let target = textured_target(0, shadow_size)
     target.shadow_format = shadow_format
     open_textured(target, third)

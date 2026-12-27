@@ -56,6 +56,10 @@ priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
         silhouettes(target)
         half_meshes(target)
         sampled_edges(target, 0, 0)
+        // The layer is half of a scene that is itself smaller than the target.
+        let small = target
+        small.scale = 0.5
+        silhouettes(small)
         target.scene_format = gpu.TARGET_RG11B10F
         gradient(target, 3)
         refused_sources()

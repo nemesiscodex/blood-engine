@@ -1,0 +1,133 @@
+namespace lean
+
+priv const DARK: [f32; 4] = [0.25, 0.5, 0.125, 1.0]
+priv const BRIGHT: [f32; 4] = [6.0, 3.0, 0.5, 1.0]
+priv const NOTHING: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+
+// Everything left of x at the bottom and of x + slant at the top.
+priv fn left_of(mut data: Vec<f32>, x: f32, slant: f32, color: [f32; 4], other: [f32; 4]) {
+    corner(mut data, -1.0, -1.0, 0.2, color, other)
+    corner(mut data, x, -1.0, 0.2, color, other)
+    corner(mut data, x + slant, 1.0, 0.2, color, other)
+    corner(mut data, -1.0, -1.0, 0.2, color, other)
+    corner(mut data, x + slant, 1.0, 0.2, color, other)
+    corner(mut data, -1.0, 1.0, 0.2, color, other)
+}
+
+// Ask scaled.frag for the first output, the second one or the sizes it sees.
+priv fn ask(target: gpu.Target, what: f32, gain: f32, first: gpu.ImageSize, third: gpu.ImageSize) -> Vec<u8> needs { gpu.Gpu } {
+    let scene = gpu.scene_size(target)
+    let params = Vec.filled<f32>(32, 0.0)
+    let numbers = [
+        what, gain, 0.0, 0.0, target.width.to_f32(), target.height.to_f32(), first.width.to_f32(), first.height.to_f32(),
+        scene.width.to_f32(), scene.height.to_f32(), third.width.to_f32(), third.height.to_f32(),
+    ]
+    for i in 0..numbers.len() { params[i] = numbers[i] }
+    assert gpu.Gpu.params(params)
+    capture(target)
+}
+
+// Flat areas keep their HDR color, sizes are as documented and the overlay stays at full size.
+priv fn scaled_scene(scale: f32, upscale: u8, scene_format: u8, samples: u32, prefilter: u32) needs { gpu.Gpu } {
+    let target = gpu.Target {
+        width: 121, height: 67, r: 0.0, g: 0.0, b: 0.0, post: 1, scale, upscale, scene_format, samples, prefilter,
+    }
+    assert open(9, target, false)
+    defer gpu.Gpu.close()
+    let data: Vec<f32> = []
+    cover(mut data, 0.5, DARK, [0.2, 0.4, 0.6, 0.0])
+    left_of(mut data, 0.0, 0.0, BRIGHT, [0.6, 0.4, 0.2, 0.0])
+    assert gpu.Gpu.upload(data)
+
+    let scene = gpu.scene_size(target)
+    let full = gpu.ImageSize { width: target.width, height: target.height }
+    let first = if upscale == gpu.UPSCALE_SHARP { full } else { scene }
+    let half = gpu.ImageSize { width: (scene.width + 1) / 2, height: (scene.height + 1) / 2 }
+    let sizes = ask(target, 2.0, 1.0, first, if prefilter == 1 { half } else { gpu.ImageSize { width: 0, height: 0 } })
+    for value in sizes { assert value == 255 }
+
+    // Bytes for a gain of 0.125, 30 pixels to each side of the edge and in all corners.
+    let shown = ask(target, 0.0, 0.125, first, half)
+    let second = ask(target, 1.0, 1.0, first, half)
+    for y in [0u64, 33, 66] {
+        for x in [0u64, 30, 90, 120] {
+            let at = 3 * (121 * y + x)
+            let want: [u64; 3] = if x < 60 { [191, 96, 16] } else { [8, 16, 4] }
+            let other: [u64; 3] = if x < 60 { [153, 102, 51] } else { [51, 102, 153] }
+            for c in 0..3 { assert near(shown[at + c], want[c]) && near(second[at + c], other[c]) }
+        }
+    }
+
+    // One target pixel wide, over the edge.
+    let white = [255u8, 255, 255, 255]
+    assert gpu.Gpu.atlas(gpu.ImageSize { width: 1, height: 1 }, white, 6)
+    let line = [
+        gpu.OverlayVertex { x: 60.0, y: 0.0, u: 0.5, v: 0.5 }, gpu.OverlayVertex { x: 61.0, y: 0.0, u: 0.5, v: 0.5 },
+        gpu.OverlayVertex { x: 60.0, y: 67.0, u: 0.5, v: 0.5 }, gpu.OverlayVertex { x: 60.0, y: 67.0, u: 0.5, v: 0.5 },
+        gpu.OverlayVertex { x: 61.0, y: 0.0, u: 0.5, v: 0.5 }, gpu.OverlayVertex { x: 61.0, y: 67.0, u: 0.5, v: 0.5 },
+    ]
+    assert gpu.Gpu.overlay(line)
+    let covered = ask(target, 0.0, 0.0, first, half)
+    for i in 0..121u64 * 67 { assert covered[3 * i] == (if i % 121 == 60 { 255u8 } else { 0 }) }
+}
+
+/// How a slanted edge came out: in-between pixels, and how far any pixel left the range of both sides.
+@derive(Copy)
+priv struct Edge {
+    soft: u64 = 0
+    outside: u64 = 0
+}
+
+// Red runs from 51 to 204 on the two sides.
+priv fn slanted_edge(scale: f32, upscale: u8, sharpness: f32) -> Edge needs { gpu.Gpu } {
+    let target = gpu.Target {
+        width: 240, height: 160, r: 0.0, g: 0.0, b: 0.0, post: 1, samples: 4, scale, upscale, sharpness,
+    }
+    assert open(9, target, false)
+    defer gpu.Gpu.close()
+    let data: Vec<f32> = []
+    cover(mut data, 0.5, [0.2, 0.2, 0.2, 1.0], NOTHING)
+    left_of(mut data, -0.2, 0.35, [0.8, 0.8, 0.8, 1.0], NOTHING)
+    assert gpu.Gpu.upload(data)
+    let size = gpu.ImageSize { width: 0, height: 0 }
+    let shown = ask(target, 0.0, 1.0, size, size)
+    let edge = Edge {}
+    for i in 0..240u64 * 160 {
+        let red = shown[3 * i].to_u64()
+        if red > 53 && red < 202 { edge.soft += 1 }
+        if red > 204 { edge.outside = std.num.max(edge.outside, red - 204) }
+        if red < 51 { edge.outside = std.num.max(edge.outside, 51 - red) }
+    }
+    edge
+}
+
+priv fn check_scale() needs { gpu.Gpu } {
+    let scales: [f32; 4] = [0.5, 0.59, 0.77, 1.0]
+    for scale in scales {
+        scaled_scene(scale, gpu.UPSCALE_NONE, gpu.TARGET_RGBA16F, 1, 0)
+        if scale < 1.0 {
+            scaled_scene(scale, gpu.UPSCALE_SHARP, gpu.TARGET_RGBA16F, 1, 0)
+            scaled_scene(scale, gpu.UPSCALE_SHARP, gpu.TARGET_RG11B10F, 4, 0)
+        }
+    }
+
+    let native = slanted_edge(1.0, gpu.UPSCALE_NONE, 0.87)
+    // At scale 1 there is nothing to enlarge, so the option changes nothing.
+    assert slanted_edge(1.0, gpu.UPSCALE_SHARP, 0.87).soft == native.soft
+    let scales_below: [f32; 2] = [0.5, 0.67]
+    for scale in scales_below {
+        let soft = slanted_edge(scale, gpu.UPSCALE_SHARP, 0.0)
+        let sharp = slanted_edge(scale, gpu.UPSCALE_SHARP, 1.0)
+        // Enlarging alone adds no halo and spreads each row over less than two scene pixels.
+        assert soft.outside <= 1
+        assert soft.soft.to_f32() < 160.0 * 2.0 / scale
+        // Full sharpening leaves about half of that.
+        assert sharp.soft * 10 < soft.soft * 7
+    }
+}
+
+priv fn check_scale_prefilter() needs { gpu.Gpu } {
+    scaled_scene(0.67, gpu.UPSCALE_NONE, gpu.TARGET_RGBA16F, 4, 1)
+    scaled_scene(0.67, gpu.UPSCALE_SHARP, gpu.TARGET_RG11B10F, 4, 1)
+    scaled_scene(1.0, gpu.UPSCALE_SHARP, gpu.TARGET_RGBA16F, 1, 1)
+}

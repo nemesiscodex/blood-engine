@@ -95,7 +95,7 @@ priv fn prepass_order(post: u32) needs { gpu.Gpu } {
     // Pixel 1 falls into a hole of shader 1, pixel 0 does not.
     let holed = both
     holed[0].shader = 1
-    for prepass in [0u32, 1] {
+    for prepass in [0u8, 1] {
         let target = gpu.Target { width: 2, height: 1, r: 0.0, g: 0.0, b: 0.0, post, prepass }
         assert open(6, target, false)
         defer gpu.Gpu.close()
@@ -119,9 +119,8 @@ priv fn prepass_order(post: u32) needs { gpu.Gpu } {
     }
 }
 
-priv fn check_prepass(post: u32) needs { gpu.Gpu } {
-    let counts: [u32; 3] = [1, 2, 4]
-    for samples in counts { same_pixels(samples, post) }
+priv fn check_prepass(post: u32) needs { gpu.Gpu, std.sys.Stdio } {
+    for samples in sample_counts(post) { same_pixels(samples, post) }
     prepass_order(post)
 }
 

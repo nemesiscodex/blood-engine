@@ -20,7 +20,7 @@ Package {
         common: Link {
             c_sources: [
                 "gpu.c", "code.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
-                "targets.c", "textures.c"
+                "targets.c", "textures.c", "uploads.c"
             ]
             libs: ["SDL3"]
         }

@@ -314,7 +314,7 @@ Patches apply in call order to later frames. Frames already submitted keep the
 old vertices. A patch copies only its own bytes and does not wait for the GPU.
 Its staging storage is created by the first patch, reused, and grown for larger
 ones. Each call submits one GPU copy, so combine neighboring triangles into one
-patch. Use `upload` to change the length or most of the list.
+patch, or [send them all with the frame](#copy-less). Use `upload` to change the length or most of the list.
 
 Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same float4 uniforms at binding 0, set 1 for vertex and
@@ -675,6 +675,9 @@ frame that needs them.
 | `SCENE_DEPTH` | Depth from 0 near to 1 far | `after: 1`, and [a source](#read-the-depth-of-a-multisampled-scene) with 2 or 4 samples |
 | `SHADOW_ATLAS` | The six shadow faces of this frame | `shadow_size` |
 
+The scene inputs have `gpu.scene_size` pixels, fewer than the target when `Target.scale` is below 1,
+and passes see them before any upscaling. Use `textureSize` in the shader.
+
 **Outputs.** Up to eight textures with `written: 1`, 2D or 3D, each at one mip level. They start
 as zeros. A pass cannot read a texture that it writes, so use two. Without `post`, only later
 frames can show what a pass with `after: 1` wrote.
@@ -750,6 +753,7 @@ distance.
 - The layer covers the whole main pass. A span with `premultiplied: 1` in front of a flame ends
   up behind it. Draw both the same way.
 - `gl_FragCoord` counts half-size pixels in the layer, and only output 0 is kept.
+- With `Target.scale` below 1 the layer has half of the scaled sides.
 - The layer takes 12 bytes per half-size pixel, 11 MB at 2560 x 1440.
 
 `./host/effects-check` compares both sizes around edges and poles at every offset, with depth on
@@ -1114,6 +1118,8 @@ the same pixels as before.
 | --- | --- | --- |
 | `scene_format`, `second_format`, `samples` | Bytes per pixel in the main pass | Every GPU |
 | `prepass` | Shading of hidden surfaces | Desktop GPUs with costly shaders. Measure first |
+| `scale`, `upscale` | Scene pixels, at some loss of detail | Every GPU, for costly shaders |
+| `fewer_copies` | One submission per patch and a full copy of the frame to the window | Every GPU |
 | `shadow_format`, `keep_faces` | Three quarters of the shadow memory, redrawn faces | Every GPU |
 
 `./host/lean-check` reads back pixels for each option. `./host/check` runs it too.
@@ -1165,7 +1171,8 @@ defaults and 8 with the small formats.
 
 - `TARGET_RG11B10F` keeps values above 1 up to about 65,000, but no alpha and nothing below 0.
   It holds about 64 steps per doubling of brightness in red and green and 32 in blue. Dither in
-  post if a dark gradient shows bands.
+  post if a dark gradient shows bands. Some desktop GPUs round down when they store it, which
+  darkens a picture by about half a percent.
 - `second_format` can be `TARGET_RGBA8` for four values from 0 to 1, or `TARGET_RG16F` for two
   floats such as motion. `TARGET_RG16F` reads blue 0 and alpha 1.
 - No shader changes. Post reads both outputs at the same bindings.
@@ -1231,7 +1238,8 @@ buffer itself, two bytes per texel, and no shadow fragment shader runs.
 | --- | --- | --- |
 | 2 | `sampler2D`, the number from `shadow.frag` | `sampler2D`, stored depth |
 | 3 | Third texture array, if any | The same |
-| 11, `SHADOW_COMPARE` | [Extra texture 7](#read-more-textures), if any | `sampler2DShadow` on the same atlas |
+| 4 to 10 | [Extra textures 0 to 6](#read-more-textures), if any | The same |
+| 11, `SHADOW_COMPARE` | Extra texture 7, if any | `sampler2DShadow` on the same atlas |
 
 On Metal these are the same texture and sampler indices.
 
@@ -1250,6 +1258,63 @@ assert gpu.Gpu.keep_faces(63 & ~((1 << 1) | (1 << 4)))
 - `keep_faces(63)` skips the shadow pass. Any other nonzero mask makes a tile GPU read the whole
   atlas and write it back, 12 MB each at 1024. That still saves the vertex work.
 - `upload`, `meshes` and `instances` replace the casters and set the mask to 0.
+
+### Draw the scene smaller and upscale it
+
+`scale: 0.67` draws the scene, its depth and both outputs with 0.67 of the width and height,
+45% of the pixels. Post, overlay, capture and window keep the full size.
+
+```blood
+let target = gpu.Target {
+    width: 2560, height: 1440, r: 0.0, g: 0.0, b: 0.0, post: 1, samples: 4,
+    scale: 0.67, upscale: gpu.UPSCALE_SHARP,
+}
+let scene = gpu.scene_size(target) // 1715 x 965
+```
+
+| | `UPSCALE_NONE` | `UPSCALE_SHARP` |
+| --- | --- | --- |
+| Post binding 0 | The scene at its own size | The scene at full size, enlarged along its edges and sharpened |
+| Post binding 1 | The second output at scene size | The same |
+| Prefilter | Reads scene size, writes half of it | The same |
+| Extra shaders | None | `sh "$src/shaders.sh" "$src" target upscale` |
+
+- **Post.** Binding numbers stay. Read binding 1 with normalized coordinates, such as
+  `gl_FragCoord.xy / full_size`, not with `texelFetch`. With `UPSCALE_NONE` the same holds for
+  binding 0, which has nearest sampling and shows square pixels until your shader blends them.
+- **Surface shaders.** `gl_FragCoord` counts scene pixels. Divide it by `gpu.scene_size`.
+- **Edges.** Keep 2 or 4 samples. The upscaler sharpens jagged edges as well.
+- **Film grain, dithering and text** belong after upscaling, in post or the overlay.
+- `sharpness` runs from 0 to 1. High values can leave a thin halo beside hard edges.
+- The filter works best when the exposed picture lies around 1. It handles values up to 60,000.
+- **Mip levels.** The surface arrays use the mip levels of the full size. SDL ignores this on
+  Metal. Add `log2(scale)` as the bias argument of `texture` in your shader there.
+
+The two passes are EASU and RCAS from
+[FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR), v1.20210629, by
+Advanced Micro Devices, Inc., under the MIT license. [The adapted code](gpu/fsr1.glsl) carries the
+license text.
+
+**Room for an upscaler over time.** `upscale` 2 is refused today and stays free for one that also
+reads earlier frames. It needs three things that have a place already: the second output for
+motion (`TARGET_RG16F`), a sub-pixel shift per frame, which is a value in `Gpu.params` that the
+surface vertex shaders add to `gl_Position.xy`, and a history image at the target size next to
+the two images that `UPSCALE_SHARP` uses. The host has no history image yet.
+
+### Copy less
+
+`fewer_copies: 1` changes when data moves, not what you see.
+
+- **One copy pass per frame.** `patch` and `overlay` keep your data on the CPU until the next
+  `frame`, which sends it together with instances and joints. Without the option each of those
+  calls is a GPU submission of its own. Patches still apply in call order, a failed frame keeps
+  them for the next one, and `upload` still replaces the list at once and drops them.
+- **No copy to the window.** With `post`, a frame that nobody captures draws post and overlay into
+  the window's image directly. This needs a window of exactly `width` x `height` pixels, for
+  example fullscreen at the display's size. Other sizes, captures and sessions without `post`
+  copy the finished frame as before.
+- `patch` and `overlay` still check their input at once. Only a device error can surface later,
+  in `frame`.
 
 ## Draw a 2D overlay
 
