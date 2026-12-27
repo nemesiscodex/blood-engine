@@ -3,12 +3,25 @@
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
+typedef struct { float x, y, u, v, r, g, b, a; } OverlayVertex;
 typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post, shadow_size; } Target;
 typedef struct { Uint32 width, height; } ImageSize;
 // Matches both Span and Caster in gpu.blood. Flags hold cull_back or the cube face bits.
 typedef struct { Uint32 first, count, flags; } Span;
 typedef struct { Span *items; size_t count, capacity; } SpanList;
 enum { SURFACE_FLOATS = 16, SHADOW_COLUMNS = 3, SHADOW_ROWS = 2, SHADOW_FACES = 6 };
+
+typedef struct {
+    SDL_GPUBuffer *vertices;
+    SDL_GPUTransferBuffer *upload;
+    Uint32 capacity, count;
+} VertexBuffer;
+
+typedef struct {
+    SDL_GPUTextureSamplerBinding atlas;
+    SDL_GPUGraphicsPipeline *pipeline;
+    VertexBuffer mesh;
+} Overlay;
 
 // One session on the main thread. No borrowed Blood storage survives a call.
 static struct {
@@ -17,12 +30,12 @@ static struct {
     bool claimed;
     Target target;
     SDL_GPUTexture *color, *msaa[2], *depth;
-    SDL_GPUBuffer *vertices;
-    Uint32 capacity, count;
+    VertexBuffer mesh;
+    Overlay overlay;
     Uint32 keys, pressed;
     float dx, dy;
     SDL_GPUGraphicsPipeline *pipeline[2], *culled[2];
-    SDL_GPUTransferBuffer *upload, *download, *patch;
+    SDL_GPUTransferBuffer *download, *patch;
     Uint32 patch_bytes;
     bool surface, use_spans;
     SpanList spans, casters;
@@ -37,6 +50,18 @@ static struct {
     float params[32];
 } gpu;
 
+static void release_vertices(VertexBuffer *buffer) {
+    if (buffer->upload) SDL_ReleaseGPUTransferBuffer(gpu.device, buffer->upload);
+    if (buffer->vertices) SDL_ReleaseGPUBuffer(gpu.device, buffer->vertices);
+}
+
+static void release_overlay(Overlay *overlay) {
+    release_vertices(&overlay->mesh);
+    if (overlay->atlas.texture) SDL_ReleaseGPUTexture(gpu.device, overlay->atlas.texture);
+    if (overlay->atlas.sampler) SDL_ReleaseGPUSampler(gpu.device, overlay->atlas.sampler);
+    if (overlay->pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu.device, overlay->pipeline);
+}
+
 void gpu_close(void) {
     if (!gpu.device) return;
     SDL_GPUDevice *dev = gpu.device;
@@ -44,10 +69,10 @@ void gpu_close(void) {
         SDL_SetWindowRelativeMouseMode(gpu.window, false);
     if (gpu.claimed) SDL_ReleaseWindowFromGPUDevice(dev, gpu.window);
     if (gpu.window) SDL_DestroyWindow(gpu.window);
-    if (gpu.upload) SDL_ReleaseGPUTransferBuffer(dev, gpu.upload);
+    release_overlay(&gpu.overlay);
+    release_vertices(&gpu.mesh);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
-    if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
     SDL_free(gpu.spans.items);
     SDL_free(gpu.casters.items);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
@@ -189,6 +214,44 @@ static bool post_pipeline(void) {
     return gpu.post != NULL;
 }
 
+static SDL_GPUGraphicsPipeline *overlay_pipeline(void) {
+    SDL_GPUShader *vs = shader("overlay", SDL_GPU_SHADERSTAGE_VERTEX, 1, 0);
+    if (!vs) return NULL;
+    SDL_GPUShader *fs = shader("overlay", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 1);
+    SDL_GPUGraphicsPipeline *pipeline = NULL;
+    if (fs) {
+        SDL_GPUVertexAttribute attributes[] = {
+            { .location = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 },
+            { .location = 1, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = offsetof(OverlayVertex, r) },
+        };
+        SDL_GPUColorTargetDescription output = {
+            .format = COLOR,
+            .blend_state = {
+                .enable_blend = true,
+                .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+                .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                .color_blend_op = SDL_GPU_BLENDOP_ADD,
+                .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
+                .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                .alpha_blend_op = SDL_GPU_BLENDOP_ADD,
+            },
+        };
+        pipeline = SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
+            .vertex_shader = vs, .fragment_shader = fs,
+            .vertex_input_state = {
+                .vertex_buffer_descriptions = &(SDL_GPUVertexBufferDescription){ .pitch = sizeof(OverlayVertex) },
+                .num_vertex_buffers = 1, .vertex_attributes = attributes, .num_vertex_attributes = SDL_arraysize(attributes),
+            },
+            .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            .rasterizer_state = { .cull_mode = SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true },
+            .target_info = { .color_target_descriptions = &output, .num_color_targets = 1 },
+        });
+        SDL_ReleaseGPUShader(gpu.device, fs);
+    }
+    SDL_ReleaseGPUShader(gpu.device, vs);
+    return pipeline;
+}
+
 static bool shadow_pipeline(void) {
     SDL_GPUShader *vs = shader("shadow", SDL_GPU_SHADERSTAGE_VERTEX, 1, 0);
     if (!vs) return false;
@@ -246,9 +309,23 @@ static Uint32 vertex_size(bool surface) {
     return surface ? SURFACE_FLOATS * sizeof(float) : sizeof(Vertex);
 }
 
+static bool reserve_vertices(VertexBuffer *buffer, Uint32 capacity, Uint32 stride) {
+    buffer->capacity = capacity;
+    Uint32 bytes = capacity * stride;
+    buffer->vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
+        .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
+    });
+    if (!buffer->vertices) return false;
+    buffer->upload = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes,
+    });
+    return buffer->upload != NULL;
+}
+
 // Copy bytes into the vertex buffer. Earlier submissions can still read the staging
 // buffer, so always cycle it. Cycling the vertex buffer discards its contents.
-static bool copy_vertices(SDL_GPUTransferBuffer *staging, const void *data, Uint32 offset, Uint32 bytes, bool cycle) {
+static bool copy_vertices(VertexBuffer *buffer, SDL_GPUTransferBuffer *staging,
+                          const void *data, Uint32 offset, Uint32 bytes, bool cycle) {
     void *p = SDL_MapGPUTransferBuffer(gpu.device, staging, true);
     if (!p) return error("map upload");
     SDL_memcpy(p, data, bytes);
@@ -257,21 +334,28 @@ static bool copy_vertices(SDL_GPUTransferBuffer *staging, const void *data, Uint
     if (!cmd) return error("upload command buffer");
     SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
     SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = staging },
-        &(SDL_GPUBufferRegion){ .buffer = gpu.vertices, .offset = offset, .size = bytes }, cycle);
+        &(SDL_GPUBufferRegion){ .buffer = buffer->vertices, .offset = offset, .size = bytes }, cycle);
     SDL_EndGPUCopyPass(pass);
     if (!SDL_SubmitGPUCommandBuffer(cmd)) {
-        if (cycle) gpu.count = 0;
+        if (cycle) buffer->count = 0;
         return error("upload");
     }
     return true;
 }
 
-static bool upload(const void *vertices, size_t count, bool surface) {
-    if (!gpu.device || gpu.surface != surface || !vertices || !count || count % 3 || count > gpu.capacity)
-        return SDL_SetError("invalid GPU session or vertex list");
+static bool replace_vertices(VertexBuffer *buffer, const void *vertices, size_t count, Uint32 stride) {
+    if ((count && !vertices) || count % 3 || count > buffer->capacity)
+        return SDL_SetError("invalid GPU vertex list");
     // Cycle and draw only the freshly written prefix of the new backing storage.
-    if (!copy_vertices(gpu.upload, vertices, 0, (Uint32)count * vertex_size(surface), true)) return false;
-    gpu.count = (Uint32)count;
+    if (count && !copy_vertices(buffer, buffer->upload, vertices, 0, (Uint32)count * stride, true)) return false;
+    buffer->count = (Uint32)count;
+    return true;
+}
+
+static bool upload(const void *vertices, size_t count, bool surface) {
+    if (!gpu.device || gpu.surface != surface || !count)
+        return SDL_SetError("invalid GPU session or vertex list");
+    if (!replace_vertices(&gpu.mesh, vertices, count, vertex_size(surface))) return false;
     gpu.use_spans = false;
     gpu.casters.count = 0;
     return true;
@@ -288,13 +372,13 @@ bool gpu_upload(const float *data, size_t count) {
 
 bool gpu_patch(Uint32 first, const float *data, size_t count) {
     if (!gpu.surface || !data || !count || count % (3 * SURFACE_FLOATS) || first % 3 ||
-        first > gpu.count || count / SURFACE_FLOATS > gpu.count - first)
+        first > gpu.mesh.count || count / SURFACE_FLOATS > gpu.mesh.count - first)
         return SDL_SetError("invalid surface session or vertex patch");
     Uint32 stride = vertex_size(true);
     Uint32 bytes = (Uint32)(count / SURFACE_FLOATS) * stride;
     if (bytes > gpu.patch_bytes) {
         // Keep this apart from upload, which would cycle storage for the whole capacity.
-        Uint32 size = (Uint32)SDL_min((Uint64)gpu.patch_bytes * 2, (Uint64)gpu.capacity * stride);
+        Uint32 size = (Uint32)SDL_min((Uint64)gpu.patch_bytes * 2, (Uint64)gpu.mesh.capacity * stride);
         size = SDL_max(size, bytes);
         SDL_GPUTransferBuffer *patch = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = size,
@@ -307,26 +391,26 @@ bool gpu_patch(Uint32 first, const float *data, size_t count) {
     }
     // Overwrite in place to keep the other vertices. SDL orders the GPU copy after the
     // vertex reads of earlier frames and before those of later ones.
-    return copy_vertices(gpu.patch, data, first * stride, bytes, false);
+    return copy_vertices(&gpu.mesh, gpu.patch, data, first * stride, bytes, false);
 }
 
 // Copy ascending, nonoverlapping spans of whole uploaded triangles with flags in
 // [min_flags, max_flags]. Failure preserves the list.
 static bool copy_spans(SpanList *list, const char *name, const Span *spans, size_t count,
                        Uint32 min_flags, Uint32 max_flags) {
-    if (!gpu.surface || !gpu.count || (count && !spans) || count > gpu.count / 3)
+    if (!gpu.surface || !gpu.mesh.count || (count && !spans) || count > gpu.mesh.count / 3)
         return SDL_SetError("invalid surface session or %s count", name);
     Uint32 end = 0;
     for (size_t i = 0; i < count; ++i) {
         Span s = spans[i];
         if (s.flags < min_flags || s.flags > max_flags || s.first < end || s.first % 3 || !s.count || s.count % 3 ||
-            s.first > gpu.count || s.count > gpu.count - s.first)
+            s.first > gpu.mesh.count || s.count > gpu.mesh.count - s.first)
             return SDL_SetError("invalid surface %s at index %zu", name, i);
         end = s.first + s.count;
     }
     if (count > list->capacity) {
         // At most one span per triangle in a u32-sized vertex buffer.
-        size_t capacity = SDL_min(count * 2, gpu.capacity / 3);
+        size_t capacity = SDL_min(count * 2, gpu.mesh.capacity / 3);
         Span *items = SDL_realloc(list->items, capacity * sizeof(Span));
         if (!items) return SDL_OutOfMemory();
         list->items = items;
@@ -398,7 +482,6 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     }
     gpu.target = *target;
     gpu.surface = surface;
-    gpu.capacity = (Uint32)capacity;
     SDL_GPUTextureFormat output = target->post ? SCENE : COLOR;
     if (samples == SDL_GPU_SAMPLECOUNT_4 &&
         (!SDL_GPUTextureSupportsSampleCount(gpu.device, output, samples) ||
@@ -446,15 +529,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.depth || !pipelines(stride, samples, cull)) goto fail;
-    Uint32 bytes = (Uint32)capacity * stride;
-    gpu.vertices = SDL_CreateGPUBuffer(gpu.device, &(SDL_GPUBufferCreateInfo){
-        .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = bytes,
-    });
-    if (!gpu.vertices) goto fail;
-    gpu.upload = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
-        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes,
-    });
-    if (!gpu.upload) goto fail;
+    if (!reserve_vertices(&gpu.mesh, (Uint32)capacity, stride)) goto fail;
     return true;
 fail:
     error("open");
@@ -481,6 +556,29 @@ static bool array_info(const ImageSize *size, size_t bytes, SDL_GPUTextureCreate
     return true;
 }
 
+static bool upload_texture(SDL_GPUTextureSamplerBinding *binding, const SDL_GPUTextureCreateInfo *info,
+                           SDL_GPUTransferBuffer *staging, const Uint8 *rgba) {
+    binding->texture = SDL_CreateGPUTexture(gpu.device, info);
+    if (!binding->texture) return false;
+    void *pixels = SDL_MapGPUTransferBuffer(gpu.device, staging, true);
+    if (!pixels) return false;
+    Uint32 layer_bytes = info->width * info->height * 4;
+    SDL_memcpy(pixels, rgba, layer_bytes * info->layer_count_or_depth);
+    SDL_UnmapGPUTransferBuffer(gpu.device, staging);
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    if (!cmd) return false;
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+    // Array layers are separate slices, each with depth one. Keep prior layers intact.
+    for (Uint32 layer = 0; layer < info->layer_count_or_depth; ++layer)
+        SDL_UploadToGPUTexture(copy,
+            &(SDL_GPUTextureTransferInfo){ .transfer_buffer = staging, .offset = layer * layer_bytes },
+            &(SDL_GPUTextureRegion){ .texture = binding->texture, .layer = layer, .w = info->width, .h = info->height, .d = 1 },
+            false);
+    SDL_EndGPUCopyPass(copy);
+    if (info->num_levels > 1) SDL_GenerateMipmapsForGPUTexture(cmd, binding->texture);
+    return SDL_SubmitGPUCommandBuffer(cmd);
+}
+
 static bool surface(Uint64 capacity, const Target *target, bool window, SDL_GPUCullMode cull,
                     const ImageSize *first_size, const Uint8 *first, size_t first_len,
                     const ImageSize *second_size, const Uint8 *second, size_t second_len) {
@@ -504,29 +602,8 @@ static bool surface(Uint64 capacity, const Target *target, bool window, SDL_GPUC
         .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)SDL_max(first_len, second_len),
     });
     if (!staging) goto fail;
-    for (int i = 0; i < 2; ++i) {
-        const SDL_GPUTextureCreateInfo *info = &arrays[i];
-        SDL_GPUTexture *texture = SDL_CreateGPUTexture(gpu.device, info);
-        if (!texture) goto fail;
-        gpu.images[i].texture = texture;
-        void *pixels = SDL_MapGPUTransferBuffer(gpu.device, staging, true);
-        if (!pixels) goto fail;
-        Uint32 layer_bytes = info->width * info->height * 4;
-        SDL_memcpy(pixels, i ? second : first, layer_bytes * info->layer_count_or_depth);
-        SDL_UnmapGPUTransferBuffer(gpu.device, staging);
-        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
-        if (!cmd) goto fail;
-        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
-        // Array layers are separate slices, each with depth one. Keep prior layers intact.
-        for (Uint32 layer = 0; layer < info->layer_count_or_depth; ++layer)
-            SDL_UploadToGPUTexture(copy,
-                &(SDL_GPUTextureTransferInfo){ .transfer_buffer = staging, .offset = layer * layer_bytes },
-                &(SDL_GPUTextureRegion){ .texture = texture, .layer = layer, .w = info->width, .h = info->height, .d = 1 },
-                false);
-        SDL_EndGPUCopyPass(copy);
-        if (info->num_levels > 1) SDL_GenerateMipmapsForGPUTexture(cmd, texture);
-        if (!SDL_SubmitGPUCommandBuffer(cmd)) goto fail;
-    }
+    if (!upload_texture(&gpu.images[0], &arrays[0], staging, first) ||
+        !upload_texture(&gpu.images[1], &arrays[1], staging, second)) goto fail;
     SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
     return true;
 fail:
@@ -548,6 +625,47 @@ bool gpu_surface_no_cull(Uint64 capacity, const Target *target, bool window,
                          const ImageSize *second_size, const Uint8 *second, size_t second_len) {
     return surface(capacity, target, window, SDL_GPU_CULLMODE_NONE,
                    first_size, first, first_len, second_size, second, second_len);
+}
+
+bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capacity) {
+    if (!gpu.surface || gpu.overlay.pipeline || capacity < 3 || capacity > UINT32_MAX / sizeof(OverlayVertex))
+        return SDL_SetError("invalid overlay session or capacity");
+    if (!size || !size->width || !size->height || size->width > 4096 || size->height > 4096 ||
+        !rgba || len != size->width * size->height * 4)
+        return SDL_SetError("invalid overlay atlas dimensions or RGBA byte count");
+
+    Overlay overlay = { 0 };
+    SDL_GPUTransferBuffer *staging = NULL;
+    overlay.pipeline = overlay_pipeline();
+    if (!overlay.pipeline || !reserve_vertices(&overlay.mesh, (Uint32)capacity, sizeof(OverlayVertex))) goto fail;
+    overlay.atlas.sampler = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
+        .min_filter = SDL_GPU_FILTER_LINEAR, .mag_filter = SDL_GPU_FILTER_LINEAR,
+        .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+    });
+    if (!overlay.atlas.sampler) goto fail;
+    staging = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)len,
+    });
+    if (!staging) goto fail;
+    SDL_GPUTextureCreateInfo texture = {
+        .type = SDL_GPU_TEXTURETYPE_2D, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        .width = size->width, .height = size->height, .layer_count_or_depth = 1, .num_levels = 1,
+    };
+    if (!upload_texture(&overlay.atlas, &texture, staging, rgba)) goto fail;
+    SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    gpu.overlay = overlay;
+    return true;
+fail:
+    error("atlas");
+    if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    release_overlay(&overlay);
+    return false;
+}
+
+bool gpu_overlay(const OverlayVertex *vertices, size_t count) {
+    if (!gpu.overlay.pipeline) return SDL_SetError("overlay requires an atlas");
+    return replace_vertices(&gpu.overlay.mesh, vertices, count, sizeof(OverlayVertex));
 }
 
 bool gpu_open(const Vertex *vertices, size_t count, const Target *target, bool window) {
@@ -661,7 +779,7 @@ static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
     });
     if (gpu.casters.count) {
         SDL_BindGPUGraphicsPipeline(pass, gpu.shadow_pipeline);
-        SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
+        SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.mesh.vertices }, 1);
         struct { float state[32], face[4]; } uniforms = { 0 };
         SDL_memcpy(uniforms.state, gpu.params, sizeof(gpu.params));
         int size = (int)gpu.target.shadow_size;
@@ -685,7 +803,7 @@ static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     Target t = gpu.target;
     bool capture = len != 0;
-    if (!gpu.count || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
+    if (!gpu.mesh.count || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
         return SDL_SetError("invalid GPU session or RGB buffer size");
     if (capture && !ensure_download()) return error("download buffer");
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
@@ -721,7 +839,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, outputs, t.post + 1, &z);
     SDL_GPUGraphicsPipeline *bound = gpu.pipeline[depth];
     SDL_BindGPUGraphicsPipeline(pass, bound);
-    SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
+    SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.mesh.vertices }, 1);
     if (gpu.surface) {
         SDL_BindGPUFragmentSamplers(pass, 0, gpu.images, 2);
         if (gpu.shadow)
@@ -742,7 +860,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
             SDL_DrawGPUPrimitives(pass, s.count, 1, s.first, 0);
         }
     } else {
-        SDL_DrawGPUPrimitives(pass, gpu.count, 1, 0, 0);
+        SDL_DrawGPUPrimitives(pass, gpu.mesh.count, 1, 0, 0);
     }
     SDL_EndGPURenderPass(pass);
     if (gpu.post) {
@@ -755,6 +873,18 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         SDL_BindGPUFragmentSamplers(pass, 0, gpu.scene, 2);
         SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
         SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+    }
+    if (gpu.overlay.mesh.count) {
+        pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
+            .texture = gpu.color, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE,
+        }, 1, NULL);
+        SDL_BindGPUGraphicsPipeline(pass, gpu.overlay.pipeline);
+        SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.overlay.mesh.vertices }, 1);
+        SDL_BindGPUFragmentSamplers(pass, 0, &gpu.overlay.atlas, 1);
+        float size[4] = { (float)t.width, (float)t.height };
+        SDL_PushGPUVertexUniformData(cmd, 0, size, sizeof(size));
+        SDL_DrawGPUPrimitives(pass, gpu.overlay.mesh.count, 1, 0, 0);
         SDL_EndGPURenderPass(pass);
     }
     if (swap) {

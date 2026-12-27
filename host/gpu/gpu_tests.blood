@@ -26,6 +26,8 @@ test "a closed session rejects updates and frames and has no input" {
         assert !Gpu.update([p, p, p])
         assert !Gpu.upload(Vec.filled<f32>(48, 0.0))
         assert !Gpu.patch(0, Vec.filled<f32>(48, 0.0))
+        assert !Gpu.atlas(ImageSize { width: 1, height: 1 }, [255, 255, 255, 255], 3)
+        assert !Gpu.overlay([])
         assert !Gpu.casters([])
         assert !Gpu.casters([Caster { first: 0, count: 3 }])
         assert !Gpu.spans([])

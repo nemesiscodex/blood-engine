@@ -249,6 +249,7 @@ pub fn main() {
             return
         }
         if args.len() == 1 && args[0] == "--post" {
+            overlay_pixels(4, 1)
             for noCull in [false, true] {
                 post_rows(1, noCull)
                 post_rows(4, noCull)
@@ -256,6 +257,8 @@ pub fn main() {
             return
         }
         assert args.is_empty()
+        overlay_pixels(1, 0)
+        overlay_pixels(4, 0)
         reject_disabled_shadows()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1
@@ -277,6 +280,8 @@ pub fn main() {
         pixel(255, 0)
         gpu.Gpu.close()
         assert gpu.Gpu.open(triangles, target, false)
+        assert !gpu.Gpu.atlas(gpu.ImageSize { width: 1, height: 1 }, [255,255,255,255], 3)
+        assert !gpu.Gpu.overlay([])
         assert !gpu.Gpu.patch(0, Vec.filled<f32>(48, 0.0))
         assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }])
         assert !gpu.Gpu.relative(true) && !gpu.Gpu.relative(false)

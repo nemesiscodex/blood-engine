@@ -267,6 +267,29 @@ Compile the post shaders beside the executable with the same suffixes and
 entry points as the surface shaders. Run `./host/check` from the repository
 root to build and run the [three-row pixel test](probe/post.blood).
 
+## Draw a 2D overlay
+
+For an open surface, compile the overlay shaders beside the executable. From
+the host directory run `sh gpu/shaders.sh gpu target overlay`. For a Git
+dependency use the same GPU source path as for the solid shaders. Linux uses
+glslc and macOS also uses spirv-cross. Apps that omit the overlay need no
+extra shaders, texture or vertex buffer.
+
+Call `gpu.Gpu.atlas(size, rgba, capacity)` once per session. Supply one
+top-down RGBA8 image with each side between 1 and 4096 pixels. Reserve six
+vertices per rectangle. The device copies the image and samples it with
+linear filtering and clamped edges. Leave a gutter between sprites.
+
+Pass a list of `gpu.OverlayVertex` triangles to `gpu.Gpu.overlay` before
+`frame`. Both positions in target pixels and normalized UVs start at the top
+left. The vertex tint defaults to white. Use straight alpha for both tint
+and image. Triangles draw in submission order over the finished frame, after
+multisample resolve and any post-processing. Readback and display see the
+same result. The list persists until replaced. Pass `[]` to clear it.
+
+The [overlay probe](probe/overlay.blood) draws two overlapping shapes and
+checks the resulting RGB bytes with and without post-processing.
+
 ## Play short sounds
 
 For sound alone, point a dependency named `audio` at `host/audio` with

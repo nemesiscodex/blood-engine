@@ -13,11 +13,12 @@ probe_shader() {
     fi
 }
 blood build probe.main --release -o target/probe
+sh gpu/shaders.sh gpu target overlay
 probe_shader surface.vert target/surface.vert
 probe_shader surface.frag target/surface.frag
 target/probe
 # Keep the two-output surface fragment beside a separate executable.
-mkdir -p target/post
+sh gpu/shaders.sh gpu target/post overlay
 cp target/probe target/post/probe
 probe_shader surface.vert target/post/surface.vert
 probe_shader hdr.frag target/post/surface.frag

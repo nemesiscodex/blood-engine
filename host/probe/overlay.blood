@@ -1,0 +1,71 @@
+namespace probe
+
+priv fn overlay_pixels(samples: u32, post: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 4, height: 3, r: 0.0, g: 0.0, b: 0.0, samples, post }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    defer gpu.Gpu.close()
+
+    // A red triangle at the near plane covers every sample. Post divides red by four.
+    let tri: [f32; 48] = [
+        -1.0, -1.0, 0.0, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+         3.0, -1.0, 0.0, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+        -1.0,  3.0, 0.0, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+    ]
+    assert gpu.Gpu.upload(tri)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = if post == 1 { 4.0 } else { 1.0 }
+    assert gpu.Gpu.params(params)
+    let base = Vec.filled<u8>(36, 0)
+    assert gpu.Gpu.frame(true, mut base.items.slice_mut(0, 36))
+
+    let atlas = gpu.ImageSize { width: 2, height: 2 }
+    let rgba: [u8; 16] = [0,200,0,255, 0,0,200,255, 0,0,255,128, 200,0,200,255]
+    let long = Vec.filled<u8>(4097 * 4, 0)
+    assert !gpu.Gpu.overlay([])
+    assert !gpu.Gpu.atlas(gpu.ImageSize { width: 0, height: 1 }, [], 9)
+    assert !gpu.Gpu.atlas(gpu.ImageSize { width: 4097, height: 1 }, long, 9)
+    assert !gpu.Gpu.atlas(gpu.ImageSize { width: 1, height: 4097 }, long, 9)
+    assert !gpu.Gpu.atlas(atlas, rgba[..15], 9)
+    assert !gpu.Gpu.atlas(atlas, long[..17], 9)
+    assert !gpu.Gpu.atlas(atlas, rgba, 2)
+    assert !gpu.Gpu.atlas(atlas, rgba, std.u64.MAX)
+    assert gpu.Gpu.atlas(atlas, rgba, 9)
+    rgba[1] = 0
+
+    // Opposite windings cover the top left 2x2. The last triangle covers just the
+    // first pixel center and samples halfway between the top texels above the edge.
+    let tl = gpu.OverlayVertex { x: 0.0, y: 0.0, u: 0.0, v: 0.0, g: 0.5 }
+    let tr = gpu.OverlayVertex { x: 2.0, y: 0.0, u: 1.0, v: 0.0, g: 0.5 }
+    let bl = gpu.OverlayVertex { x: 0.0, y: 2.0, u: 0.0, v: 1.0, g: 0.5 }
+    let br = gpu.OverlayVertex { x: 2.0, y: 2.0, u: 1.0, v: 1.0, g: 0.5 }
+    let vertices = [
+        tl, tr, br, tl, bl, br,
+        gpu.OverlayVertex { x: 0.0, y: 0.0, u: 0.5, v: -0.25, a: 0.5 },
+        gpu.OverlayVertex { x: 1.25, y: 0.0, u: 0.5, v: -0.25, a: 0.5 },
+        gpu.OverlayVertex { x: 0.0, y: 1.25, u: 0.5, v: -0.25, a: 0.5 },
+    ]
+    let rgb = Vec.filled<u8>(36, 0)
+    let expected: [u8; 36] = [
+          0,100,50,     0,0,200,   255,0,0,   255,0,0,
+        127,0,128,    200,0,200,   255,0,0,   255,0,0,
+        255,0,0,      255,0,0,     255,0,0,   255,0,0,
+    ]
+    assert gpu.Gpu.overlay(vertices)
+    vertices[7] = tl
+    assert !gpu.Gpu.atlas(atlas, rgba, 9)
+    assert !gpu.Gpu.overlay(vertices[..8])
+    assert !gpu.Gpu.overlay(Vec.filled<gpu.OverlayVertex>(12, tl))
+    for depth in [false, true] {
+        assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 36))
+        assert std.bytes.eq(rgb, expected)
+    }
+    assert gpu.Gpu.overlay(vertices[..6])
+    expected[2] = 0
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, expected)
+    assert gpu.Gpu.overlay([])
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, base)
+}

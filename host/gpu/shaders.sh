@@ -1,12 +1,21 @@
 #!/bin/sh
 set -eu
-if [ "$#" -ne 2 ]; then
-    echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR" >&2
+if [ "$#" -ne 2 ] && { [ "$#" -ne 3 ] || [ "$3" != overlay ]; }; then
+    echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR [overlay]" >&2
     exit 2
 fi
 src=$1
 out=$2
 mkdir -p "$out"
+if [ "$#" -eq 3 ]; then
+    for stage in overlay.vert overlay.frag; do
+        glslc "$src/$stage" -o "$out/$stage.spv"
+        if [ "$(uname -s)" = Darwin ]; then
+            spirv-cross "$out/$stage.spv" --msl --msl-decoration-binding --output "$out/$stage.metal"
+        fi
+    done
+    exit 0
+fi
 case "$(uname -s)" in
     Darwin) install -m 644 "$src/solid.metal" "$out/solid.metal" ;;
     Linux)
