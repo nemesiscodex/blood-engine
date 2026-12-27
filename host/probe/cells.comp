@@ -1,0 +1,15 @@
+#version 450
+// Fill a volume from its coordinates, both uniform blocks and a table.
+#define INPUTS 0
+#include "bindings.glsl"
+layout(local_size_x=4,local_size_y=4,local_size_z=2) in;
+layout(set=1,binding=OUTPUT(0),rgba16f) uniform writeonly image3D cells;
+layout(std430,set=0,binding=TABLE(1)) readonly buffer Words { uint words[]; };
+layout(set=2,binding=0) uniform Params { vec4 data[8]; };
+layout(set=2,binding=1) uniform Own { vec4 own[2]; };
+
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    vec4 cell = vec4(at.x + 4 * at.y, at.z + data[5].x, own[1].w, words[at.x]);
+    imageStore(cells, at, cell / 255.0);
+}

@@ -297,6 +297,27 @@ pub extern service Gpu {
     fn table(table: u32, first: u32, values: [f32]) -> bool = "gpu_table"
     /// The same for unsigned integers, such as offsets into another table.
     fn table_words(table: u32, first: u32, values: [u32]) -> bool = "gpu_table_words"
+    /// Add a compute pass that runs `name.comp` from beside the executable. The first pass is
+    /// number 0. Passes on the same side of the main one run in the order you add them, and each
+    /// sees everything that earlier ones wrote. Call textures and tables first.
+    ///
+    /// inputs lists up to 8 extra textures or SCENE constants, read with samplers. outputs lists
+    /// 1 to 8 textures with written: 1, which must not be inputs of the same pass. The shader names
+    /// them with INPUT(n), OUTPUT(n) and TABLE(n) from bindings.glsl. It also gets Gpu.params at
+    /// uniform slot 0 and its own values at slot 1.
+    ///
+    /// Compiles the shader at once. Except on Metal, compares its local size and binding numbers
+    /// with this call. SCENE_DEPTH makes every later frame keep the depth buffer.
+    /// Reject other sessions, a missing or unlike shader and invalid descriptions. error_text names
+    /// the pass and the reason. Rejection adds nothing.
+    fn pass(name: [u8], pass: Pass, inputs: [u32], outputs: [Output]) -> bool = "gpu_pass"
+    /// Copy exactly 4 * Pass.vec4s floats to the pass's own uniform block for later runs.
+    /// Initially zero. Rejection keeps the previous values.
+    fn pass_params(pass: u32, values: [f32]) -> bool = "gpu_pass_params"
+    /// Run a pass with every_frame: 0 once, with the next frame that succeeds. Asking twice before
+    /// that frame still runs it once. What it wrote stays until it runs again. Changes nothing for
+    /// a pass that runs with every frame. Reject an unknown pass.
+    fn run(pass: u32) -> bool = "gpu_run"
     /// Replace surface triangles and select all of them with the session's winding rule.
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.

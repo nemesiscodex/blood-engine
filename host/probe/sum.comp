@@ -1,0 +1,16 @@
+#version 450
+// Sum a volume from front to back, one group per column of cells.
+#define INPUTS 1
+#include "bindings.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=INPUT(0)) uniform sampler3D cells;
+layout(set=1,binding=OUTPUT(0),rgba16f) uniform writeonly image3D sums;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    vec4 sum = vec4(0);
+    for (int z = 0; z < textureSize(cells, 0).z; ++z) {
+        sum += texelFetch(cells, ivec3(at, z), 0);
+        imageStore(sums, ivec3(at, z), sum);
+    }
+}

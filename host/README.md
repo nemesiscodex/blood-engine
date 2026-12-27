@@ -625,6 +625,82 @@ session uploads it once and every fragment shader reads it.
 In std430 a `vec4` or `vec3` element takes four values, a `vec2` two, and a `float` or `uint`
 one. The host does not check indices in the shader.
 
+## Work effects out in compute passes
+
+Fog, sky and bloom change slowly across the screen or over time. A compute pass works them
+out once per cell and stores them in a texture. The surface shader then needs one lookup.
+
+```blood
+let cells = gpu.ExtraTexture {
+    size: gpu.ImageSize { width: 160, height: 90 }, layers: 64, shape: gpu.SHAPE_3D,
+    format: gpu.FORMAT_RGBA16F, wrap: gpu.WRAP_CLAMP, written: 1,
+}
+assert gpu.Gpu.textures([cells, cells])
+let fill = gpu.Pass { groups: [40, 23, 16], group_size: [4, 4, 4], vec4s: 2 }
+let sum = gpu.Pass { groups: [20, 12, 1], group_size: [8, 8, 1] }
+assert gpu.Gpu.pass("fog_fill", fill, [], [gpu.Output { texture: 0 }])
+assert gpu.Gpu.pass("fog_sum", sum, [0], [gpu.Output { texture: 1 }])
+assert gpu.Gpu.pass_params(0, fog_numbers) // 8 floats
+```
+
+This loads `fog_fill.comp` and `fog_sum.comp` from beside the executable. Call `textures`
+and `tables` first, then add the passes while loading.
+
+**Order.** A frame does this. Passes on the same side of the main pass run in the order you
+added them, and each sees what earlier ones wrote.
+
+```text
+shadow faces -> passes with after: 0 -> main pass -> passes with after: 1 -> prefilter -> post -> overlay
+```
+
+**When.** A pass runs with every frame by default. With `every_frame: 0` it runs only with the
+frame after `gpu.Gpu.run(pass)`. Its result stays, so data that changes slowly costs nothing in
+between. To switch an effect off now and then, add its passes that way and call `run` before each
+frame that needs them.
+
+**Inputs.** Up to eight, each an extra texture with its own filter, or one of these.
+
+| Input | Holds | Needs |
+| --- | --- | --- |
+| `SCENE_COLOR` | The main pass, before post and overlay | `after: 1` |
+| `SCENE_SECOND` | The second surface output | `after: 1`, `post: 1` |
+| `SCENE_DEPTH` | Depth from 0 near to 1 far | `after: 1`, `samples: 1` |
+| `SHADOW_ATLAS` | The six shadow faces of this frame | `shadow_size` |
+
+**Outputs.** Up to eight textures with `written: 1`, 2D or 3D, each at one mip level. They start
+as zeros. A pass cannot read a texture that it writes, so use two. Without `post`, only later
+frames can show what a pass with `after: 1` wrote.
+
+**Shader.** Say how many inputs the pass has before including the file.
+
+```glsl
+#version 450
+#define INPUTS 1
+#include "bindings.glsl"
+layout(local_size_x=8, local_size_y=8) in;                                  // Pass.group_size
+layout(set=0, binding=INPUT(0)) uniform sampler3D cells;
+layout(set=1, binding=OUTPUT(0), rgba16f) uniform writeonly image3D sums;
+layout(std430, set=0, binding=TABLE(0)) readonly buffer Lights { vec4 lights[]; }; // Pass.tables
+layout(set=2, binding=0) uniform Params { vec4 data[8]; };                  // Gpu.params
+layout(set=2, binding=1) uniform Own { vec4 own[2]; };                      // Gpu.pass_params
+```
+
+| In `NAME.comp` | GLSL and Vulkan | Metal |
+| --- | --- | --- |
+| `INPUT(n)` | `set=0, binding=n` | `texture(n)`, `sampler(n)` |
+| `OUTPUT(n)` | `set=1, binding=n` | `texture(INPUTS+n)` |
+| `TABLE(n)` | `set=0, binding=INPUTS+n` | `buffer(2+n)` |
+| `Gpu.params`, own values | `set=2`, bindings 0 and 1 | `buffer(0)`, `buffer(1)` |
+
+The image format in the shader must match the texture: `r8`, `rg8`, `rgba8`, `rgba16f` or
+`r11f_g11f_b10f`. Use `textureLod` or `texelFetch`, because compute shaders have no automatic mip
+level. On Vulkan `pass` compares the local size and the binding numbers with your call and names
+the first difference. Metal cannot be checked this way, so run the program on Linux too.
+
+```sh
+sh "$src/compile.sh" "$src" shaders/fog_fill.comp target/fog_fill.comp
+```
+
 ## Cast shadows from a point light
 
 Set `Target.shadow_size` to the side of one square face in pixels (1 through

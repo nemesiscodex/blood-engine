@@ -1,6 +1,6 @@
 #include "instances.h"
-#include "tables.h"
-#include "textures.h"
+#include "code.h"
+#include "passes.h"
 #include <stddef.h>
 #include <stdio.h>
 
@@ -64,6 +64,8 @@ static struct Session {
     Layers layers; // Unused after surface and surface_no_cull, which fill every layer themselves.
     Textures textures;
     Tables tables;
+    Passes passes;
+    bool depth_read; // depth can be sampled, and frames keep it after the main pass.
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
@@ -124,6 +126,7 @@ static void release_scene(void) {
     layers_close(&gpu.layers, dev);
     textures_close(&gpu.textures, dev);
     tables_close(&gpu.tables, dev);
+    passes_close(&gpu.passes, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     SDL_free(gpu.spans.items);
@@ -175,7 +178,7 @@ static void discard(void);
 // Load NAME.vert or NAME.frag from beside the executable. Solid Metal shaders share one file.
 static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 uniforms, Uint32 samplers,
                              Uint32 storage) {
-    bool metal = SDL_GetGPUShaderFormats(gpu.device) & SDL_GPU_SHADERFORMAT_MSL;
+    bool metal = uses_metal(gpu.device);
     bool vertex = stage == SDL_GPU_SHADERSTAGE_VERTEX;
     const char *kind = vertex ? ".vert" : ".frag", *entry = "main";
     if (metal && gpu.surface) entry = "main0";
@@ -183,19 +186,9 @@ static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 
         kind = "";
         entry = vertex ? "solid_vertex" : "solid_fragment";
     }
-    const char *base = SDL_GetBasePath();
-    char *path = NULL;
-    if (!base || SDL_asprintf(&path, "%s%s%s%s", base, name, kind, metal ? ".metal" : ".spv") < 0) return NULL;
     size_t size;
-    Uint8 *code = SDL_LoadFile(path, &size);
-    SDL_free(path);
+    Uint8 *code = shader_code(gpu.device, name, kind, &size);
     if (!code) return NULL;
-    // SPIR-V starts with a five-word header. Check size and magic before passing it to the driver.
-    if (!size || (!metal && (size < 20 || size % 4 || SDL_memcmp(code, "\x03\x02\x23\x07", 4)))) {
-        SDL_SetError("invalid shader: %s%s", name, kind);
-        SDL_free(code);
-        return NULL;
-    }
     SDL_GPUShader *result = SDL_CreateGPUShader(gpu.device, &(SDL_GPUShaderCreateInfo){
         .code = code, .code_size = size, .stage = stage,
         .format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
@@ -930,6 +923,55 @@ bool gpu_texture_layer(Uint32 texture, Uint32 layer, const Uint8 *data, size_t b
     return textures_fill(&gpu.textures, gpu.device, texture, layer, data, bytes);
 }
 
+// Swap the depth buffer for one that later passes can read.
+static bool readable_depth(void) {
+    if (gpu.depth_read) return true;
+    if (gpu.target.samples != 1) return SDL_SetError("reading the scene's depth requires samples: 1");
+    SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    if (!SDL_GPUTextureSupportsFormat(gpu.device, SURFACE_DEPTH, SDL_GPU_TEXTURETYPE_2D, usage))
+        return SDL_SetError("GPU cannot read D32_FLOAT depth");
+    SDL_GPUTexture *depth = SDL_CreateGPUTexture(gpu.device, &(SDL_GPUTextureCreateInfo){
+        .width = gpu.target.width, .height = gpu.target.height, .layer_count_or_depth = 1, .num_levels = 1,
+        .format = SURFACE_DEPTH, .usage = usage,
+    });
+    if (!depth) return false;
+    SDL_ReleaseGPUTexture(gpu.device, gpu.depth);
+    gpu.depth = depth;
+    return gpu.depth_read = true;
+}
+
+static PassInputs pass_inputs(void) {
+    bool post = gpu.target.post;
+    return (PassInputs){
+        .scene = { post ? gpu.scene[0].texture : gpu.color, post ? gpu.scene[1].texture : NULL,
+                   gpu.depth_read ? gpu.depth : NULL, gpu.shadow },
+        .textures = &gpu.textures, .tables = &gpu.tables, .params = gpu.params, .params_bytes = params_bytes(),
+    };
+}
+
+bool gpu_pass(const char *name, size_t length, const Pass *pass, const Uint32 *inputs, size_t input_count,
+              const Output *outputs, size_t output_count) {
+    if (!gpu.surface) return SDL_SetError("pass requires a surface session");
+    // The name becomes part of a path.
+    char copy[64] = { 0 };
+    bool good = name && length && length < sizeof(copy);
+    for (size_t i = 0; good && i < length; ++i) {
+        copy[i] = name[i];
+        good = SDL_isalnum((unsigned char)name[i]) || name[i] == '_' || name[i] == '-';
+    }
+    if (!good) return SDL_SetError("a pass name must have 1 to 63 letters, digits, _ or -");
+    for (size_t i = 0; pass->after == 1 && i < input_count; ++i)
+        if (inputs[i] == SCENE_DEPTH && !readable_depth()) return false;
+    PassInputs available = pass_inputs();
+    return passes_add(&gpu.passes, gpu.device, copy, pass, &available, inputs, input_count, outputs, output_count);
+}
+
+bool gpu_pass_params(Uint32 pass, const float *values, size_t count) {
+    return passes_params(&gpu.passes, pass, values, count);
+}
+
+bool gpu_run(Uint32 pass) { return passes_want(&gpu.passes, pass); }
+
 bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capacity) {
     if (!gpu.surface || gpu.overlay.pipeline || capacity < 3 || capacity > UINT32_MAX / sizeof(OverlayVertex))
         return SDL_SetError("invalid overlay session or capacity");
@@ -1311,6 +1353,8 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     }
     instances_copy(&gpu.instances, cmd);
     if (gpu.shadow) draw_shadow(cmd);
+    PassInputs inputs = pass_inputs();
+    passes_run(&gpu.passes, cmd, false, &inputs);
     // The second output exists only with post and clears to zero.
     SDL_GPUColorTargetInfo outputs[2] = { { .clear_color = { t.r, t.g, t.b, 1 } } };
     for (Uint32 i = 0; i <= t.post; ++i) {
@@ -1322,11 +1366,13 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     }
     SDL_GPUDepthStencilTargetInfo z = {
         .texture = gpu.depth, .clear_depth = 1,
-        .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
+        .load_op = SDL_GPU_LOADOP_CLEAR,
+        .store_op = gpu.depth_read ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE,
     };
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, outputs, t.post + 1, &z);
     draw_main(cmd, pass, depth);
     SDL_EndGPURenderPass(pass);
+    passes_run(&gpu.passes, cmd, true, &inputs);
     if (gpu.post) {
         if (gpu.prefilter) draw_prefilter(cmd);
         draw_post(cmd, gpu.post, gpu.color, 2 + t.prefilter);
@@ -1348,6 +1394,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         if (!readback(cmd, gpu.color, gpu.download, t.width, t.height, rgb)) return false;
     } else if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("present");
     instances_submitted(&gpu.instances);
+    passes_submitted(&gpu.passes);
     gpu.drawn = true;
     release_picture(); // This scene has its own picture now.
     return true;

@@ -1,0 +1,28 @@
+#version 450
+// Copy the scene's red and depth into level 1 of one image, and the first texel of a volume into
+// another. With POST the blue comes from the second output.
+#ifdef POST
+#define INPUTS 4
+#else
+#define INPUTS 3
+#endif
+#include "bindings.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=INPUT(0)) uniform sampler2D depth;
+layout(set=0,binding=INPUT(1)) uniform sampler3D cells;
+layout(set=0,binding=INPUT(2)) uniform sampler2D scene;
+#ifdef POST
+layout(set=0,binding=INPUT(3)) uniform sampler2D second;
+#endif
+layout(set=1,binding=OUTPUT(0),rgba8) uniform writeonly image2D small;
+layout(set=1,binding=OUTPUT(1),r8) uniform writeonly image2D other;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    vec4 color = vec4(textureLod(scene, vec2(0.5), 0).r, texelFetch(depth, at, 0).r, 0, 1);
+#ifdef POST
+    color.b = texelFetch(second, at, 0).g;
+#endif
+    imageStore(small, at, color);
+    imageStore(other, at, texelFetch(cells, ivec3(0, 0, 1), 0).gggg);
+}

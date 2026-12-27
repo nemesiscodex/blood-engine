@@ -1,0 +1,14 @@
+#version 450
+// Show the code of each shadow face, see shadow.frag, in a repeating 3 x 2 pattern.
+#define INPUTS 1
+#include "bindings.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=INPUT(0)) uniform sampler2D atlas;
+layout(set=1,binding=OUTPUT(0),rgba16f) uniform writeonly image3D codes;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 side = textureSize(atlas, 0) / ivec2(3, 2);
+    float value = texelFetch(atlas, (at % ivec2(3, 2)) * side + side / 2, 0).r;
+    imageStore(codes, ivec3(at, 0), vec4((1.0 - value) * 65536.0 / 255.0));
+}

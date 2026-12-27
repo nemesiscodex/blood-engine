@@ -1,0 +1,43 @@
+namespace gpu
+
+/// Inputs for Gpu.pass beside the numbers of the extra textures. Only passes with after: 1 can
+/// read the scene. SCENE_COLOR is the finished main pass: the first RGBA16F output with post, or
+/// the RGBA8 picture without. It filters linearly and clamps to the edge.
+pub const SCENE_COLOR: u32 = 100
+/// The second output of the surface shader. Requires post. Filters like SCENE_COLOR.
+pub const SCENE_SECOND: u32 = 101
+/// The depth buffer, 0 near to 1 far, read as red from the nearest texel. Requires samples: 1.
+pub const SCENE_DEPTH: u32 = 102
+/// The six faces of the point light, read as red from the nearest texel. Requires shadow_size.
+/// Passes before and after the main one can read it.
+pub const SHADOW_ATLAS: u32 = 103
+
+/// Most passes in one session.
+pub const MAX_PASSES: u32 = 32
+
+/// One compute pass of a surface session. See Gpu.pass.
+@repr(C)
+@derive(Copy)
+pub struct Pass {
+    /// How many groups to start along x, y and z, 1 to 65535 each.
+    pub groups: [u32; 3]
+    /// The local_size of the shader, at most 1024 threads in total. 8x8x1 and 4x4x4 suit most GPUs.
+    pub group_size: [u32; 3]
+    /// 0 runs before the main pass, after the shadow faces. 1 runs after the main pass, before the
+    /// prefilter and post passes.
+    pub after: u32 = 0
+    /// 1 runs with every frame. 0 runs only with the frame after a call to Gpu.run.
+    pub every_frame: u32 = 1
+    /// Length of the pass's own uniform block in float4 values, 0 to 64. See Gpu.pass_params.
+    pub vec4s: u32 = 0
+    /// How many tables the shader reads, starting with table 0.
+    pub tables: u32 = 0
+}
+
+/// One mip level of an extra texture with written: 1. A volume is written as a whole.
+@repr(C)
+@derive(Copy)
+pub struct Output {
+    pub texture: u32
+    pub level: u32 = 0
+}

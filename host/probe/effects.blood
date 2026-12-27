@@ -27,5 +27,19 @@ priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
         read_tables(1)
         return true
     }
+    if args[0] == "--passes" {
+        volumes()
+        after_scene(0)
+        refused_passes()
+        return true
+    }
+    if args[0] == "--passes-post" {
+        after_scene(1)
+        return true
+    }
+    if args[0] == "--passes-shadow" {
+        shadow_input()
+        return true
+    }
     false
 }

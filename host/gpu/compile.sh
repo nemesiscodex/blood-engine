@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compile one shader for this platform. It may include bindings.glsl.
+# Compile one vertex, fragment or compute shader for this platform. It may include bindings.glsl.
 set -eu
 if [ "$#" -lt 3 ]; then
     echo "Usage: sh compile.sh GPU_SOURCE_DIR SHADER OUTPUT [GLSLC_ARGUMENT...]" >&2
