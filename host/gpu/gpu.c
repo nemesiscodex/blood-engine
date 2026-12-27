@@ -20,7 +20,8 @@ static struct {
     Uint32 keys, pressed;
     float dx, dy;
     SDL_GPUGraphicsPipeline *pipeline[2], *culled[2];
-    SDL_GPUTransferBuffer *upload, *download;
+    SDL_GPUTransferBuffer *upload, *download, *patch;
+    Uint32 patch_bytes;
     bool surface, use_spans;
     Span *spans;
     size_t span_count, span_capacity;
@@ -40,6 +41,7 @@ void gpu_close(void) {
     if (gpu.window) SDL_DestroyWindow(gpu.window);
     if (gpu.upload) SDL_ReleaseGPUTransferBuffer(dev, gpu.upload);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
+    if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
     SDL_free(gpu.spans);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
@@ -180,26 +182,31 @@ static Uint32 vertex_size(bool surface) {
     return surface ? SURFACE_FLOATS * sizeof(float) : sizeof(Vertex);
 }
 
-static bool upload(const void *vertices, size_t count, bool surface) {
-    if (!gpu.device || gpu.surface != surface || !vertices || !count || count % 3 || count > gpu.capacity)
-        return SDL_SetError("invalid GPU session or vertex list");
-    Uint32 bytes = (Uint32)count * vertex_size(surface);
-    // Both buffers can still be in use by an earlier submission. Cycle both
-    // and draw only the freshly written prefix of the new backing storage.
-    void *p = SDL_MapGPUTransferBuffer(gpu.device, gpu.upload, true);
+// Copy bytes into the vertex buffer. Earlier submissions can still read the staging
+// buffer, so always cycle it. Cycling the vertex buffer discards its contents.
+static bool copy_vertices(SDL_GPUTransferBuffer *staging, const void *data, Uint32 offset, Uint32 bytes, bool cycle) {
+    void *p = SDL_MapGPUTransferBuffer(gpu.device, staging, true);
     if (!p) return error("map upload");
-    SDL_memcpy(p, vertices, bytes);
-    SDL_UnmapGPUTransferBuffer(gpu.device, gpu.upload);
+    SDL_memcpy(p, data, bytes);
+    SDL_UnmapGPUTransferBuffer(gpu.device, staging);
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return error("upload command buffer");
     SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
-    SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = gpu.upload },
-        &(SDL_GPUBufferRegion){ .buffer = gpu.vertices, .size = bytes }, true);
+    SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = staging },
+        &(SDL_GPUBufferRegion){ .buffer = gpu.vertices, .offset = offset, .size = bytes }, cycle);
     SDL_EndGPUCopyPass(pass);
     if (!SDL_SubmitGPUCommandBuffer(cmd)) {
-        gpu.count = 0;
+        if (cycle) gpu.count = 0;
         return error("upload");
     }
+    return true;
+}
+
+static bool upload(const void *vertices, size_t count, bool surface) {
+    if (!gpu.device || gpu.surface != surface || !vertices || !count || count % 3 || count > gpu.capacity)
+        return SDL_SetError("invalid GPU session or vertex list");
+    // Cycle and draw only the freshly written prefix of the new backing storage.
+    if (!copy_vertices(gpu.upload, vertices, 0, (Uint32)count * vertex_size(surface), true)) return false;
     gpu.count = (Uint32)count;
     gpu.use_spans = false;
     return true;
@@ -212,6 +219,30 @@ bool gpu_update(const Vertex *vertices, size_t count) {
 bool gpu_upload(const float *data, size_t count) {
     if (count % SURFACE_FLOATS) return SDL_SetError("incomplete surface vertex");
     return upload(data, count / SURFACE_FLOATS, true);
+}
+
+bool gpu_patch(Uint32 first, const float *data, size_t count) {
+    if (!gpu.surface || !data || !count || count % (3 * SURFACE_FLOATS) || first % 3 ||
+        first > gpu.count || count / SURFACE_FLOATS > gpu.count - first)
+        return SDL_SetError("invalid surface session or vertex patch");
+    Uint32 stride = vertex_size(true);
+    Uint32 bytes = (Uint32)(count / SURFACE_FLOATS) * stride;
+    if (bytes > gpu.patch_bytes) {
+        // Keep this apart from upload, which would cycle storage for the whole capacity.
+        Uint32 size = (Uint32)SDL_min((Uint64)gpu.patch_bytes * 2, (Uint64)gpu.capacity * stride);
+        size = SDL_max(size, bytes);
+        SDL_GPUTransferBuffer *patch = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = size,
+        });
+        if (!patch) return error("patch buffer");
+        // SDL defers this release until earlier submissions finish.
+        if (gpu.patch) SDL_ReleaseGPUTransferBuffer(gpu.device, gpu.patch);
+        gpu.patch = patch;
+        gpu.patch_bytes = size;
+    }
+    // Overwrite in place to keep the other vertices. SDL orders the GPU copy after the
+    // vertex reads of earlier frames and before those of later ones.
+    return copy_vertices(gpu.patch, data, first * stride, bytes, false);
 }
 
 bool gpu_spans(const Span *visible, size_t count) {

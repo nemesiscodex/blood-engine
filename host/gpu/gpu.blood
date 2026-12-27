@@ -96,6 +96,13 @@ pub extern service Gpu {
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.
     fn upload(data: [f32]) -> bool = "gpu_upload"
+    /// Replace part of the last successful upload for subsequent frames. Pass 16 values per
+    /// vertex, as in upload. The zero-based first vertex must be a multiple of three.
+    /// Data must hold one or more whole triangles and end within the uploaded list.
+    /// Keep the uploaded length, all other vertices and the selected spans.
+    /// Reject other sessions, a missing upload, invalid ranges and device errors.
+    /// Rejection preserves the uploaded vertices.
+    fn patch(first: u32, data: [f32]) -> bool = "gpu_patch"
     /// Copy the selection for subsequent frames until replaced or a new upload succeeds.
     /// Empty draws only the clear color. Require an uploaded surface and ascending,
     /// nonoverlapping spans of whole triangles within it. Rejection preserves the selection.

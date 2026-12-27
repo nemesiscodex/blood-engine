@@ -184,6 +184,25 @@ drawing triangles. Each successful upload restores the full list and default
 culling. Run `./host/check` to check the three pixels with depth on and off,
 including opposite selections, mixed culling and a shorter replacement upload.
 
+To change a few triangles per frame, use `gpu.Gpu.patch` instead of uploading
+the whole list again. This replaces the second and third triangles with the
+96 values in `moved`.
+
+```blood
+assert gpu.Gpu.patch(3, moved)
+```
+
+`first` is a zero-based vertex index and must be a multiple of three. `moved`
+holds 16 values per vertex and one or more whole triangles. The range must end
+within the last successful upload. The list length, all other vertices and the
+selected spans stay the same. Invalid calls return false and change nothing.
+
+Patches apply in call order to later frames. Frames already submitted keep the
+old vertices. A patch copies only its own bytes and does not wait for the GPU.
+Its staging storage is created by the first patch, reused, and grown for larger
+ones. Each call submits one GPU copy, so combine neighboring triangles into one
+patch. Use `upload` to change the length or most of the list.
+
 Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same eight float4 uniforms at binding 0, set 1 for
 vertex and set 3 for fragment. Fragment samplers occupy set 2, bindings 0 and 1.
