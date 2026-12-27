@@ -199,6 +199,13 @@ pub fn main() {
             window(triangles)
             return
         }
+        if args.len() == 1 && args[0] == "--post" {
+            for noCull in [false, true] {
+                post_rows(1, noCull)
+                post_rows(4, noCull)
+            }
+            return
+        }
         assert args.is_empty()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1

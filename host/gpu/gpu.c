@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
-typedef struct { Uint32 width, height; float r, g, b; Uint32 samples; } Target;
+typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post; } Target;
 typedef struct { Uint32 width, height; } ImageSize;
 typedef struct { Uint32 first, count, cull_back; } Span;
 enum { SURFACE_FLOATS = 16 };
@@ -14,7 +14,7 @@ static struct {
     SDL_Window *window;
     bool claimed;
     Target target;
-    SDL_GPUTexture *color, *msaa, *depth;
+    SDL_GPUTexture *color, *msaa[2], *depth;
     SDL_GPUBuffer *vertices;
     Uint32 capacity, count;
     Uint32 keys, pressed;
@@ -25,6 +25,9 @@ static struct {
     Span *spans;
     size_t span_count, span_capacity;
     SDL_GPUTextureSamplerBinding images[2];
+    // Single-sample surface outputs and the pass that combines them into color.
+    SDL_GPUTextureSamplerBinding scene[2];
+    SDL_GPUGraphicsPipeline *post;
     float params[32];
 } gpu;
 
@@ -40,13 +43,15 @@ void gpu_close(void) {
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
     SDL_free(gpu.spans);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
-    if (gpu.msaa) SDL_ReleaseGPUTexture(dev, gpu.msaa);
     if (gpu.depth) SDL_ReleaseGPUTexture(dev, gpu.depth);
-    // Both images share one sampler.
+    // Each pair of bindings shares one sampler.
     if (gpu.images[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.images[0].sampler);
-    for (size_t i = 0; i < SDL_arraysize(gpu.images); ++i)
-        if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
+    if (gpu.scene[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.scene[0].sampler);
+    if (gpu.post) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.post);
     for (int i = 0; i < 2; ++i) {
+        if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
+        if (gpu.scene[i].texture) SDL_ReleaseGPUTexture(dev, gpu.scene[i].texture);
+        if (gpu.msaa[i]) SDL_ReleaseGPUTexture(dev, gpu.msaa[i]);
         if (gpu.pipeline[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.pipeline[i]);
         if (gpu.culled[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.culled[i]);
     }
@@ -55,16 +60,18 @@ void gpu_close(void) {
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
-static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
+static SDL_GPUShader *shader(SDL_GPUShaderStage stage, bool post) {
     bool metal = SDL_GetGPUShaderFormats(gpu.device) & SDL_GPU_SHADERFORMAT_MSL;
     bool vertex = stage == SDL_GPU_SHADERSTAGE_VERTEX;
     const char *filename, *entry = "main";
     if (metal) {
-        filename = gpu.surface ? (vertex ? "surface.vert.metal" : "surface.frag.metal") : "solid.metal";
+        filename = post ? (vertex ? "post.vert.metal" : "post.frag.metal")
+            : gpu.surface ? (vertex ? "surface.vert.metal" : "surface.frag.metal") : "solid.metal";
         entry = gpu.surface ? "main0" : (vertex ? "solid_vertex" : "solid_fragment");
     } else {
-        filename = gpu.surface ? (vertex ? "surface.vert.spv" : "surface.frag.spv")
-                               : (vertex ? "solid.vert.spv" : "solid.frag.spv");
+        filename = post ? (vertex ? "post.vert.spv" : "post.frag.spv")
+            : gpu.surface ? (vertex ? "surface.vert.spv" : "surface.frag.spv")
+                          : (vertex ? "solid.vert.spv" : "solid.frag.spv");
     }
     const char *base = SDL_GetBasePath();
     char *path = NULL;
@@ -82,7 +89,7 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
     SDL_GPUShader *result = SDL_CreateGPUShader(gpu.device, &(SDL_GPUShaderCreateInfo){
         .code = code, .code_size = size, .stage = stage,
         .format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
-        .entrypoint = entry, .num_uniform_buffers = gpu.surface ? 1 : 0,
+        .entrypoint = entry, .num_uniform_buffers = gpu.surface && !(post && vertex) ? 1 : 0,
         .num_samplers = gpu.surface && !vertex ? 2 : 0,
     });
     SDL_free(code);
@@ -90,12 +97,13 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage) {
 }
 
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+#define SCENE SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
 #define DEPTH SDL_GPU_TEXTUREFORMAT_D16_UNORM
 
 static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode cull) {
-    SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX);
+    SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX, false);
     if (!vs) return false;
-    SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT);
+    SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT, false);
     if (fs) {
         Uint32 count = gpu.surface ? 4 : 2;
         Uint32 step = gpu.surface ? 4 * sizeof(float) : offsetof(Vertex, r);
@@ -105,6 +113,8 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
                 .location = i, .offset = i * step,
                 .format = gpu.surface ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
             };
+        SDL_GPUTextureFormat format = gpu.target.post ? SCENE : COLOR;
+        SDL_GPUColorTargetDescription outputs[2] = { { .format = format }, { .format = format } };
         SDL_GPUGraphicsPipelineCreateInfo info = {
             .vertex_shader = vs, .fragment_shader = fs,
             .vertex_input_state = {
@@ -118,8 +128,8 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
                 .enable_depth_clip = true,
             },
             .target_info = {
-                .color_target_descriptions = &(SDL_GPUColorTargetDescription){ .format = COLOR },
-                .num_color_targets = 1, .depth_stencil_format = DEPTH, .has_depth_stencil_target = true,
+                .color_target_descriptions = outputs, .num_color_targets = gpu.target.post ? 2 : 1,
+                .depth_stencil_format = DEPTH, .has_depth_stencil_target = true,
             },
         };
         for (int i = 0; i < 2; ++i) {
@@ -139,6 +149,26 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
     }
     SDL_ReleaseGPUShader(gpu.device, vs);
     return gpu.pipeline[1] && (cull != SDL_GPU_CULLMODE_NONE || gpu.culled[1]);
+}
+
+static bool post_pipeline(void) {
+    SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX, true);
+    if (!vs) return false;
+    SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT, true);
+    if (fs) {
+        gpu.post = SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
+            .vertex_shader = vs, .fragment_shader = fs,
+            .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            .rasterizer_state = { .enable_depth_clip = true },
+            .target_info = {
+                .color_target_descriptions = &(SDL_GPUColorTargetDescription){ .format = COLOR },
+                .num_color_targets = 1,
+            },
+        });
+        SDL_ReleaseGPUShader(gpu.device, fs);
+    }
+    SDL_ReleaseGPUShader(gpu.device, vs);
+    return gpu.post != NULL;
 }
 
 static bool error(const char *where) {
@@ -234,6 +264,8 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         return SDL_SetError("invalid GPU target dimensions");
     if (target->samples != 1 && target->samples != 4)
         return SDL_SetError("GPU target samples must be 1 or 4");
+    if (target->post > 1 || (target->post && !surface))
+        return SDL_SetError("GPU target post must be 0, or 1 for a surface session");
     SDL_GPUSampleCount samples = target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
 #ifdef SDL_PLATFORM_LINUX
     if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
@@ -256,8 +288,9 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     gpu.target = *target;
     gpu.surface = surface;
     gpu.capacity = (Uint32)capacity;
+    SDL_GPUTextureFormat output = target->post ? SCENE : COLOR;
     if (samples == SDL_GPU_SAMPLECOUNT_4 &&
-        (!SDL_GPUTextureSupportsSampleCount(gpu.device, COLOR, samples) ||
+        (!SDL_GPUTextureSupportsSampleCount(gpu.device, output, samples) ||
          !SDL_GPUTextureSupportsSampleCount(gpu.device, DEPTH, samples))) {
         SDL_SetError("GPU does not support 4x MSAA for color and depth");
         goto fail;
@@ -274,11 +307,25 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     gpu.color = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.color) goto fail;
     // Presentation and readback always consume the single-sample color texture.
+    texture.format = output;
+    if (target->post) {
+        SDL_GPUSampler *nearest = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
+            .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
+            .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+            .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        });
+        if (!nearest) goto fail;
+        gpu.scene[0].sampler = gpu.scene[1].sampler = nearest;
+        for (int i = 0; i < 2; ++i)
+            if (!(gpu.scene[i].texture = SDL_CreateGPUTexture(gpu.device, &texture))) goto fail;
+        if (!post_pipeline()) goto fail;
+    }
     texture.sample_count = samples;
     if (samples == SDL_GPU_SAMPLECOUNT_4) {
         texture.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        gpu.msaa = SDL_CreateGPUTexture(gpu.device, &texture);
-        if (!gpu.msaa) goto fail;
+        for (Uint32 i = 0; i <= target->post; ++i)
+            if (!(gpu.msaa[i] = SDL_CreateGPUTexture(gpu.device, &texture))) goto fail;
     }
     texture.format = DEPTH;
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
@@ -509,20 +556,20 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
             return SDL_SubmitGPUCommandBuffer(cmd);
         }
     }
-    SDL_GPUColorTargetInfo color = {
-        .texture = gpu.color, .clear_color = { t.r, t.g, t.b, 1 },
-        .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
-    };
-    if (gpu.msaa) {
-        color.texture = gpu.msaa;
-        color.resolve_texture = gpu.color;
-        color.store_op = SDL_GPU_STOREOP_RESOLVE;
+    // The second output exists only with post and clears to zero.
+    SDL_GPUColorTargetInfo outputs[2] = { { .clear_color = { t.r, t.g, t.b, 1 } } };
+    for (Uint32 i = 0; i <= t.post; ++i) {
+        SDL_GPUTexture *single = t.post ? gpu.scene[i].texture : gpu.color;
+        outputs[i].texture = gpu.msaa[i] ? gpu.msaa[i] : single;
+        outputs[i].resolve_texture = gpu.msaa[i] ? single : NULL;
+        outputs[i].load_op = SDL_GPU_LOADOP_CLEAR;
+        outputs[i].store_op = gpu.msaa[i] ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
     }
     SDL_GPUDepthStencilTargetInfo z = {
         .texture = gpu.depth, .clear_depth = 1,
         .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
     };
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, &z);
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, outputs, t.post + 1, &z);
     SDL_GPUGraphicsPipeline *bound = gpu.pipeline[depth];
     SDL_BindGPUGraphicsPipeline(pass, bound);
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
@@ -546,6 +593,18 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         SDL_DrawGPUPrimitives(pass, gpu.count, 1, 0, 0);
     }
     SDL_EndGPURenderPass(pass);
+    if (gpu.post) {
+        // Clear so that a discarded or uncovered pixel stays repeatable.
+        pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
+            .texture = gpu.color, .clear_color = { 0, 0, 0, 1 },
+            .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
+        }, 1, NULL);
+        SDL_BindGPUGraphicsPipeline(pass, gpu.post);
+        SDL_BindGPUFragmentSamplers(pass, 0, gpu.scene, 2);
+        SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
+        SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+    }
     if (swap) {
         SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
             .source = { .texture = gpu.color, .w = t.width, .h = t.height },

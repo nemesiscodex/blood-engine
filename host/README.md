@@ -192,6 +192,29 @@ executable. On Linux compile `surface.vert.spv` and `surface.frag.spv` with
 entry point `main`. On macOS translate to `surface.vert.metal` and
 `surface.frag.metal` with entry point `main0`. See [check](check) for commands.
 
+## Process the frame before display and capture
+
+Set `post: 1` in `gpu.Target` for either surface session. The default
+(`post: 0`) keeps the single RGBA8 output and requires no extra shaders.
+Solid sessions accept only the default. Rebuild the Blood package and its C
+host together when updating because the target structure has grown.
+
+1. Write two RGBA16_FLOAT outputs in the [surface fragment shader](probe/hdr.frag).
+   Location 0 starts with the target clear color and alpha 1. Location 1
+   starts at zero. Values above 1 survive until the final pass.
+2. Generate a triangle from the vertex index in [post.vert](probe/post.vert).
+   This pass has no vertex inputs, depth test or face culling.
+3. Read the two outputs in [post.frag](probe/post.frag) at set 2, bindings 0
+   and 1. Both use nearest sampling and clamp at the edges. With four samples
+   per pixel, each input is the average of its four samples. The fragment
+   stage also receives the same `Gpu.params` at set 3, binding 0.
+4. Write the final RGBA8 color at location 0. Uncovered pixels stay opaque
+   black. Both the window and RGB capture use this result.
+
+Compile the post shaders beside the executable with the same suffixes and
+entry points as the surface shaders. Run `./host/check` from the repository
+root to build and run the [three-row pixel test](probe/post.blood).
+
 ## Play short sounds
 
 For sound alone, point a dependency named `audio` at `host/audio` with

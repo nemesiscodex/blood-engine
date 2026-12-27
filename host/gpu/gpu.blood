@@ -11,12 +11,23 @@ pub struct Vertex {
 
 /// Pixel dimensions, clear color in [0, 1] and samples per pixel.
 /// Sessions accept 1 (default) or 4 (MSAA) and reject unsupported counts.
+/// Set post to 1 on either surface session to add a fullscreen pass. Default 0 draws
+/// directly. Reject other values, and any nonzero value on open or reserve.
+///
+/// With post, the surface fragment shader writes two RGBA16_FLOAT outputs at locations
+/// 0 and 1. They clear to the target color with alpha 1 and to all zeros. Both resolve
+/// to one sample. A second pass then draws three vertices into the RGBA8 frame used by
+/// capture and presentation. It loads post.vert and post.frag beside the executable,
+/// with the same extensions and entry points as the surface shaders. The vertex shader
+/// uses only the vertex index. The fragment shader reads outputs 0 and 1 from sampler
+/// slots 0 and 1 (nearest, clamp to edge) and Gpu.params from uniform slot 0.
 @repr(C)
 @derive(Copy)
 pub struct Target {
     pub width: u32, pub height: u32
     pub r: f32, pub g: f32, pub b: f32
     pub samples: u32 = 1
+    pub post: u32 = 0
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.
@@ -89,7 +100,8 @@ pub extern service Gpu {
     /// Empty draws only the clear color. Require an uploaded surface and ascending,
     /// nonoverlapping spans of whole triangles within it. Rejection preserves the selection.
     fn spans(visible: [Span]) -> bool = "gpu_spans"
-    /// Copy eight float4 values to uniform slot 0 of both surface stages for every frame.
+    /// Copy eight float4 values to uniform slot 0 of both surface stages and the
+    /// optional post fragment stage for every frame.
     /// Initially zero. Reject other sessions or lengths other than 32 without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"
     /// Present to the window when available. Pass an empty slice to skip capture in a window.

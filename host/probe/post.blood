@@ -1,0 +1,47 @@
+namespace probe
+
+priv fn post_rows(samples: u32, noCull: bool) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 3, r: 0.25, g: 0.125, b: 0.625, samples, post: 1 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    if noCull {
+        assert gpu.Gpu.surface_no_cull(3, target, false, size, white, size, white)
+    } else {
+        assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    }
+    defer gpu.Gpu.close()
+
+    // Cover the top row and the middle pixel center, but only some middle samples.
+    // Reverse the winding for the two-sided session.
+    let x: f32 = if noCull { 1.0 } else { -1.0 }
+    let tri: [f32; 48] = [
+         x,       -0.05, 0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+        -3.0 * x, -0.05, 0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+         x,        4.0,  0.5, 1.0, 0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,
+    ]
+    assert gpu.Gpu.upload(tri)
+    let params = Vec.filled<f32>(32, 0.0)
+    // Red and green must survive above 1 in separate attachments before division by four.
+    params[0] = 3.0
+    params[1] = 2.5
+    let rgb = Vec.filled<u8>(9, 0)
+    let clear: [u8; 3] = [16, 32, 159]
+    for depth in [false, true] {
+        params[31] = if depth { 0.375 } else { 0.25 }
+        let blue: u8 = if depth { 96 } else { 64 }
+        assert gpu.Gpu.params(params)
+        assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 9))
+        assert rgb[0] == 191 && rgb[1] == 159 && rgb[2] == blue
+        if samples == 1 {
+            assert std.bytes.eq(rgb[..3], rgb[3..6])
+        } else {
+            assert rgb[3] > clear[0] && rgb[3] < rgb[0]
+            assert rgb[4] > clear[1] && rgb[4] < rgb[1]
+            assert rgb[5] > blue && rgb[5] < clear[2]
+        }
+        assert std.bytes.eq(rgb[6..9], clear)
+    }
+    assert gpu.Gpu.spans([])
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 9))
+    assert std.bytes.eq(rgb[..3], clear) && std.bytes.eq(rgb[3..6], clear) && std.bytes.eq(rgb[6..9], clear)
+}
