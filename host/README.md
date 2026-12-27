@@ -5,8 +5,9 @@ a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [instancing example](instances/main.blood), a
 [scene switching example](scenes/main.blood), a
 [texture layer example](layers/main.blood), an
-[example of fog, fire and bloom](effects/main.blood) and the
-[tool that compresses layers](compress/main.blood).
+[example of fog, fire and bloom](effects/main.blood), the
+[tool that compresses layers](compress/main.blood) and the
+[checks and measurements of lean frames](lean/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -1141,6 +1142,27 @@ same way.
 
 - It measures how fast the GPU finishes frames, not how long one frame takes from start to
   end. Work of neighboring frames may overlap, as it does in a running game.
+- On a Linux desktop with a Radeon RX 6800 series GPU, one run gave these medians in
+  milliseconds. The highest and lowest of five rounds were at most 0.13 apart.
+
+  | Session | GPU ms per frame | Target memory |
+  | --- | --- | --- |
+  | Defaults, 4 samples | 3.09 | 404 MB |
+  | Small formats | 2.83 | 256 MB |
+  | 2 samples | 2.92 | 256 MB |
+  | 1 sample | 2.68 | 124 MB |
+  | Pre-pass | 1.75 | 404 MB |
+  | D16 shadows with hardware comparison | 2.65 | 366 MB |
+  | The same, five or six faces kept | 2.43 or 2.38 | 366 MB |
+  | Scale 0.67 | 1.83 | 209 MB |
+  | Scale 0.67 with the sharp upscale | 2.25 | 268 MB |
+  | Small formats, 2 samples, pre-pass, D16, five faces kept | 0.82 | 130 MB |
+  | The same without the pre-pass | 2.13 | 130 MB |
+  | The same with the pre-pass, scale and upscale | 0.85 | 95 MB |
+
+  The sharp upscale costs a fixed 0.4 ms here. Once the pre-pass has removed the hidden work, a
+  smaller scene no longer pays for it in this test. Your shaders decide. 200 patches and a tiny
+  frame took 2.67 ms, and 0.51 ms with `fewer_copies`.
 - The command prints the fixed cost of one measurement. Spread over a batch it is below 0.01 ms
   per frame. Compare the ranges of five rounds before you trust a smaller difference than that.
 - It says nothing about one pass alone. Compare two sessions that differ in one option.
