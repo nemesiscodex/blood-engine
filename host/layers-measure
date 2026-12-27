@@ -1,0 +1,73 @@
+#!/bin/sh
+# Load 90 texture layers of 2048 x 2048 from two whole RGBA8 buffers, then as single BC7 and
+# BC5 files. Compare disk, GPU memory, time from the first opened file to the first frame and
+# the longest single step. Takes about a minute after the build and needs 1.6 GB of free disk
+# and 6 GB of free memory. Its files are deleted at the end. The optional argument sets the
+# number of runs.
+set -eu
+cd "$(dirname "$0")"
+runs=${1:-5}
+out=target/layers-measure
+data=$out/data
+trap 'rm -rf "target/layers-measure/data"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p "$data"
+compile() {
+    glslc "layers/$1" -o "$out/$2.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$out/$2.spv" --msl --msl-decoration-binding --output "$out/$2.metal"
+    fi
+}
+compile scene.vert surface.vert
+compile measure.frag surface.frag
+blood build compress.main --release -o target/compress
+blood build layers.main --release -o "$out/layers"
+
+# GNU dd can drop one file from the page cache. macOS cannot without root, so it only runs warm.
+cold=
+if dd if=/dev/null iflag=nocache count=0 status=none 2>/dev/null; then cold=1; fi
+forget() {
+    for file in "$data"/*; do
+        sync "$file"
+        dd if="$file" iflag=nocache count=0 status=none
+    done
+}
+
+# Print one summary line: the median and the range of every value.
+summary() {
+    jq -rs --arg name "$1" 'def range(f): map(f) | sort | "\(.[length / 2 | floor]) (\(.[0]) to \(.[-1]))";
+        "  \($name): \(range(.ms)) ms to the first frame, GPU memory \(range(.gpu_mb // "unreported")) MB\n    longest step \(range(.longest_ms)) ms (\(map(.longest) | unique | join(", "))), longest GPU call \(range(.call_ms)) ms"' "$2"
+}
+
+# Run one way of loading in fresh processes.
+measure() {
+    printf '%s: %s MB on disk\n' "$1" "$(cat "$data"/* | wc -c | awk '{ printf "%.0f", $1 / 1000000 }')"
+    if [ -n "$cold" ]; then
+        : >"$out/$1-cold.json"
+        for _ in $(seq "$runs"); do
+            forget
+            "$out/layers" --measure "$1" "$data" >>"$out/$1-cold.json"
+        done
+        summary "files read from disk" "$out/$1-cold.json"
+    fi
+    # The first run only fills the page cache.
+    "$out/layers" --measure "$1" "$data" >/dev/null
+    : >"$out/$1.json"
+    for _ in $(seq "$runs"); do "$out/layers" --measure "$1" "$data" >>"$out/$1.json"; done
+    summary "files already cached" "$out/$1.json"
+}
+
+"$out/layers" --measure-source "$out/source.rgba"
+echo "90 layers of 2048 x 2048, $runs runs each: median (lowest to highest)"
+for _ in $(seq 45); do cat "$out/source.rgba"; done >"$data/first.rgba"
+cat "$data/first.rgba" >"$data/second.rgba"
+measure buffers
+rm "$data/first.rgba" "$data/second.rgba"
+
+for format in bc7 bc5; do
+    target/compress --size 2048x2048 --format "$format" --quality fast "$out/source.rgba" "$out/$format.dds" >/dev/null
+    # cat writes real copies where cp could share the same disk blocks.
+    for i in $(seq 0 44); do cat "$out/$format.dds" >"$data/$format-$i.dds"; done
+done
+measure layers
+rm "$out/source.rgba" "$out/bc7.dds" "$out/bc5.dds"

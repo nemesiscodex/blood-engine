@@ -2,8 +2,10 @@
 
 This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood),
 a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
-[instancing example](instances/main.blood) and a
-[scene switching example](scenes/main.blood).
+[instancing example](instances/main.blood), a
+[scene switching example](scenes/main.blood), a
+[texture layer example](layers/main.blood) and the
+[tool that compresses layers](compress/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -87,7 +89,7 @@ blood build app.main --release -o target/app
 ```
 
 Use `provide { gpu.Gpu }` in `main`. Keep one session on the main thread.
-Call `defer gpu.Gpu.close()` after the first successful `open`, `reserve` or `surface`.
+Call `defer gpu.Gpu.close()` after the first successful `open`, `reserve`, `surface` or `surface_layers`.
 The GPU host initializes SDL video for the session. It copies the vertices before returning.
 
 - `open(vertices, target, window)` uploads a nonempty triangle list.
@@ -118,10 +120,10 @@ to stream those frames and game sound to an MP4.
 
 ## Replace the scene without closing the window
 
-A scene is everything `open`, `reserve`, `surface` or `surface_no_cull` creates,
-plus what you upload into it. `close` destroys the window with the scene, which
+A scene is everything `open`, `reserve`, `surface`, `surface_no_cull` or
+`surface_layers` creates, plus what you upload into it. `close` destroys the window with the scene, which
 leaves the screen empty for seconds. Call `unload` instead, then load the next
-scene with any of those four calls. The new scene may differ in every way:
+scene with any of those calls. The new scene may differ in every way:
 target size and options, textures, capacities, culling and solid or surface.
 
 ```blood
@@ -149,7 +151,7 @@ scale to fill it. An offscreen session works the same way. Pass the same
 and waits for the GPU before it returns. The old and new scenes never need to
 fit together. Only the loading picture stays, at four bytes per pixel.
 
-**The loading picture.** It starts as the last frame that `frame` drew, at the
+**The loading picture.** After `unload` it starts as the last frame that `frame` drew, at the
 old target size. A scene that never drew one keeps the earlier picture, or
 starts with its background color.
 
@@ -160,11 +162,14 @@ starts with its background color.
   to capture it, which offscreen sessions must do.
 - Both work until the next scene draws its first frame, so also between
   `surface` and `upload` or `meshes`. They need no shaders.
+- A session that opens with `surface_layers` has a loading picture from the start,
+  in the target's background color.
 
 **While loading.** Call `loading_frame` and `poll_input` (or `poll`) between
 steps. A close request reaches that poll. One call that runs for several seconds,
 such as a huge texture upload, can still make the desktop report the program as
-frozen. Call `atlas` again after loading if the new scene draws an overlay.
+frozen. [Fill texture layers one at a time](#load-texture-layers-one-at-a-time) to
+avoid that. Call `atlas` again after loading if the new scene draws an overlay.
 
 **Failures.** A failed load after `unload` returns false and leaves the session
 unloaded. Read `gpu.error_text()`, then load again or call `close`. Shaders are
@@ -314,7 +319,7 @@ Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same float4 uniforms at binding 0, set 1 for vertex and
 set 3 for fragment. There are eight unless you
 [choose a longer block](#size-the-uniform-block). Fragment samplers occupy set 2,
-bindings 0 and 1.
+bindings 0 and 1, or up to three arrays [with `surface_layers`](#keep-some-layers-exact).
 The shader decides what each value means. Supply trusted shaders beside the
 executable. On Linux compile `surface.vert.spv` and `surface.frag.spv` with
 entry point `main`. On macOS translate to `surface.vert.metal` and
@@ -346,6 +351,159 @@ and 16 values and checks that the last one reaches every stage.
 
 Rebuild the Blood package and its C host together when updating because the
 target structure has grown.
+
+## Load texture layers one at a time
+
+`surface` takes every layer of two arrays in two RGBA8 buffers. That is simple, but
+scenes that share layers need a full copy each, and one call uploads all of it.
+`surface_layers` describes the arrays instead. `layer` then fills one layer from its
+own slice, so each layer is one file, loaded only by the scenes that use it.
+
+```blood
+let size = gpu.ImageSize { width: 2048, height: 2048 }
+let arrays = [
+    gpu.TextureArray { size, layers: 60, format: gpu.FORMAT_BC7, levels: 12 },
+    gpu.TextureArray { size, layers: 25, format: gpu.FORMAT_BC5, levels: 12 },
+    gpu.TextureArray { size, layers: 5, levels: 1 }, // RGBA8, exact
+]
+if !gpu.Gpu.surface_layers(capacity, target, true, true, arrays) {
+    std.sys.Stdio.eprintln(gpu.error_text())
+}
+for i in 0u32..60 {
+    let bytes = std.sys.Fs.read(color_path(i))?
+    let file = gpu.layer_file(bytes)?
+    assert gpu.Gpu.layer(0, i, bytes[file.first..])
+    if gpu.Gpu.poll_input() == 1 { return }
+    // Call loading_frame here, at most once per display frame.
+}
+```
+
+- **Order.** Any order works, also with `upload`, `meshes` and `params` in between.
+  `frame` returns false until every layer is filled, for example with
+  `frame needs every layer: array 1 layer 3 is empty, 12 in total`.
+- **Checks.** Sizes, formats, layer counts and mip counts are checked before a device
+  opens. Each `layer` call checks both indices, the byte count and that the layer is
+  still empty. A rejected call changes nothing.
+- **Steps.** `layer` copies its data and returns while the GPU still reads the copy.
+  The host keeps at most three copies, so it needs little memory beside the textures.
+  `loading_frame` waits for the display in a window. Call it when about 16 ms have
+  passed, as [the example](layers/main.blood) does, not after every layer.
+
+### Choose a format
+
+| Format | Bytes for 2048 x 2048 with mips | Mip levels | Use it for |
+| --- | --- | --- | --- |
+| `FORMAT_RGBA8` | 22.4 MB on the GPU, 16.8 MB passed | Host (`levels: 0`) or caller | Exact data, or no support for the others |
+| `FORMAT_BC7` | 5.6 MB | Caller | Color, with or without alpha |
+| `FORMAT_BC5` | 5.6 MB | Caller | Two independent channels, such as normal x and y |
+
+All three are linear: a shader reads the stored values, as with `surface`. BC7 and BC5
+sides must be multiples of four. A BC5 shader computes the third normal component from
+the other two. See [the example's shader](layers/scene.frag).
+
+A device that cannot sample a format makes `surface_layers` return false before a
+window opens, with `GPU does not support BC7 textures (array 0)`. Call it again with
+`FORMAT_RGBA8` and `levels: 0` for that array, and pass uncompressed layers. The host
+asks SDL, which asks Vulkan for the format and Metal for
+`supportsBCTextureCompression`. `./host/check` hides both formats from the probe on
+Linux to test this path.
+
+### Keep some layers exact
+
+Compression changes values slightly, and filtering blends neighbors. Neither may happen
+to depths packed into color bytes. Put such layers in a third array with
+`FORMAT_RGBA8` and `levels: 1`, and read it with `texelFetch`.
+
+| Array | GLSL and Vulkan | Metal | Without this array |
+| --- | --- | --- | --- |
+| 0 | `set=2, binding=0` | `texture(0)`, `sampler(0)` | always present |
+| 1 | `set=2, binding=1` | `texture(1)`, `sampler(1)` | always present |
+| Shadow atlas | `set=2, binding=2` | `texture(2)`, `sampler(2)` | slot unused |
+| 2 | `set=2, binding=3` | `texture(3)`, `sampler(3)` | slot unused |
+
+The third array stays at binding 3 with and without shadows. Do not declare binding 2
+in a session without shadows. Existing shaders work unchanged, because sessions with
+two arrays bind exactly what they did before.
+
+### Compress a layer
+
+[The tool](compress/main.blood) turns one RGBA8 layer into a DDS file that
+`gpu.layer_file` and ImageMagick read. It is a build step. No app links it.
+Raw input is what `surface` takes, so `--layer` can pick from an existing buffer file.
+
+```sh
+cd host
+blood build compress.main --release -o target/compress
+magick stone.png -depth 8 rgba:stone.rgba
+target/compress --size 2048x2048 stone.rgba stone.dds
+target/compress --size 2048x2048 --format bc5 --quality best stone-normal.rgba stone-normal.dds
+target/compress --size 2048x2048 --layer 7 all-layers.rgba seventh.dds
+target/compress --decode stone.dds shown.rgba
+```
+
+It prints one JSON line with the peak signal-to-noise ratio of red, green, blue and
+alpha in decibels. Higher is closer, and `null` means exact or not stored. Mip levels
+average the stored values, like those from the host. A test allows two steps of 255
+between them.
+
+`--quality` is `fast`, `normal` or `best`. A noisy 2048 x 2048 BC7 layer took 1.8, 3.2
+and 6.4 seconds on one desktop CPU core, for 37.8, 38.0 and 38.2 dB in red. Run one
+process per layer to use all cores, for example with `xargs -P 8`.
+
+The same input gives the same file. Compare these SHA-256 sums after `./host/check` to
+see whether another machine agrees. They come from Linux on x86-64.
+
+```text
+770d87e75c99e0592cfc7c74d897e6e7cbb05700db31651129948b570691e3e3  host/target/layers3/bc7.dds
+00602e338b12d5343b83dc96eb8c436892469570ae5a0209c46612e7dd4f9de7  host/target/layers3/bc5.dds
+```
+
+BC7 encoding and decoding use four unmodified files from
+[bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) at commit
+`b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`, by Richard Geldreich, Jr., under the MIT
+license or public domain. [The license](compress/bc7enc/LICENSE) is stored beside them.
+It also names parts of that repository that are not included here.
+
+### Move from two buffers to layers
+
+1. Leave the shaders alone. Arrays 0 and 1 keep their bindings.
+2. Write each layer to its own file with the tool. Keep the layer numbers, or let each
+   scene number only the layers it uses and change them in its vertex data.
+3. Replace `surface(capacity, target, window, size, first, size, second)` with
+   `surface_layers(capacity, target, window, true, arrays)`. Pass `false` for
+   `surface_no_cull`. Then call `layer` once per file.
+4. Call `poll_input` between layers, and `loading_frame` once per display frame.
+5. Move layers that must stay exact to a third array, and read them at binding 3. The
+   layers after them in arrays 0 and 1 move up, so update the layer numbers you use.
+6. Decide what to load where BC7 is missing. To switch in small steps, start with
+   `FORMAT_RGBA8` and `levels: 0` everywhere. That draws the same pixels as `surface`.
+
+`./host/check` compares every texel of both paths. The example keeps twelve materials
+on disk and loads six per scene. Space switches scenes.
+
+```sh
+sh host/layers/build.sh
+host/target/layers/layers host/target/layers/materials
+```
+
+### Measure both ways
+
+`./host/layers-measure` loads 90 layers of 2048 x 2048 from two buffers and from 90
+files in fresh processes, in about a minute. It needs 1.6 GB of disk and deletes its
+files. This is one Linux desktop with a Radeon RX 6800 series GPU that other programs
+also used. Each value is the median of ten runs with the lowest and highest.
+
+| | Two RGBA8 buffers | 90 BC7 and BC5 layers |
+| --- | --- | --- |
+| On disk | 1510 MB | 503 MB |
+| GPU memory | 2148 MB | 542 MB (542 to 548) |
+| First file to first frame, read from disk | 2295 ms (1820 to 2834) | 390 ms (317 to 520) |
+| The same with cached files | 1586 ms (1421 to 2011) | 88 ms (74 to 101) |
+| Longest step, read from disk | 827 ms (664 to 1145) | 12 ms (5 to 27) |
+| Longest step with cached files | 553 ms (476 to 965) | 2.4 ms (2.2 to 3.7) |
+
+`surface_layers` allocates every texture at once. It usually takes a few milliseconds,
+but one run in an earlier pass took 355 ms on this shared GPU.
 
 ## Cast shadows from a point light
 

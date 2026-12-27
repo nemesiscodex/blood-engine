@@ -1,0 +1,105 @@
+namespace layers
+
+// Load 90 layers of 2048 x 2048 in two arrays of 45, from two whole buffers or layer by layer.
+
+priv const WIDE: u64 = 2048
+priv const EACH: u64 = 45
+
+// One noisy layer that neither the file system nor the encoder can shrink to nothing.
+priv fn write_source(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.with_capacity<u8>(4 * WIDE * WIDE)
+    let state: u64 = 1
+    for y in 0..WIDE {
+        for x in 0..WIDE {
+            for channel in 0..3 {
+                state = state * 48271 % 2147483647
+                out.push(((x + 2 * y) / 32 % 200 + channel * 10 + state % 32).to_u8())
+            }
+            out.push(255)
+        }
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+/// Longest time between two moments at which a loading frame could be shown.
+priv struct Steps {
+    start: u64
+    last: u64
+    longest: u64 = 0
+    name: str = ""
+    call: u64 = 0 // The longest step that is a GPU call. A caller could split its file reads.
+}
+
+priv fn step(mut steps: Steps, name: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !name.starts_with("read") { steps.call = std.num.max(steps.call, now - steps.last) }
+    if now - steps.last > steps.longest {
+        steps.longest = now - steps.last
+        steps.name = name.clone()
+    }
+    steps.last = now
+}
+
+priv fn wide(format: u32) -> gpu.TextureArray {
+    let size = gpu.ImageSize { width: WIDE.to_u32(), height: WIDE.to_u32() }
+    gpu.TextureArray { size, layers: EACH.to_u32(), format, levels: 12 }
+}
+
+priv fn load_buffers(dir: str, t: gpu.Target, mut steps: Steps) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.sys.Fs.read("$dir/first.rgba")?
+    step(mut steps, "read a buffer")
+    let second = std.sys.Fs.read("$dir/second.rgba")?
+    step(mut steps, "read a buffer")
+    let size = gpu.ImageSize { width: WIDE.to_u32(), height: WIDE.to_u32() }
+    if !gpu.Gpu.surface(6, t, false, size, first, size, second) { return false }
+    step(mut steps, "surface")
+    true
+}
+
+priv fn load_layers(dir: str, t: gpu.Target, mut steps: Steps) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let arrays = [wide(gpu.FORMAT_BC7), wide(gpu.FORMAT_BC5)]
+    if !gpu.Gpu.surface_layers(6, t, false, true, arrays) { return false }
+    step(mut steps, "surface_layers")
+    for i in 0..2 * EACH {
+        let name = if i % 2 == 0 { "bc7" } else { "bc5" }
+        let bytes = std.sys.Fs.read("$dir/$name-${i / 2}.dds")?
+        step(mut steps, "read a layer")
+        let file = gpu.layer_file(bytes)?
+        if !gpu.Gpu.layer((i % 2).to_u32(), (i / 2).to_u32(), bytes[file.first..]) { return false }
+        step(mut steps, "layer")
+    }
+    true
+}
+
+priv fn milliseconds(nanoseconds: u64) -> str { "${nanoseconds / 1_000_000}.${nanoseconds / 100_000 % 10}" }
+
+// Switch from a tiny scene to the large one, as a running program would, and print one JSON
+// line. The clock runs from before the first file opens until the first frame is read back.
+priv fn measure(dir: str, by_layer: bool) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let t = gpu.Target { width: 256, height: 256, r: 0.0, g: 0.0, b: 0.0 }
+    let rgb = Vec.filled<u8>(3 * 256 * 256, 0)
+    let one = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    // Drawing once warms up the driver. Keep only the triangles of the first tile.
+    let quad = tiles()[..6 * 16].to_vec()
+    if !gpu.Gpu.surface(6, t, false, one, white, one, white) { return false }
+    defer gpu.Gpu.close()
+    if !gpu.Gpu.upload(quad) || !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3 * 256 * 256)) { return false }
+    if !gpu.Gpu.unload() { return false }
+    let before = memory.gpu_memory()
+
+    let now = std.sys.Clock.now()
+    let steps = Steps { start: now, last: now }
+    let loaded = if by_layer { load_layers(dir, t, mut steps)? } else { load_buffers(dir, t, mut steps)? }
+    if !loaded || !gpu.Gpu.upload(quad) { return false }
+    if !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3 * 256 * 256)) { return false }
+    step(mut steps, "first frame")
+    let total = steps.last - steps.start
+
+    // Freed staging memory leaves the driver's pools with a later submission.
+    if !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3 * 256 * 256)) { return false }
+    let after = memory.gpu_memory()
+    let held = if before is .Some(a) && after is .Some(b) && b >= a { "${(b - a) / 1_000_000}" } else { "null" }
+    std.sys.Stdio.write_out("{\"ms\":${milliseconds(total)},\"longest_ms\":${milliseconds(steps.longest)},\"longest\":\"${steps.name}\",\"call_ms\":${milliseconds(steps.call)},\"gpu_mb\":$held}\n")?
+    true
+}

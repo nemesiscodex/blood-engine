@@ -1,0 +1,5 @@
+Package {
+    name: "layers"
+    entry: "layers.main"
+    deps: [Dep { name: "gpu", allow_ffi: true }, Dep { name: "memory" }]
+}

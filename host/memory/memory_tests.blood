@@ -1,4 +1,4 @@
-namespace scenes
+namespace memory
 
 test "a GPU client's VRAM and GTT add up in bytes" {
     let found = client("pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t6\ndrm-total-vram:\t3 MiB\ndrm-total-gtt:\t2 KiB\ndrm-resident-vram:\t9 MiB\ndrm-memory-vram:\t3 MiB\n")

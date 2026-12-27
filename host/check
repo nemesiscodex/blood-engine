@@ -120,6 +120,19 @@ test "$(wc -c <target/scene/first.ppm)" -eq 6220817
 # needs a driver that reports it in /proc, such as amdgpu. Others only check the pixels.
 sh scenes/build.sh
 target/scenes/scenes --offscreen
+# Encoded layers must load into both scenes of the example, the same way every time, and
+# without block compression the example must fall back to its sources.
+sh layers/build.sh
+for scene in 0 1; do
+    target/layers/layers target/layers/materials --offscreen "$scene" "target/layers/$scene.ppm"
+    target/layers/layers target/layers/materials --offscreen "$scene" "target/layers/repeat.ppm"
+    cmp "target/layers/$scene.ppm" target/layers/repeat.ppm
+    test "$(wc -c <"target/layers/$scene.ppm")" -eq 2880016
+done
+if [ "$(uname -s)" = Linux ]; then
+    LD_PRELOAD=target/layers2/no_blocks.so target/layers/layers target/layers/materials --offscreen 0 target/layers/plain.ppm
+    test "$(wc -c <target/layers/plain.ppm)" -eq 2880016
+fi
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

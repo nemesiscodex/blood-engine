@@ -1,4 +1,4 @@
-namespace scenes
+namespace memory
 
 // Linux drivers such as amdgpu and i915 report what one open GPU client holds in
 // /proc/self/fdinfo. The NVIDIA proprietary driver and macOS do not.
@@ -35,7 +35,7 @@ priv fn client(text: str) -> Client {
 }
 
 /// Bytes of GPU memory this process holds, or .None when the system does not report it.
-priv fn gpu_memory() -> Option<u64> needs { std.sys.Fs } {
+pub fn gpu_memory() -> Option<u64> needs { std.sys.Fs } {
     // Only Linux has this directory.
     let .Ok(entries) = try std.sys.Fs.list("/proc/self/fdinfo") else { return .None }
     let seen: Vec<str> = []

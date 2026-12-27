@@ -1,0 +1,185 @@
+namespace layers
+
+// Twelve materials on disk, two scenes that use six each. Every material is stored once and a
+// scene opens only its own files, one layer at a time.
+
+priv const WIDTH: u32 = 1200
+priv const HEIGHT: u32 = 800
+priv const TILES: u64 = 6
+
+// Three materials belong to both scenes.
+priv const SCENES: [[u64; 6]; 2] = [[0, 1, 2, 3, 4, 5], [7, 3, 9, 1, 11, 5]]
+
+priv fn target() -> gpu.Target { gpu.Target { width: WIDTH, height: HEIGHT, r: 0.08, g: 0.09, b: 0.11 } }
+
+// Three by two tiles with a gap. Each vertex holds 16 floats, the tile's layer in the seventh.
+priv fn tiles() -> Vec<f32> {
+    let corners: [f32; 12] = [0.0,0.0, 1.0,0.0, 1.0,1.0, 0.0,0.0, 1.0,1.0, 0.0,1.0]
+    let data = Vec.filled<f32>(TILES * 6 * 16, 0.0)
+    for tile in 0..TILES {
+        for i in 0..6 {
+            let at = 16 * (6 * tile + i)
+            let u = corners[2 * i]
+            let v = corners[2 * i + 1]
+            data[at] = -0.96 + 0.64 * ((tile % 3).to_f32() + u)
+            if u == 1.0 { data[at] -= 0.02 }
+            data[at + 1] = -0.96 + 0.97 * ((tile / 3).to_f32() + v)
+            if v == 1.0 { data[at + 1] -= 0.03 }
+            data[at + 2] = 0.5
+            data[at + 3] = 1.0
+            data[at + 4] = u
+            data[at + 5] = 1.0 - v
+            data[at + 6] = tile.to_f32()
+        }
+    }
+    data
+}
+
+/// Keeps a window answering while files load.
+@derive(Copy)
+priv struct Loading {
+    window: bool
+    shown: u64 = 0 // When the loading picture was last presented.
+    closed: bool = false
+}
+
+// Between two layers, read events, and once per display frame show how far loading got.
+// Presenting after every layer would wait for the display each time. False ends loading.
+priv fn between(mut loading: Loading, done: u64, steps: u64) -> bool needs { gpu.Gpu, std.sys.Clock } {
+    if !loading.window { return true }
+    if gpu.Gpu.poll() == 1 { loading.closed = true }
+    if loading.closed { return false }
+    let now = std.sys.Clock.now()
+    if now - loading.shown < 16_000_000 { return true }
+    loading.shown = now
+    let white = gpu.ImageSize { width: 1, height: 1 }
+    let width = (done * (WIDTH - 200).to_u64() / steps).to_u32() + 1
+    let bar = gpu.Rect { x: 100, y: HEIGHT - 60, width, height: 8 }
+    let none = std.bytes.Bytes.new()
+    gpu.Gpu.loading_paint(bar, white, [230, 230, 230, 255]) && gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+}
+
+priv fn array(format: u32, levels: u32) -> gpu.TextureArray {
+    let size = gpu.ImageSize { width: SIDE.to_u32(), height: SIDE.to_u32() }
+    gpu.TextureArray { size, layers: TILES.to_u32(), format, levels }
+}
+
+// Read one encoded layer and check that it matches the array it goes into.
+priv fn fill(index: u32, layer: u32, array: gpu.TextureArray, path: str) -> bool needs { gpu.Gpu, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    let file = gpu.layer_file(bytes)?
+    if file.format != array.format || file.levels != array.levels { fail std.Malformed { at: 0 } }
+    gpu.Gpu.layer(index, layer, bytes[file.first..])
+}
+
+// Open a scene and fill its layers. The session may hold a window from the scene before.
+priv fn load(dir: str, scene: u64, mut loading: Loading) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Heights keep one exact level. SIDE has nine levels down to one pixel.
+    let arrays = [array(gpu.FORMAT_BC7, 9), array(gpu.FORMAT_BC5, 9), array(gpu.FORMAT_RGBA8, 1)]
+    let capacity = TILES * 6
+    let compressed = gpu.Gpu.surface_layers(capacity, target(), loading.window, true, arrays)
+    if !compressed {
+        // Without block compression, load the sources and let the host make their mip levels.
+        if !gpu.error_text().starts_with("GPU does not support") { return false }
+        arrays[0] = array(gpu.FORMAT_RGBA8, 0)
+        arrays[1] = array(gpu.FORMAT_RGBA8, 0)
+        if !gpu.Gpu.surface_layers(capacity, target(), loading.window, true, arrays) { return false }
+    }
+    if !gpu.Gpu.upload(tiles()) { return false }
+    for tile in 0..TILES {
+        let material = SCENES[scene][tile]
+        let layer = tile.to_u32()
+        if compressed {
+            if !fill(0, layer, arrays[0], "$dir/color-$material.dds")? { return false }
+            if !fill(1, layer, arrays[1], "$dir/normal-$material.dds")? { return false }
+        } else {
+            if !gpu.Gpu.layer(0, layer, std.sys.Fs.read("$dir/color-$material.rgba")?) { return false }
+            if !gpu.Gpu.layer(1, layer, std.sys.Fs.read("$dir/normal-$material.rgba")?) { return false }
+        }
+        if !gpu.Gpu.layer(2, layer, std.sys.Fs.read("$dir/height-$material.rgba")?) { return false }
+        if !between(mut loading, tile + 1, TILES) { return false }
+    }
+    true
+}
+
+// Show both scenes in a window. Space switches. smoke draws three frames of each and stops.
+priv fn show(dir: str, smoke: bool) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let loading = Loading { window: true }
+    let none = std.bytes.Bytes.new()
+    let scene: u64 = 0
+    defer gpu.Gpu.close()
+    loop {
+        if !load(dir, scene, mut loading)? { return loading.closed }
+        let frames: u64 = 0
+        loop {
+            let event = gpu.Gpu.poll()
+            if event == 1 { return true }
+            if event == 2 || (smoke && frames == 3) { break }
+            if !gpu.Gpu.frame(true, mut none.slice_mut(0, 0)) { return false }
+            frames += 1
+        }
+        if smoke && scene == 1 { return true }
+        scene = 1 - scene
+        if !gpu.Gpu.unload() { return false }
+    }
+}
+
+// Draw one scene without a window into a binary PPM file.
+priv fn picture(dir: str, scene: u64, output: str) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let loading = Loading { window: false }
+    defer gpu.Gpu.close()
+    if !load(dir, scene, mut loading)? { return false }
+    let len = 3 * WIDTH.to_u64() * HEIGHT.to_u64()
+    let rgb = Vec.filled<u8>(len, 0)
+    if !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, len)) { return false }
+    let out = std.bytes.Bytes.with_capacity(len + 16)
+    out.push_str("P6\n$WIDTH $HEIGHT\n255\n")
+    out.push_bytes(rgb)
+    std.sys.Fs.write(output, out.view_of().to_vec())?
+    true
+}
+
+priv const USAGE: str = "layers DIR [--smoke]           show both scenes, Space switches, Escape closes
+layers DIR --offscreen 0|1 OUT.ppm
+layers --make DIR              write the source layers that build.sh encodes
+layers --measure-source FILE   write one 2048 x 2048 layer for ./host/layers-measure
+layers --measure buffers|layers DIR"
+
+priv fn run(args: [str]) -> u8 needs { gpu.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let done = if args.len() == 1 && !args[0].starts_with("--") {
+        show(args[0], false)?
+    } else if args.len() == 2 && args[1] == "--smoke" {
+        show(args[0], true)?
+    } else if args.len() == 4 && args[1] == "--offscreen" && (args[2] == "0" || args[2] == "1") {
+        picture(args[0], if args[2] == "1" { 1 } else { 0 }, args[3])?
+    } else if args.len() == 2 && args[0] == "--make" {
+        write_materials(args[1])?
+        true
+    } else if args.len() == 2 && args[0] == "--measure-source" {
+        write_source(args[1])?
+        true
+    } else if args.len() == 3 && args[0] == "--measure" && (args[1] == "buffers" || args[1] == "layers") {
+        measure(args[2], args[1] == "layers")?
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
+    }
+    if done { return 0 }
+    std.sys.Stdio.eprintln("GPU call failed: ${gpu.error_text()}")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gpu.Gpu } {
+        run(std.os.args()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot read or write a layer file")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("a layer file is wrong at byte $at")
+                1
+            },
+        }
+    }
+}

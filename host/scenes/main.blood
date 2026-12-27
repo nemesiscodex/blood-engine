@@ -150,11 +150,11 @@ priv fn switch_scenes(window: bool, frames: u64) -> End needs { gpu.Gpu, std.sys
                 return .GpuFailed
             }
         }
-        let loaded = gpu_memory()
+        let loaded = memory.gpu_memory()
         if !gpu.Gpu.unload() { return .GpuFailed }
         loading.width = target(scene).width
         loading.height = target(scene).height
-        let after = gpu_memory()
+        let after = memory.gpu_memory()
         if loaded is .Some(bytes) && after is .Some(free) {
             std.sys.Stdio.eprintln("load $i: scene $scene holds ${megabytes(bytes)} MiB, ${megabytes(free)} MiB after unload")
             if held.len() == scene { held.push(bytes) }

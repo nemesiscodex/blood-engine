@@ -1,0 +1,64 @@
+namespace layers
+
+priv const SIDE: u64 = 256
+priv const MATERIALS: u64 = 12
+
+/// The three source layers of one material, SIDE x SIDE RGBA8 each.
+priv struct Material {
+    color: Vec<u8>
+    /// Tangent-space x and y of the normal in red and green, 128 for zero.
+    normal: Vec<u8>
+    /// Height from 0 to 1 as a 24-bit integer, red the highest byte. One changed bit in red
+    /// moves the surface, so this layer must stay uncompressed.
+    height: Vec<u8>
+}
+
+// Waves that repeat at the edges. Whole numbers of periods differ per material.
+priv fn height_at(material: u64, x: u64, y: u64) -> f64 {
+    let turn = std.f64.TAU / SIDE.to_f64()
+    let u = turn * (x % SIDE).to_f64()
+    let v = turn * (y % SIDE).to_f64()
+    let a = (1 + material % 4).to_f64()
+    let b = (2 + material / 4 * 2).to_f64()
+    let bend = std.f64.sin(b * v)
+    0.5 + 0.3 * std.f64.sin(a * u + 1.5 * bend) + 0.2 * std.f64.sin((a + b) * v + std.f64.sin(2.0 * u))
+}
+
+priv fn byte(value: f64) -> u8 { std.f64.clamp(value * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+
+priv fn material(index: u64) -> Material {
+    let out = Material { color: [], normal: [], height: [] }
+    let hue = std.f64.TAU * index.to_f64() / MATERIALS.to_f64()
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let h = height_at(index, x, y)
+            for channel in 0..3 {
+                let tint = 0.55 + 0.4 * std.f64.cos(hue - std.f64.TAU * channel.to_f64() / 3.0)
+                out.color.push(byte(tint * (0.35 + 0.65 * h)))
+            }
+            out.color.push(255)
+            // The slope over two pixels, steep enough to see.
+            let dx = 12.0 * (height_at(index, x + SIDE - 1, y) - height_at(index, x + 1, y))
+            let dy = 12.0 * (height_at(index, x, y + SIDE - 1) - height_at(index, x, y + 1))
+            let length = std.f64.hypot(std.f64.hypot(dx, dy), 1.0)
+            out.normal.push(byte(0.5 + 0.5 * dx / length))
+            out.normal.push(byte(0.5 + 0.5 * dy / length))
+            out.normal.push(0)
+            out.normal.push(255)
+            let packed = (h * 16_777_215.0).to_u64()
+            for shift in [16u64, 8, 0] { out.height.push((packed >> shift & 255).to_u8()) }
+            out.height.push(255)
+        }
+    }
+    out
+}
+
+// Write the source layers. build.sh encodes the color and normal ones.
+priv fn write_materials(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for index in 0..MATERIALS {
+        let m = material(index)
+        std.sys.Fs.write("$dir/color-$index.rgba", m.color)?
+        std.sys.Fs.write("$dir/normal-$index.rgba", m.normal)?
+        std.sys.Fs.write("$dir/height-$index.rgba", m.height)?
+    }
+}
