@@ -1,7 +1,8 @@
 # Optional SDL3 host
 
 This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood),
-a [viewer](viewer/main.blood) and an [offscreen upload probe](probe/main.blood).
+a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood) and an
+[instancing example](instances/main.blood).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -309,6 +310,164 @@ Omit `faces` for all six. Ranges must be ascending, disjoint whole triangles.
 An invalid selection leaves the previous one intact. A patch preserves it.
 A full upload or `Gpu.casters([])` leaves the atlas clear (1) on the next frame.
 See `probe/shadow.blood` for a complete readback test.
+
+## Draw many copies and skinned figures
+
+`upload` stores every triangle corner of every copy. For repeated scenery and
+animated figures, upload each mesh once with indices and place copies of it.
+The GPU then applies the transforms and joints, in the main pass and in every
+shadow face. Old and new calls work side by side in one frame, so you can move
+one mesh at a time.
+
+| Call | When | What it sends |
+| --- | --- | --- |
+| `meshes` | Once per scene | Vertices, indices, joint weights and room for instances |
+| `instances` | When the scene changes | One transform, mesh and four numbers per copy |
+| `patch_instances` | When a copy moves | Only the copies you pass |
+| `joints` | Every animated frame | 12 floats per joint you pass |
+| `visible` | When the camera view changes | Indices of the copies to draw |
+| `visible_casters` | When the light or copies move | Indices with a face mask |
+
+Uploads travel with the next `frame`. A frame without changes sends nothing.
+Every call returns false for bad input and changes nothing. Read the reason
+right away with `gpu.error_text()`, for example
+`mesh 3 index 40 is 25, but the mesh has 24 vertices`.
+
+See [the example](instances/main.blood) for 7,000 copies of 200 meshes and four
+skinned figures. From the repository root:
+
+```sh
+sh host/instances/build.sh
+host/target/scene/instances
+host/target/scene/instances --offscreen host/target/scene/one.ppm
+```
+
+Without arguments it opens a window. Escape closes it. `--smoke` stops after
+three frames.
+
+### Move one mesh from upload to instances
+
+1. **Shader inputs.** Include [instance.glsl](gpu/instance.glsl) after
+   `#version` in a copy of your surface vertex shader. Locations 0 to 3, the
+   uniform block and all outputs stay the same, so the fragment shader does not
+   change. Replace world positions with the instance transform.
+
+   ```glsl
+   #version 450
+   #include "instance.glsl"
+   layout(location=0) in vec4 position;
+   layout(location=1) in vec4 normal;
+   layout(set=1,binding=0) uniform Params { vec4 data[8]; };
+
+   void main() {
+       mat3x4 m = instance_transform();
+       vec3 world = vec4(position.xyz, 1) * m;
+       vec3 facing = normalize(instance_normal(m, normal.xyz));
+       vec4 numbers = instance_values();
+       // Continue as before with world and facing.
+   }
+   ```
+
+   Do the same for `shadow.vert` if the session has shadows. The include file
+   adds one `uint` at location 4. With `SKINNED` it adds joints at location 5
+   and weights at location 6. Instances and joints are storage buffers in set 0,
+   bindings 0 and 1. Do not use those locations or set 0 yourself.
+2. **Compile.** One command builds the rigid and the skinned variant for the
+   current platform. Run it for the surface and, with shadows, for the shadow
+   shader. Extra arguments go to glslc.
+
+   ```sh
+   sh "$src/instance.sh" "$src" surface shaders/placed.vert target
+   sh "$src/instance.sh" "$src" shadow shaders/shadow_placed.vert target
+   ```
+
+   This writes `instanced.vert`, `skinned.vert`, `shadow_instanced.vert` and
+   `shadow_skinned.vert` with the platform suffix. The host loads only the
+   variants your meshes need. On macOS the script passes `-DMSL`, which moves
+   the storage buffers behind the uniform buffer.
+3. **Geometry.** Take the triangle list in model space, before you apply the
+   copy's transform. `index_vertices` merges equal vertices.
+
+   ```blood
+   let shape = gpu.index_vertices(triangles)?
+   let mesh = gpu.Mesh {
+       first_index: 0, index_count: shape.indices.len().to_u32(),
+       first_vertex: 0, vertex_count: (shape.vertices.len() / 16).to_u32(),
+   }
+   assert gpu.Gpu.meshes([mesh], shape.vertices, shape.indices, [], 100, 0)
+   ```
+
+   All meshes share one vertex list and one index list. A mesh's indices start
+   at zero for its own `first_vertex`. Pass every mesh in one call, because the
+   next call replaces them.
+4. **Copies.** Give each copy its transform, three rows of four with the
+   translation last. `values` carries what used to differ per copy in the vertex
+   data, such as a tint or texture layer.
+
+   ```blood
+   let copies = [gpu.Instance {
+       transform: [1.0,0.0,0.0,x, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,z], mesh: 0,
+   }]
+   assert gpu.Gpu.instances(copies)
+   ```
+
+5. **Selection.** `instances` shows everything and casts nothing. Choose copies
+   per frame instead of spans and casters. Neither call uploads vertices.
+
+   ```blood
+   assert gpu.Gpu.visible([0, 4, 5])
+   assert gpu.Gpu.visible_casters([gpu.InstanceCaster { instance: 4, faces: 5 }])
+   ```
+
+   Keep copies of one mesh next to each other. Each run of neighbors becomes one
+   draw call.
+6. **Remove the old copy** from the uploaded list. A session without any
+   uploaded list can open with a capacity of 3.
+
+### Animate a skinned mesh
+
+Set `Mesh.joints` and pass one `gpu.Skin` per vertex. Skins belong to the first
+vertices of the list, so put skinned meshes first. `gpu.skin` rounds four weights
+to the stored form. Reserve joints for every figure in `meshes`. Figures can share
+a mesh with different joints, or share joints by using the same `first_joint`.
+
+Each frame, pass `joint * inverse_bind` for each joint, laid out like an instance
+transform. This moves the second of two figures with 57 joints each.
+
+```blood
+assert gpu.Gpu.joints(57, pose)
+```
+
+The vertex shader skins once per pass that draws the figure. The alternative, a
+compute pass that writes posed vertices, needs 64 bytes per vertex and figure and
+one more shader. On a desktop GPU four figures in seven views add well under a
+millisecond without it.
+
+### Order and limits
+
+- Opaque instances draw after the opaque spans that come first and before the
+  first premultiplied span. The first premultiplied instance and all after it
+  draw after every span. Blended spans and blended instances cannot be sorted
+  into each other.
+- `cull_back` and `premultiplied` belong to a mesh. For a model with opaque and
+  transparent parts, use two meshes and two instances with the same transform.
+- A mirrored transform reverses the winding. Store a mirrored mesh instead.
+- The limits are 2^20 instances, 2^20 joints in total and 256 joints per mesh.
+- Vertices keep 16 floats and indices are 32 bits wide.
+- The host does not check that transforms and joints are finite numbers.
+
+### Measure both paths
+
+`./host/instances-measure` builds the example and draws the same two scenes
+through `upload` and through instances at 1920 × 1080. It prints time, memory and
+the number of differing pixels for three passes in about half a minute. Frame
+times include the picture readback, which the empty frame shows alone. When the
+empty frame's 90% value is far above its 10% value, another program used the GPU.
+Then compare the values marked quiet, or close that program and repeat.
+
+A few silhouette pixels can differ because the CPU and GPU round transforms
+differently. `./host/check` compares scenes whose transforms are exact and
+requires identical bytes.
 
 ## Process the frame before display and capture
 
