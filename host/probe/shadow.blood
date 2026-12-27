@@ -1,0 +1,123 @@
+namespace probe
+
+// Use the ordinary two-sampler shaders for the disabled session.
+priv fn reject_disabled_shadows() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    defer gpu.Gpu.close()
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 0.0))
+    assert !gpu.Gpu.casters([])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 3 }])
+}
+
+// Start at x = -1 for full coverage. Flip x for a clockwise caster.
+priv fn shadow_triangle(mut data: Vec<f32>, x: f32, z: f32, tag: f32) {
+    let xs = [x, -3.0 * x, x]
+    let ys: [f32; 3] = [-1.0, -1.0, 3.0]
+    let receiver: f32 = if tag == 0.0 { 1.0 } else { 0.0 }
+    for i in 0..3 {
+        let vertex: [f32; 16] = [
+            xs[i], ys[i], z, 1.0, tag,0.0,0.0,0.0, receiver,2.0,0.0,0.0, 0.0,0.0,4.0,0.0,
+        ]
+        for value in vertex { data.push(value) }
+    }
+}
+
+// Red identifies the winning caster, or zero for clear. The receiver alone
+// should contribute green and blue from the two original array samplers.
+priv fn atlas_matches(red: [u8; 6]) -> bool needs { gpu.Gpu } {
+    let rgb = Vec.filled<u8>(18, 0)
+    for depth in [false, true] {
+        assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 18))
+        for i in 0..6 {
+            if rgb[3 * i] != red[i] || rgb[3 * i + 1] != 90 || rgb[3 * i + 2] != 180 { return false }
+        }
+    }
+    true
+}
+
+priv fn shadow_faces(samples: u32, size: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width: 3, height: 2, r: 0.0, g: 0.0, b: 0.0, samples, shadow_size: size }
+    let s = gpu.ImageSize { width: 1, height: 1 }
+    let a: [u8; 8] = [0,90,0,255, 0,0,0,255]
+    let b: [u8; 8] = [0,0,0,255, 0,0,180,255]
+    if samples == 1 {
+        assert gpu.Gpu.surface(9, target, false, s, a, s, b)
+    } else {
+        assert gpu.Gpu.surface_no_cull(9, target, false, s, a, s, b)
+    }
+    defer gpu.Gpu.close()
+    let near = gpu.Caster { first: 3, count: 3, faces: 21 } // Faces 0, 2 and 4.
+    let far = gpu.Caster { first: 6, count: 3 }
+    assert !gpu.Gpu.casters([])
+    assert !gpu.Gpu.casters([near])
+    let data = Vec.with_capacity<f32>(9 * 16)
+    shadow_triangle(mut data, -1.0, 0.875, 0.0)
+    shadow_triangle(mut data,  1.0, 0.5, 24.0)
+    shadow_triangle(mut data, -1.0, 0.500001, 120.0)
+    assert gpu.Gpu.upload(data)
+    let receiver = gpu.Span { first: 0, count: 3 }
+    assert gpu.Gpu.spans([receiver])
+    let params = Vec.filled<f32>(32, 0.0)
+    params[0] = 1.0
+    params[1] = size.to_f32()
+    params[31] = 1.0
+    assert gpu.Gpu.params(params)
+    assert atlas_matches([0, 0, 0, 0, 0, 0])
+
+    // The clockwise caster wins on alternating faces, even with surface depth off.
+    // The shader adds 8 from attributes and params, then 16 per face.
+    let selection = [near, far]
+    assert gpu.Gpu.casters(selection)
+    selection[0] = far
+    assert atlas_matches([32, 144, 64, 176, 96, 208])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 1, count: 3 }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 2 }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 0 }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: std.u32.MAX, count: 3 }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 3, count: std.u32.MAX }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 3, faces: 0 }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 3, faces: 64 }])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 6 }, near])
+    assert !gpu.Gpu.casters([far, near])
+    assert !gpu.Gpu.casters([gpu.Caster { first: 0, count: 3 }, gpu.Caster { first: 6, count: 6 }])
+    assert !gpu.Gpu.upload(data[..47])
+    assert !gpu.Gpu.patch(6, data[..96])
+    params[31] = 9.0
+    assert gpu.Gpu.params(params)
+    assert atlas_matches([40, 152, 72, 184, 104, 216])
+
+    // Equal depth keeps the first caster. A difference below D16 precision
+    // must then let the later, nearer caster win without changing the selection.
+    let edit = Vec.with_capacity<f32>(48)
+    shadow_triangle(mut edit, 1.0, 0.500001, 56.0)
+    assert gpu.Gpu.patch(3, edit)
+    assert atlas_matches([72, 152, 104, 184, 136, 216])
+    assert gpu.Gpu.patch(6, data[48..96])
+    assert atlas_matches([40, 56, 72, 88, 104, 120])
+    assert gpu.Gpu.casters([near])
+    assert gpu.Gpu.spans([])
+    assert gpu.Gpu.spans([receiver])
+    assert atlas_matches([72, 0, 104, 0, 136, 0])
+    assert gpu.Gpu.casters([gpu.Caster { first: 3, count: 6, faces: 32 }])
+    assert atlas_matches([0, 0, 0, 0, 0, 120])
+    assert gpu.Gpu.casters([])
+    assert atlas_matches([0, 0, 0, 0, 0, 0])
+    assert gpu.Gpu.casters([near])
+    if samples == 4 {
+        // Move the receiver's left edge across pixel zero. Resolve only the
+        // covered samples of face zero against black.
+        let partial = Vec.with_capacity<f32>(48)
+        shadow_triangle(mut partial, -0.68, 0.875, 0.0)
+        assert gpu.Gpu.patch(0, partial)
+        let rgb = Vec.filled<u8>(18, 0)
+        assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 18))
+        assert rgb[0] > 0 && rgb[0] < 72
+    }
+    assert gpu.Gpu.upload(data[..96])
+    assert !gpu.Gpu.casters([far])
+    assert gpu.Gpu.spans([receiver])
+    assert atlas_matches([0, 0, 0, 0, 0, 0])
+}

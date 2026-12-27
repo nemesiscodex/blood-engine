@@ -28,6 +28,8 @@ pub struct Target {
     pub r: f32, pub g: f32, pub b: f32
     pub samples: u32 = 1
     pub post: u32 = 0
+    /// Pixels per shadow face. Zero disables shadows. Surface sessions accept up to 2048.
+    pub shadow_size: u32 = 0
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.
@@ -46,6 +48,15 @@ pub struct ImageSize {
 pub struct Span {
     pub first: u32, pub count: u32
     pub cull_back: u32 = 0
+}
+
+/// A range of whole surface triangles and a nonempty mask of atlas faces.
+/// Bits 0 through 5 select the six tiles in row-major order.
+@repr(C)
+@derive(Copy)
+pub struct Caster {
+    pub first: u32, pub count: u32
+    pub faces: u32 = 63
 }
 
 /// Physical key masks for Gpu.keys and Gpu.pressed, named by US layout.
@@ -107,6 +118,9 @@ pub extern service Gpu {
     /// Empty draws only the clear color. Require an uploaded surface and ascending,
     /// nonoverlapping spans of whole triangles within it. Rejection preserves the selection.
     fn spans(visible: [Span]) -> bool = "gpu_spans"
+    /// Copy ascending, disjoint ranges after upload on a surface with shadows.
+    /// Empty clears all faces. Upload resets the list. Patch and rejection preserve it.
+    fn casters(casters: [Caster]) -> bool = "gpu_casters"
     /// Copy eight float4 values to uniform slot 0 of both surface stages and the
     /// optional post fragment stage for every frame.
     /// Initially zero. Reject other sessions or lengths other than 32 without changing values.

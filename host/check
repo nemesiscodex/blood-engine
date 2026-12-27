@@ -24,6 +24,14 @@ probe_shader hdr.frag target/post/surface.frag
 probe_shader post.vert target/post/post.vert
 probe_shader post.frag target/post/post.frag
 target/post/probe --post
+# The shadow receiver reads a third sampler, the six-face atlas.
+mkdir -p target/shadow
+cp target/probe target/shadow/probe
+probe_shader surface.vert target/shadow/surface.vert
+probe_shader receiver.frag target/shadow/surface.frag
+probe_shader shadow.vert target/shadow/shadow.vert
+probe_shader shadow.frag target/shadow/shadow.frag
+target/shadow/probe --shadow
 target/viewer --offscreen target/on.ppm
 target/viewer --no-depth --offscreen target/off.ppm
 target/viewer --offscreen target/repeat.ppm

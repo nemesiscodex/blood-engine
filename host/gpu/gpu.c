@@ -3,10 +3,12 @@
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
-typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post; } Target;
+typedef struct { Uint32 width, height; float r, g, b; Uint32 samples, post, shadow_size; } Target;
 typedef struct { Uint32 width, height; } ImageSize;
-typedef struct { Uint32 first, count, cull_back; } Span;
-enum { SURFACE_FLOATS = 16 };
+// Matches both Span and Caster in gpu.blood. Flags hold cull_back or the cube face bits.
+typedef struct { Uint32 first, count, flags; } Span;
+typedef struct { Span *items; size_t count, capacity; } SpanList;
+enum { SURFACE_FLOATS = 16, SHADOW_COLUMNS = 3, SHADOW_ROWS = 2, SHADOW_FACES = 6 };
 
 // One session on the main thread. No borrowed Blood storage survives a call.
 static struct {
@@ -23,12 +25,15 @@ static struct {
     SDL_GPUTransferBuffer *upload, *download, *patch;
     Uint32 patch_bytes;
     bool surface, use_spans;
-    Span *spans;
-    size_t span_count, span_capacity;
+    SpanList spans, casters;
     SDL_GPUTextureSamplerBinding images[2];
+    SDL_GPUSampler *nearest;
     // Single-sample surface outputs and the pass that combines them into color.
     SDL_GPUTextureSamplerBinding scene[2];
     SDL_GPUGraphicsPipeline *post;
+    // Six point light faces, drawn before the surface pass that samples them.
+    SDL_GPUTexture *shadow, *shadow_depth;
+    SDL_GPUGraphicsPipeline *shadow_pipeline;
     float params[32];
 } gpu;
 
@@ -43,12 +48,16 @@ void gpu_close(void) {
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
-    SDL_free(gpu.spans);
+    SDL_free(gpu.spans.items);
+    SDL_free(gpu.casters.items);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
     if (gpu.depth) SDL_ReleaseGPUTexture(dev, gpu.depth);
-    // Each pair of bindings shares one sampler.
+    if (gpu.shadow) SDL_ReleaseGPUTexture(dev, gpu.shadow);
+    if (gpu.shadow_depth) SDL_ReleaseGPUTexture(dev, gpu.shadow_depth);
+    if (gpu.shadow_pipeline) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.shadow_pipeline);
+    // Both image bindings share one sampler. The scene and shadow bindings share nearest.
     if (gpu.images[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.images[0].sampler);
-    if (gpu.scene[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.scene[0].sampler);
+    if (gpu.nearest) SDL_ReleaseGPUSampler(dev, gpu.nearest);
     if (gpu.post) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.post);
     for (int i = 0; i < 2; ++i) {
         if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
@@ -62,37 +71,33 @@ void gpu_close(void) {
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
-static SDL_GPUShader *shader(SDL_GPUShaderStage stage, bool post) {
+// Load NAME.vert or NAME.frag from beside the executable. Solid Metal shaders share one file.
+static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 uniforms, Uint32 samplers) {
     bool metal = SDL_GetGPUShaderFormats(gpu.device) & SDL_GPU_SHADERFORMAT_MSL;
     bool vertex = stage == SDL_GPU_SHADERSTAGE_VERTEX;
-    const char *filename, *entry = "main";
-    if (metal) {
-        filename = post ? (vertex ? "post.vert.metal" : "post.frag.metal")
-            : gpu.surface ? (vertex ? "surface.vert.metal" : "surface.frag.metal") : "solid.metal";
-        entry = gpu.surface ? "main0" : (vertex ? "solid_vertex" : "solid_fragment");
-    } else {
-        filename = post ? (vertex ? "post.vert.spv" : "post.frag.spv")
-            : gpu.surface ? (vertex ? "surface.vert.spv" : "surface.frag.spv")
-                          : (vertex ? "solid.vert.spv" : "solid.frag.spv");
+    const char *kind = vertex ? ".vert" : ".frag", *entry = "main";
+    if (metal && gpu.surface) entry = "main0";
+    else if (metal) {
+        kind = "";
+        entry = vertex ? "solid_vertex" : "solid_fragment";
     }
     const char *base = SDL_GetBasePath();
     char *path = NULL;
-    if (!base || SDL_asprintf(&path, "%s%s", base, filename) < 0) return NULL;
+    if (!base || SDL_asprintf(&path, "%s%s%s%s", base, name, kind, metal ? ".metal" : ".spv") < 0) return NULL;
     size_t size;
     Uint8 *code = SDL_LoadFile(path, &size);
     SDL_free(path);
     if (!code) return NULL;
     // SPIR-V starts with a five-word header. Check size and magic before passing it to the driver.
     if (!size || (!metal && (size < 20 || size % 4 || SDL_memcmp(code, "\x03\x02\x23\x07", 4)))) {
-        SDL_SetError("invalid shader: %s", filename);
+        SDL_SetError("invalid shader: %s%s", name, kind);
         SDL_free(code);
         return NULL;
     }
     SDL_GPUShader *result = SDL_CreateGPUShader(gpu.device, &(SDL_GPUShaderCreateInfo){
         .code = code, .code_size = size, .stage = stage,
         .format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
-        .entrypoint = entry, .num_uniform_buffers = gpu.surface && !(post && vertex) ? 1 : 0,
-        .num_samplers = gpu.surface && !vertex ? 2 : 0,
+        .entrypoint = entry, .num_uniform_buffers = uniforms, .num_samplers = samplers,
     });
     SDL_free(code);
     return result;
@@ -101,20 +106,31 @@ static SDL_GPUShader *shader(SDL_GPUShaderStage stage, bool post) {
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
 #define SCENE SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
 #define DEPTH SDL_GPU_TEXTUREFORMAT_D16_UNORM
+#define SHADOW SDL_GPU_TEXTUREFORMAT_R32_FLOAT
+#define SHADOW_DEPTH SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+
+// Fill the attributes of this session's vertex layout and return their count.
+static Uint32 vertex_attributes(SDL_GPUVertexAttribute attributes[4]) {
+    Uint32 count = gpu.surface ? 4 : 2;
+    Uint32 step = gpu.surface ? 4 * sizeof(float) : offsetof(Vertex, r);
+    for (Uint32 i = 0; i < count; ++i)
+        attributes[i] = (SDL_GPUVertexAttribute){
+            .location = i, .offset = i * step,
+            .format = gpu.surface ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+        };
+    return count;
+}
 
 static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode cull) {
-    SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX, false);
+    const char *name = gpu.surface ? "surface" : "solid";
+    Uint32 uniforms = gpu.surface ? 1 : 0;
+    Uint32 samplers = !gpu.surface ? 0 : gpu.target.shadow_size ? 3 : 2;
+    SDL_GPUShader *vs = shader(name, SDL_GPU_SHADERSTAGE_VERTEX, uniforms, 0);
     if (!vs) return false;
-    SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT, false);
+    SDL_GPUShader *fs = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, uniforms, samplers);
     if (fs) {
-        Uint32 count = gpu.surface ? 4 : 2;
-        Uint32 step = gpu.surface ? 4 * sizeof(float) : offsetof(Vertex, r);
         SDL_GPUVertexAttribute attributes[4];
-        for (Uint32 i = 0; i < count; ++i)
-            attributes[i] = (SDL_GPUVertexAttribute){
-                .location = i, .offset = i * step,
-                .format = gpu.surface ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-            };
+        Uint32 count = vertex_attributes(attributes);
         SDL_GPUTextureFormat format = gpu.target.post ? SCENE : COLOR;
         SDL_GPUColorTargetDescription outputs[2] = { { .format = format }, { .format = format } };
         SDL_GPUGraphicsPipelineCreateInfo info = {
@@ -154,9 +170,9 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
 }
 
 static bool post_pipeline(void) {
-    SDL_GPUShader *vs = shader(SDL_GPU_SHADERSTAGE_VERTEX, true);
+    SDL_GPUShader *vs = shader("post", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
     if (!vs) return false;
-    SDL_GPUShader *fs = shader(SDL_GPU_SHADERSTAGE_FRAGMENT, true);
+    SDL_GPUShader *fs = shader("post", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2);
     if (fs) {
         gpu.post = SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
             .vertex_shader = vs, .fragment_shader = fs,
@@ -171,6 +187,54 @@ static bool post_pipeline(void) {
     }
     SDL_ReleaseGPUShader(gpu.device, vs);
     return gpu.post != NULL;
+}
+
+static bool shadow_pipeline(void) {
+    SDL_GPUShader *vs = shader("shadow", SDL_GPU_SHADERSTAGE_VERTEX, 1, 0);
+    if (!vs) return false;
+    SDL_GPUShader *fs = shader("shadow", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
+    if (fs) {
+        SDL_GPUVertexAttribute attributes[4];
+        Uint32 count = vertex_attributes(attributes);
+        gpu.shadow_pipeline = SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
+            .vertex_shader = vs, .fragment_shader = fs,
+            .vertex_input_state = {
+                .vertex_buffer_descriptions =
+                    &(SDL_GPUVertexBufferDescription){ .pitch = SURFACE_FLOATS * sizeof(float) },
+                .num_vertex_buffers = 1, .vertex_attributes = attributes, .num_vertex_attributes = count,
+            },
+            .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            // Both sides of a triangle cast shadows.
+            .rasterizer_state = { .cull_mode = SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true },
+            .depth_stencil_state = {
+                .enable_depth_test = true, .enable_depth_write = true, .compare_op = SDL_GPU_COMPAREOP_LESS,
+            },
+            .target_info = {
+                .color_target_descriptions = &(SDL_GPUColorTargetDescription){ .format = SHADOW },
+                .num_color_targets = 1,
+                .depth_stencil_format = SHADOW_DEPTH, .has_depth_stencil_target = true,
+            },
+        });
+        SDL_ReleaseGPUShader(gpu.device, fs);
+    }
+    SDL_ReleaseGPUShader(gpu.device, vs);
+    return gpu.shadow_pipeline != NULL;
+}
+
+static bool open_shadow(void) {
+    if (!SDL_GPUTextureSupportsFormat(gpu.device, SHADOW_DEPTH, SDL_GPU_TEXTURETYPE_2D,
+                                      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
+        return SDL_SetError("GPU does not support D32_FLOAT shadow depth");
+    SDL_GPUTextureCreateInfo texture = {
+        .width = gpu.target.shadow_size * SHADOW_COLUMNS, .height = gpu.target.shadow_size * SHADOW_ROWS,
+        .layer_count_or_depth = 1, .num_levels = 1,
+        .format = SHADOW, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+    };
+    if (!(gpu.shadow = SDL_CreateGPUTexture(gpu.device, &texture))) return false;
+    texture.format = SHADOW_DEPTH;
+    texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    if (!(gpu.shadow_depth = SDL_CreateGPUTexture(gpu.device, &texture))) return false;
+    return shadow_pipeline();
 }
 
 static bool error(const char *where) {
@@ -209,6 +273,7 @@ static bool upload(const void *vertices, size_t count, bool surface) {
     if (!copy_vertices(gpu.upload, vertices, 0, (Uint32)count * vertex_size(surface), true)) return false;
     gpu.count = (Uint32)count;
     gpu.use_spans = false;
+    gpu.casters.count = 0;
     return true;
 }
 
@@ -245,29 +310,42 @@ bool gpu_patch(Uint32 first, const float *data, size_t count) {
     return copy_vertices(gpu.patch, data, first * stride, bytes, false);
 }
 
-bool gpu_spans(const Span *visible, size_t count) {
-    if (!gpu.surface || !gpu.count || (count && !visible) || count > gpu.count / 3)
-        return SDL_SetError("invalid surface session or span count");
+// Copy ascending, nonoverlapping spans of whole uploaded triangles with flags in
+// [min_flags, max_flags]. Failure preserves the list.
+static bool copy_spans(SpanList *list, const char *name, const Span *spans, size_t count,
+                       Uint32 min_flags, Uint32 max_flags) {
+    if (!gpu.surface || !gpu.count || (count && !spans) || count > gpu.count / 3)
+        return SDL_SetError("invalid surface session or %s count", name);
     Uint32 end = 0;
     for (size_t i = 0; i < count; ++i) {
-        Span s = visible[i];
-        if (s.cull_back > 1 || s.first < end || s.first % 3 || !s.count || s.count % 3 ||
+        Span s = spans[i];
+        if (s.flags < min_flags || s.flags > max_flags || s.first < end || s.first % 3 || !s.count || s.count % 3 ||
             s.first > gpu.count || s.count > gpu.count - s.first)
-            return SDL_SetError("invalid surface span at index %zu", i);
+            return SDL_SetError("invalid surface %s at index %zu", name, i);
         end = s.first + s.count;
     }
-    if (count > gpu.span_capacity) {
+    if (count > list->capacity) {
         // At most one span per triangle in a u32-sized vertex buffer.
         size_t capacity = SDL_min(count * 2, gpu.capacity / 3);
-        Span *spans = SDL_realloc(gpu.spans, capacity * sizeof(Span));
-        if (!spans) return SDL_OutOfMemory();
-        gpu.spans = spans;
-        gpu.span_capacity = capacity;
+        Span *items = SDL_realloc(list->items, capacity * sizeof(Span));
+        if (!items) return SDL_OutOfMemory();
+        list->items = items;
+        list->capacity = capacity;
     }
-    if (count) SDL_memcpy(gpu.spans, visible, count * sizeof(Span));
-    gpu.span_count = count;
+    if (count) SDL_memcpy(list->items, spans, count * sizeof(Span));
+    list->count = count;
+    return true;
+}
+
+bool gpu_spans(const Span *visible, size_t count) {
+    if (!copy_spans(&gpu.spans, "span", visible, count, 0, 1)) return false;
     gpu.use_spans = true;
     return true;
+}
+
+bool gpu_casters(const Span *casters, size_t count) {
+    if (!gpu.target.shadow_size) return SDL_SetError("casters require a surface session with shadow_size");
+    return copy_spans(&gpu.casters, "caster", casters, count, 1, (1u << SHADOW_FACES) - 1);
 }
 
 bool gpu_params(const float *values, size_t count) {
@@ -297,6 +375,8 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         return SDL_SetError("GPU target samples must be 1 or 4");
     if (target->post > 1 || (target->post && !surface))
         return SDL_SetError("GPU target post must be 0, or 1 for a surface session");
+    if (target->shadow_size > 2048 || (target->shadow_size && !surface))
+        return SDL_SetError("GPU target shadow_size must be 0, or at most 2048 for a surface session");
     SDL_GPUSampleCount samples = target->samples == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
 #ifdef SDL_PLATFORM_LINUX
     if (!window) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
@@ -339,17 +419,21 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     if (!gpu.color) goto fail;
     // Presentation and readback always consume the single-sample color texture.
     texture.format = output;
-    if (target->post) {
-        SDL_GPUSampler *nearest = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
+    if (target->post || target->shadow_size) {
+        gpu.nearest = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
             .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
             .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
             .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
             .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         });
-        if (!nearest) goto fail;
-        gpu.scene[0].sampler = gpu.scene[1].sampler = nearest;
-        for (int i = 0; i < 2; ++i)
+        if (!gpu.nearest) goto fail;
+    }
+    if (target->shadow_size && !open_shadow()) goto fail;
+    if (target->post) {
+        for (int i = 0; i < 2; ++i) {
+            gpu.scene[i].sampler = gpu.nearest;
             if (!(gpu.scene[i].texture = SDL_CreateGPUTexture(gpu.device, &texture))) goto fail;
+        }
         if (!post_pipeline()) goto fail;
     }
     texture.sample_count = samples;
@@ -565,6 +649,39 @@ static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
     return true;
 }
 
+// Draw each face into its atlas cell, left to right from the top row. Depth is cleared
+// once because the cells do not overlap.
+static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
+        .texture = gpu.shadow, .clear_color = { 1, 1, 1, 1 },
+        .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
+    }, 1, &(SDL_GPUDepthStencilTargetInfo){
+        .texture = gpu.shadow_depth, .clear_depth = 1,
+        .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
+    });
+    if (gpu.casters.count) {
+        SDL_BindGPUGraphicsPipeline(pass, gpu.shadow_pipeline);
+        SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
+        struct { float state[32], face[4]; } uniforms = { 0 };
+        SDL_memcpy(uniforms.state, gpu.params, sizeof(gpu.params));
+        int size = (int)gpu.target.shadow_size;
+        for (int face = 0; face < SHADOW_FACES; ++face) {
+            SDL_Rect cell = { face % SHADOW_COLUMNS * size, face / SHADOW_COLUMNS * size, size, size };
+            SDL_SetGPUViewport(pass, &(SDL_GPUViewport){
+                .x = (float)cell.x, .y = (float)cell.y, .w = (float)size, .h = (float)size, .max_depth = 1,
+            });
+            SDL_SetGPUScissor(pass, &cell);
+            uniforms.face[0] = (float)face;
+            SDL_PushGPUVertexUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+            for (size_t i = 0; i < gpu.casters.count; ++i) {
+                Span s = gpu.casters.items[i];
+                if (s.flags >> face & 1) SDL_DrawGPUPrimitives(pass, s.count, 1, s.first, 0);
+            }
+        }
+    }
+    SDL_EndGPURenderPass(pass);
+}
+
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     Target t = gpu.target;
     bool capture = len != 0;
@@ -587,6 +704,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
             return SDL_SubmitGPUCommandBuffer(cmd);
         }
     }
+    if (gpu.shadow) draw_shadow(cmd);
     // The second output exists only with post and clears to zero.
     SDL_GPUColorTargetInfo outputs[2] = { { .clear_color = { t.r, t.g, t.b, 1 } } };
     for (Uint32 i = 0; i <= t.post; ++i) {
@@ -606,14 +724,17 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
     if (gpu.surface) {
         SDL_BindGPUFragmentSamplers(pass, 0, gpu.images, 2);
+        if (gpu.shadow)
+            SDL_BindGPUFragmentSamplers(pass, 2,
+                &(SDL_GPUTextureSamplerBinding){ .texture = gpu.shadow, .sampler = gpu.nearest }, 1);
         SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
         SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
     }
     if (gpu.use_spans) {
         SDL_GPUGraphicsPipeline *culled = gpu.culled[depth] ? gpu.culled[depth] : bound;
-        for (size_t i = 0; i < gpu.span_count; ++i) {
-            Span s = gpu.spans[i];
-            SDL_GPUGraphicsPipeline *next = s.cull_back ? culled : gpu.pipeline[depth];
+        for (size_t i = 0; i < gpu.spans.count; ++i) {
+            Span s = gpu.spans.items[i];
+            SDL_GPUGraphicsPipeline *next = s.flags ? culled : gpu.pipeline[depth];
             if (next != bound) {
                 SDL_BindGPUGraphicsPipeline(pass, next);
                 bound = next;

@@ -243,6 +243,11 @@ pub fn main() {
             window(triangles)
             return
         }
+        if args.len() == 1 && args[0] == "--shadow" {
+            shadow_faces(1, 4)
+            shadow_faces(4, 1)
+            return
+        }
         if args.len() == 1 && args[0] == "--post" {
             for noCull in [false, true] {
                 post_rows(1, noCull)
@@ -251,6 +256,7 @@ pub fn main() {
             return
         }
         assert args.is_empty()
+        reject_disabled_shadows()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1
         reject_samples(target)

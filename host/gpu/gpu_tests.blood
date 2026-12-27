@@ -26,6 +26,8 @@ test "a closed session rejects updates and frames and has no input" {
         assert !Gpu.update([p, p, p])
         assert !Gpu.upload(Vec.filled<f32>(48, 0.0))
         assert !Gpu.patch(0, Vec.filled<f32>(48, 0.0))
+        assert !Gpu.casters([])
+        assert !Gpu.casters([Caster { first: 0, count: 3 }])
         assert !Gpu.spans([])
         assert !Gpu.spans([Span { first: 0, count: 3 }])
         assert !Gpu.params(Vec.filled<f32>(32, 0.0))
@@ -67,6 +69,25 @@ test "each surface array requires two to 64 whole RGBA layers" {
         assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels[..20])
         assert !Gpu.surface(3, t, false, a, pixels[..260], b, pixels[..16])
         assert !Gpu.surface(3, t, false, a, pixels[..8], b, pixels)
+    }
+}
+
+test "only surfaces accept shadow faces up to 2048 pixels" {
+    provide { Gpu } {
+        let target = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
+        assert target.shadow_size == 0
+        target.shadow_size = 1
+        let p = Vertex { x: 0.0, y: 0.0, z: 0.0, r: 1.0, g: 1.0, b: 1.0 }
+        assert !Gpu.open([p, p, p], target, false)
+        assert !Gpu.reserve(3, target, false)
+        let size = ImageSize { width: 1, height: 1 }
+        let pixels = Vec.filled<u8>(8, 255)
+        let invalid: [u32; 2] = [2049, std.u32.MAX]
+        for side in invalid {
+            target.shadow_size = side
+            assert !Gpu.surface(3, target, false, size, pixels, size, pixels)
+            assert !Gpu.surface_no_cull(3, target, false, size, pixels, size, pixels)
+        }
     }
 }
 

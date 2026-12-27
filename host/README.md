@@ -213,6 +213,37 @@ entry point `main`. On macOS translate to `surface.vert.metal` and
 to SPIRV-Cross for both surface and post shaders. Otherwise reading texture 1
 first can assign it to Metal slot 0. See [check](check) for commands.
 
+## Cast shadows from a point light
+
+Set `Target.shadow_size` to the side of one square face in pixels (1 through
+2048) on a surface session. Zero skips the pass and needs no extra shaders.
+At 1024 the two single-sample atlas attachments total 48 MiB.
+
+Supply `shadow.vert` and `shadow.frag` alongside the surface shaders with
+the same platform suffixes. The vertex shader receives the surface attributes
+and a uniform block at set 1 binding 0 with `vec4 state[8]` from `Gpu.params`
+and `vec4 face` containing the face index in x and zeros elsewhere. Choose the
+six view transforms in the shader. The fragment shader takes no uniforms or
+samplers. Write a float such as distance divided by light range. Both windings
+draw with a D32_FLOAT depth test (less, clear 1).
+
+Read the R32_FLOAT atlas from the surface fragment shader with a nearest
+clamped `sampler2D` at set 2 binding 2. Tile 0 is at top left. Tiles run
+across three columns then down two rows. Keep filter taps inside the intended
+tile or remap them onto the adjacent face.
+
+After upload, select casters independently of camera visibility. For example,
+to draw the first triangle into faces 0 and 2, even when it is offscreen, use
+
+```blood
+assert gpu.Gpu.casters([gpu.Caster { first: 0, count: 3, faces: 5 }])
+```
+
+Omit `faces` for all six. Ranges must be ascending, disjoint whole triangles.
+An invalid selection leaves the previous one intact. A patch preserves it.
+A full upload or `Gpu.casters([])` leaves the atlas clear (1) on the next frame.
+See `probe/shadow.blood` for a complete readback test.
+
 ## Process the frame before display and capture
 
 Set `post: 1` in `gpu.Target` for either surface session. The default
