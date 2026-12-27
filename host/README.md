@@ -160,11 +160,29 @@ change lights with `gpu.Gpu.params` without replacing geometry.
 
 `gpu.Gpu.surface` culls clockwise triangles. To draw both windings, call
 `gpu.Gpu.surface_no_cull` with the same arguments. Counterclockwise triangles
-remain front-facing. For mixed materials, pass a one-sided flag to the
-fragment shader and use `if (oneSided && !gl_FrontFacing) discard;`.
-Run `./host/check` to compare three pixels with depth on and off. The front
-face stays red, the two-sided back face turns red only with culling disabled,
-and the one-sided back face stays black.
+remain front-facing.
+
+After a surface upload, use `gpu.Gpu.spans` to draw selected triangles without
+uploading the vertices again. This draws the first and third triangles. With
+`surface_no_cull`, only the first uses hardware backface culling.
+
+```blood
+assert gpu.Gpu.spans([
+    gpu.Span { first: 0, count: 3, cull_back: 1 },
+    gpu.Span { first: 6, count: 3 },
+])
+```
+
+`first` is a zero-based vertex index. Both it and the positive vertex `count`
+must be multiples of three. Spans must be in ascending order, may touch and
+must fit within the uploaded list without overlapping. `cull_back` accepts
+0 (session default) or 1 (cull clockwise triangles).
+
+The session copies the selection and reuses its storage. Invalid calls return
+false and preserve the selection. `gpu.Gpu.spans([])` clears the frame without
+drawing triangles. Each successful upload restores the full list and default
+culling. Run `./host/check` to check the three pixels with depth on and off,
+including opposite selections, mixed culling and a shorter replacement upload.
 
 Each vertex contains four consecutive float4 values at locations 0 through 3.
 Both stages receive the same eight float4 uniforms at binding 0, set 1 for

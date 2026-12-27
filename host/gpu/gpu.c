@@ -5,6 +5,7 @@
 typedef struct { float x, y, z, r, g, b; } Vertex;
 typedef struct { Uint32 width, height; float r, g, b; Uint32 samples; } Target;
 typedef struct { Uint32 width, height; } ImageSize;
+typedef struct { Uint32 first, count, cull_back; } Span;
 enum { SURFACE_FLOATS = 16 };
 
 // One session on the main thread. No borrowed Blood storage survives a call.
@@ -18,9 +19,11 @@ static struct {
     Uint32 capacity, count;
     Uint32 keys, pressed;
     float dx, dy;
-    SDL_GPUGraphicsPipeline *pipeline[2];
+    SDL_GPUGraphicsPipeline *pipeline[2], *culled[2];
     SDL_GPUTransferBuffer *upload, *download;
-    bool surface;
+    bool surface, use_spans;
+    Span *spans;
+    size_t span_count, span_capacity;
     SDL_GPUTextureSamplerBinding images[2];
     float params[32];
 } gpu;
@@ -35,6 +38,7 @@ void gpu_close(void) {
     if (gpu.upload) SDL_ReleaseGPUTransferBuffer(dev, gpu.upload);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.vertices) SDL_ReleaseGPUBuffer(dev, gpu.vertices);
+    SDL_free(gpu.spans);
     if (gpu.color) SDL_ReleaseGPUTexture(dev, gpu.color);
     if (gpu.msaa) SDL_ReleaseGPUTexture(dev, gpu.msaa);
     if (gpu.depth) SDL_ReleaseGPUTexture(dev, gpu.depth);
@@ -42,8 +46,10 @@ void gpu_close(void) {
     if (gpu.images[0].sampler) SDL_ReleaseGPUSampler(dev, gpu.images[0].sampler);
     for (size_t i = 0; i < SDL_arraysize(gpu.images); ++i)
         if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
         if (gpu.pipeline[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.pipeline[i]);
+        if (gpu.culled[i]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.culled[i]);
+    }
     SDL_DestroyGPUDevice(dev);
     SDL_zero(gpu);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -108,7 +114,7 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
             .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
             .multisample_state = { .sample_count = samples },
             .rasterizer_state = {
-                .cull_mode = cull, .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+                .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
                 .enable_depth_clip = true,
             },
             .target_info = {
@@ -120,13 +126,19 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
             info.depth_stencil_state = (SDL_GPUDepthStencilState){
                 .enable_depth_test = i, .enable_depth_write = i, .compare_op = SDL_GPU_COMPAREOP_LESS,
             };
+            info.rasterizer_state.cull_mode = cull;
             gpu.pipeline[i] = SDL_CreateGPUGraphicsPipeline(gpu.device, &info);
             if (!gpu.pipeline[i]) break;
+            if (cull == SDL_GPU_CULLMODE_NONE) {
+                info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+                gpu.culled[i] = SDL_CreateGPUGraphicsPipeline(gpu.device, &info);
+                if (!gpu.culled[i]) break;
+            }
         }
         SDL_ReleaseGPUShader(gpu.device, fs);
     }
     SDL_ReleaseGPUShader(gpu.device, vs);
-    return gpu.pipeline[1] != NULL;
+    return gpu.pipeline[1] && (cull != SDL_GPU_CULLMODE_NONE || gpu.culled[1]);
 }
 
 static bool error(const char *where) {
@@ -159,6 +171,7 @@ static bool upload(const void *vertices, size_t count, bool surface) {
         return error("upload");
     }
     gpu.count = (Uint32)count;
+    gpu.use_spans = false;
     return true;
 }
 
@@ -169,6 +182,31 @@ bool gpu_update(const Vertex *vertices, size_t count) {
 bool gpu_upload(const float *data, size_t count) {
     if (count % SURFACE_FLOATS) return SDL_SetError("incomplete surface vertex");
     return upload(data, count / SURFACE_FLOATS, true);
+}
+
+bool gpu_spans(const Span *visible, size_t count) {
+    if (!gpu.surface || !gpu.count || (count && !visible) || count > gpu.count / 3)
+        return SDL_SetError("invalid surface session or span count");
+    Uint32 end = 0;
+    for (size_t i = 0; i < count; ++i) {
+        Span s = visible[i];
+        if (s.cull_back > 1 || s.first < end || s.first % 3 || !s.count || s.count % 3 ||
+            s.first > gpu.count || s.count > gpu.count - s.first)
+            return SDL_SetError("invalid surface span at index %zu", i);
+        end = s.first + s.count;
+    }
+    if (count > gpu.span_capacity) {
+        // At most one span per triangle in a u32-sized vertex buffer.
+        size_t capacity = SDL_min(count * 2, gpu.capacity / 3);
+        Span *spans = SDL_realloc(gpu.spans, capacity * sizeof(Span));
+        if (!spans) return SDL_OutOfMemory();
+        gpu.spans = spans;
+        gpu.span_capacity = capacity;
+    }
+    if (count) SDL_memcpy(gpu.spans, visible, count * sizeof(Span));
+    gpu.span_count = count;
+    gpu.use_spans = true;
+    return true;
 }
 
 bool gpu_params(const float *values, size_t count) {
@@ -485,14 +523,28 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
         .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
     };
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, &z);
-    SDL_BindGPUGraphicsPipeline(pass, gpu.pipeline[depth]);
+    SDL_GPUGraphicsPipeline *bound = gpu.pipeline[depth];
+    SDL_BindGPUGraphicsPipeline(pass, bound);
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.vertices }, 1);
     if (gpu.surface) {
         SDL_BindGPUFragmentSamplers(pass, 0, gpu.images, 2);
         SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
         SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, sizeof(gpu.params));
     }
-    SDL_DrawGPUPrimitives(pass, gpu.count, 1, 0, 0);
+    if (gpu.use_spans) {
+        SDL_GPUGraphicsPipeline *culled = gpu.culled[depth] ? gpu.culled[depth] : bound;
+        for (size_t i = 0; i < gpu.span_count; ++i) {
+            Span s = gpu.spans[i];
+            SDL_GPUGraphicsPipeline *next = s.cull_back ? culled : gpu.pipeline[depth];
+            if (next != bound) {
+                SDL_BindGPUGraphicsPipeline(pass, next);
+                bound = next;
+            }
+            SDL_DrawGPUPrimitives(pass, s.count, 1, s.first, 0);
+        }
+    } else {
+        SDL_DrawGPUPrimitives(pass, gpu.count, 1, 0, 0);
+    }
     SDL_EndGPURenderPass(pass);
     if (swap) {
         SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){

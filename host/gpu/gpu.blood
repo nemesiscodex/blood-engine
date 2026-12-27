@@ -26,6 +26,17 @@ pub struct ImageSize {
     pub width: u32, pub height: u32
 }
 
+/// A range of uploaded surface vertices. The zero-based first vertex and
+/// positive vertex count must both be multiples of three.
+/// Set cull_back to 0 for the session's winding rule or 1 to cull clockwise
+/// triangles in hardware. Other values are invalid.
+@repr(C)
+@derive(Copy)
+pub struct Span {
+    pub first: u32, pub count: u32
+    pub cull_back: u32 = 0
+}
+
 /// Physical key masks for Gpu.keys and Gpu.pressed, named by US layout.
 pub const KEY_LEFT: u32 = 1
 pub const KEY_RIGHT: u32 = 2
@@ -70,9 +81,14 @@ pub extern service Gpu {
     /// Same inputs, copies and rejection rules as surface. Rasterize both windings.
     /// Counterclockwise faces remain front-facing. The fragment shader may discard back faces.
     fn surface_no_cull(capacity: u64, target: Target, window: bool, firstSize: ImageSize, first: [u8], secondSize: ImageSize, second: [u8]) -> bool = "gpu_surface_no_cull"
-    /// Replace surface triangles. Each vertex has four float4 attributes at locations 0 to 3.
+    /// Replace surface triangles and select all of them with the session's winding rule.
+    /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.
     fn upload(data: [f32]) -> bool = "gpu_upload"
+    /// Copy the selection for subsequent frames until replaced or a new upload succeeds.
+    /// Empty draws only the clear color. Require an uploaded surface and ascending,
+    /// nonoverlapping spans of whole triangles within it. Rejection preserves the selection.
+    fn spans(visible: [Span]) -> bool = "gpu_spans"
     /// Copy eight float4 values to uniform slot 0 of both surface stages for every frame.
     /// Initially zero. Reject other sessions or lengths other than 32 without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"

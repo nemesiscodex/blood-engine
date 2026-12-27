@@ -111,6 +111,51 @@ priv fn face(mut data: Vec<f32>, x: f32, halfWidth: f32, oneSided: bool) {
     }
 }
 
+priv fn strip(left: u8, middle: u8, right: u8) needs { gpu.Gpu } {
+    let expected: [u8; 9] = [left,0,0, middle,0,0, right,0,0]
+    let rgb = Vec.filled<u8>(9, 0)
+    for depth in [false, true] {
+        assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 9))
+        assert std.bytes.eq(rgb, expected)
+    }
+}
+
+priv fn spans(data: [f32]) needs { gpu.Gpu } {
+    let left = gpu.Span { first: 0, count: 3 }
+    let middle = gpu.Span { first: 3, count: 3 }
+    let right = gpu.Span { first: 6, count: 3 }
+    strip(255, 255, 255)
+    assert gpu.Gpu.spans([left])
+    strip(255, 0, 0)
+    let visible = [right]
+    assert gpu.Gpu.spans(visible)
+    visible[0] = left
+    strip(0, 0, 255)
+    assert !gpu.Gpu.spans([gpu.Span { first: 1, count: 3 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 2 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 0 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: std.u32.MAX, count: 3 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 3, count: std.u32.MAX }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3, cull_back: 2 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 6 }, middle])
+    assert !gpu.Gpu.spans([right, left])
+    assert !gpu.Gpu.spans([left, gpu.Span { first: 6, count: 6 }])
+    assert !gpu.Gpu.upload(data[..47])
+    strip(0, 0, 255)
+    assert gpu.Gpu.spans([left, right])
+    strip(255, 0, 255)
+    assert gpu.Gpu.spans([gpu.Span { first: 0, count: 6 }, gpu.Span { first: 6, count: 3, cull_back: 1 }])
+    strip(255, 255, 0)
+    // Cull only the middle back face, then switch back for the right one.
+    assert gpu.Gpu.spans([left, gpu.Span { first: 3, count: 3, cull_back: 1 }, right])
+    strip(255, 0, 255)
+    assert gpu.Gpu.spans([])
+    strip(0, 0, 0)
+    assert gpu.Gpu.upload(data[..96])
+    assert !gpu.Gpu.spans([right])
+    strip(255, 255, 0)
+}
+
 priv fn winding(noCull: bool) needs { gpu.Gpu } {
     let target = gpu.Target { width: 3, height: 1, r: 0.0, g: 0.0, b: 0.0 }
     let size = gpu.ImageSize { width: 1, height: 1 }
@@ -121,6 +166,7 @@ priv fn winding(noCull: bool) needs { gpu.Gpu } {
         assert gpu.Gpu.surface(9, target, false, size, white, size, white)
     }
     defer gpu.Gpu.close()
+    assert !gpu.Gpu.spans([])
     let data = Vec.with_capacity<f32>(9 * 16)
     face(mut data, -0.67,  0.3, true)  // front
     face(mut data,  0.0,  -0.3, false) // two-sided back
@@ -130,12 +176,15 @@ priv fn winding(noCull: bool) needs { gpu.Gpu } {
     params[0] = 1.0
     params[1] = 1.0
     assert gpu.Gpu.params(params)
-    let middle: u8 = if noCull { 255 } else { 0 }
-    let expected: [u8; 9] = [255,0,0, middle,0,0, 0,0,0]
-    let rgb = Vec.filled<u8>(9, 0)
-    for depth in [false, true] {
-        assert gpu.Gpu.frame(depth, mut rgb.items.slice_mut(0, 9))
-        assert std.bytes.eq(rgb, expected)
+    if noCull {
+        strip(255, 255, 0)
+        params[1] = 0.0 // Disable shader discard to isolate hardware culling.
+        assert gpu.Gpu.params(params)
+        spans(data)
+    } else {
+        strip(255, 0, 0)
+        assert gpu.Gpu.spans([gpu.Span { first: 0, count: 9, cull_back: 1 }])
+        strip(255, 0, 0)
     }
 }
 
@@ -155,6 +204,7 @@ pub fn main() {
         assert target.samples == 1
         reject_samples(target)
         winding(true)
+        assert !gpu.Gpu.spans([])
         winding(false)
         surface(target)
         let red = [
@@ -170,6 +220,7 @@ pub fn main() {
         pixel(255, 0)
         gpu.Gpu.close()
         assert gpu.Gpu.open(triangles, target, false)
+        assert !gpu.Gpu.spans([gpu.Span { first: 0, count: 3 }])
         assert !gpu.Gpu.relative(true) && !gpu.Gpu.relative(false)
         assert gpu.Gpu.poll() == 0 && gpu.Gpu.keys() == 0 && gpu.Gpu.pressed() == 0
         assert gpu.Gpu.mouse_dx() == 0.0 && gpu.Gpu.mouse_dy() == 0.0
