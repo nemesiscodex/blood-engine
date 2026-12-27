@@ -385,6 +385,7 @@ pub fn main() {
         assert args.is_empty()
         overlay_pixels(1, 0, 8)
         overlay_pixels(4, 0, 8)
+        readback_sizes()
         reject_disabled_shadows()
         let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.samples == 1

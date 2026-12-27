@@ -863,7 +863,12 @@ static bool readback(SDL_GPUCommandBuffer *cmd, Uint8 *rgb) {
     if (!done) return error("wait");
     const Uint8 *rgba = SDL_MapGPUTransferBuffer(gpu.device, gpu.download, false);
     if (!rgba) return error("download");
-    for (Uint32 i = 0; i < w * h; ++i) SDL_memcpy(rgb + 3*i, rgba + 4*i, 3);
+    // Clang vectorizes these byte copies but not a 3-byte SDL_memcpy per pixel.
+    for (Uint32 i = 0; i < w * h; ++i) {
+        rgb[3*i] = rgba[4*i];
+        rgb[3*i + 1] = rgba[4*i + 1];
+        rgb[3*i + 2] = rgba[4*i + 2];
+    }
     SDL_UnmapGPUTransferBuffer(gpu.device, gpu.download);
     return true;
 }

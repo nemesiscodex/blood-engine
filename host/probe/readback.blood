@@ -1,0 +1,49 @@
+namespace probe
+
+// Draw an image with a distinct color per pixel at 1:1 and expect its exact RGB bytes.
+// The bytes after the frame must stay untouched.
+priv fn readback_bytes(width: u32, height: u32) needs { gpu.Gpu } {
+    let target = gpu.Target { width, height, r: 0.0, g: 0.0, b: 0.0 }
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    defer gpu.Gpu.close()
+
+    let pixels = width.to_u64() * height.to_u64()
+    let guard: u64 = 64
+    let rgba = Vec.filled<u8>(4 * pixels, 255)
+    let expected = Vec.filled<u8>(3 * pixels + guard, 165)
+    for i in 0..pixels {
+        // An odd multiplier modulo 2^24 gives every pixel its own color.
+        let color = (i + 1) * 10_368_889 % 16_777_216
+        let channels = [color % 256, color / 256 % 256, color / 65_536]
+        for c in 0..3 {
+            let value = channels[c].to_u8()
+            rgba[4 * i + c] = value
+            expected[3 * i + c] = value
+        }
+    }
+    assert gpu.Gpu.atlas(gpu.ImageSize { width, height }, rgba, 6)
+    let right = width.to_f32()
+    let bottom = height.to_f32()
+    let tl = gpu.OverlayVertex { x: 0.0, y: 0.0, u: 0.0, v: 0.0 }
+    let tr = gpu.OverlayVertex { x: right, y: 0.0, u: 1.0, v: 0.0 }
+    let bl = gpu.OverlayVertex { x: 0.0, y: bottom, u: 0.0, v: 1.0 }
+    let br = gpu.OverlayVertex { x: right, y: bottom, u: 1.0, v: 1.0 }
+    // Upload an offscreen triangle because a surface frame needs a vertex list.
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 2.0))
+    assert gpu.Gpu.overlay([tl, tr, br, tl, br, bl])
+    let rgb = Vec.filled<u8>(3 * pixels + guard, 165)
+    assert gpu.Gpu.frame(false, mut rgb.items.slice_mut(0, 3 * pixels))
+    assert std.bytes.eq(rgb, expected)
+}
+
+// Short rows, odd widths and lengths that end inside a vector block.
+priv fn readback_sizes() needs { gpu.Gpu } {
+    let widths: [u32; 7] = [1, 3, 7, 31, 33, 641, 1921]
+    for width in widths {
+        readback_bytes(width, 1)
+        readback_bytes(width, 3)
+    }
+    readback_bytes(1920, 1080)
+}
