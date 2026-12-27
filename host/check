@@ -124,6 +124,7 @@ layers_dir target/layers3-shadow "-DTHIRD -DSHADOW"
 probe_shader shadow.vert target/layers3-shadow/shadow.vert
 probe_shader shadow.frag target/layers3-shadow/shadow.frag
 target/layers3-shadow/probe --compressed-layers target/layers3 1
+./effects-check
 # The example must draw the same picture from two fresh processes.
 sh instances/build.sh
 target/scene/instances --offscreen target/scene/first.ppm

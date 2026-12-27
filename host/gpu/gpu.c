@@ -1,5 +1,5 @@
 #include "instances.h"
-#include "layers.h"
+#include "textures.h"
 #include <stddef.h>
 #include <stdio.h>
 
@@ -61,11 +61,13 @@ static struct Session {
     // The surface arrays in the caller's order. All share one sampler.
     SDL_GPUTextureSamplerBinding images[MAX_ARRAYS];
     Layers layers; // Unused after surface and surface_no_cull, which fill every layer themselves.
+    Textures textures;
     SDL_GPUSampler *nearest;
     // Resolved scene and auxiliary outputs, then the optional prefilter pyramid.
     SDL_GPUTextureSamplerBinding scene[3];
     ImageSize prefilter_size;
     SDL_GPUGraphicsPipeline *prefilter, *post;
+    SDL_GPUShader *post_vs, *post_fs;
     // Six point light faces, drawn before the surface pass that samples them.
     SDL_GPUTexture *shadow, *shadow_depth;
     SDL_GPUGraphicsPipeline *shadow_pipeline[INPUTS];
@@ -92,6 +94,25 @@ static void release_picture(void) {
     gpu.picture_download = NULL;
 }
 
+// Release every fragment shader and pipeline whose sampler slots Gpu.textures changes. The next
+// frame loads them again.
+static void release_fragments(void) {
+    for (int input = 0; input < INPUTS; ++input)
+        for (int i = 0; i < 8 * FRAGMENTS; ++i) {
+            SDL_GPUGraphicsPipeline **pipeline = &gpu.pipeline[input][i >> 3][i >> 2 & 1][i >> 1 & 1][i & 1];
+            if (*pipeline) SDL_ReleaseGPUGraphicsPipeline(gpu.device, *pipeline);
+            *pipeline = NULL;
+        }
+    for (int i = 0; i < FRAGMENTS; ++i) {
+        if (gpu.fs[i]) SDL_ReleaseGPUShader(gpu.device, gpu.fs[i]);
+        gpu.fs[i] = NULL;
+    }
+    if (gpu.post) SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.post);
+    if (gpu.post_fs) SDL_ReleaseGPUShader(gpu.device, gpu.post_fs);
+    gpu.post = NULL;
+    gpu.post_fs = NULL;
+}
+
 // Release the scene. Keep the device, the window, input state and the loading picture.
 static void release_scene(void) {
     SDL_GPUDevice *dev = gpu.device;
@@ -99,6 +120,7 @@ static void release_scene(void) {
     release_vertices(&gpu.mesh);
     instances_close(&gpu.instances, dev);
     layers_close(&gpu.layers, dev);
+    textures_close(&gpu.textures, dev);
     if (gpu.download) SDL_ReleaseGPUTransferBuffer(dev, gpu.download);
     if (gpu.patch) SDL_ReleaseGPUTransferBuffer(dev, gpu.patch);
     SDL_free(gpu.spans.items);
@@ -113,7 +135,7 @@ static void release_scene(void) {
     if (gpu.scene[2].sampler) SDL_ReleaseGPUSampler(dev, gpu.scene[2].sampler);
     if (gpu.scene[2].texture) SDL_ReleaseGPUTexture(dev, gpu.scene[2].texture);
     if (gpu.prefilter) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.prefilter);
-    if (gpu.post) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.post);
+    if (gpu.post_vs) SDL_ReleaseGPUShader(dev, gpu.post_vs);
     for (int i = 0; i < MAX_ARRAYS; ++i)
         if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
     for (int i = 0; i < 2; ++i) {
@@ -121,15 +143,10 @@ static void release_scene(void) {
         if (gpu.msaa[i]) SDL_ReleaseGPUTexture(dev, gpu.msaa[i]);
     }
     for (int input = 0; input < INPUTS; ++input) {
-        for (int i = 0; i < 8 * FRAGMENTS; ++i) {
-            SDL_GPUGraphicsPipeline *pipeline = gpu.pipeline[input][i >> 3][i >> 2 & 1][i >> 1 & 1][i & 1];
-            if (pipeline) SDL_ReleaseGPUGraphicsPipeline(dev, pipeline);
-        }
         if (gpu.shadow_pipeline[input]) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.shadow_pipeline[input]);
         if (gpu.vs[input]) SDL_ReleaseGPUShader(dev, gpu.vs[input]);
     }
-    for (int i = 0; i < FRAGMENTS; ++i)
-        if (gpu.fs[i]) SDL_ReleaseGPUShader(dev, gpu.fs[i]);
+    release_fragments();
     gpu = (struct Session){
         .device = dev, .window = gpu.window, .claimed = gpu.claimed, .kept = gpu.kept,
         .picture = gpu.picture, .picture_download = gpu.picture_download, .picture_size = gpu.picture_size,
@@ -245,8 +262,8 @@ static SDL_GPUSampleCount sample_count(const Target *target) {
 
 static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool premultiplied, bool cull_back, bool depth) {
     if (!gpu.fs[fragment]) {
-        char name[16];
-        SDL_snprintf(name, sizeof(name), "surface_%u", fragment);
+        char name[16] = "surface";
+        if (fragment) SDL_snprintf(name, sizeof(name), "surface_%u", fragment);
         gpu.fs[fragment] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, gpu.samplers, 0);
         if (!gpu.fs[fragment]) return NULL;
     }
@@ -301,23 +318,32 @@ static bool open_shaders(SDL_GPUCullMode cull, Uint32 arrays) {
     return gpu.fs[0] != NULL;
 }
 
-static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *vs, const char *name,
-                                              SDL_GPUTextureFormat format, Uint32 samplers) {
-    SDL_GPUGraphicsPipeline *pipeline = NULL;
-    SDL_GPUShader *fs = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, 0);
-    if (fs) {
-        pipeline = SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
-            .vertex_shader = vs, .fragment_shader = fs,
-            .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-            .rasterizer_state = { .enable_depth_clip = true },
-            .target_info = {
-                .color_target_descriptions = &(SDL_GPUColorTargetDescription){ .format = format },
-                .num_color_targets = 1,
-            },
-        });
-        SDL_ReleaseGPUShader(gpu.device, fs);
+// A fullscreen pass with post.vert and one output.
+static SDL_GPUGraphicsPipeline *post_pipeline(SDL_GPUShader *fs, SDL_GPUTextureFormat format) {
+    return SDL_CreateGPUGraphicsPipeline(gpu.device, &(SDL_GPUGraphicsPipelineCreateInfo){
+        .vertex_shader = gpu.post_vs, .fragment_shader = fs,
+        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        .rasterizer_state = { .enable_depth_clip = true },
+        .target_info = {
+            .color_target_descriptions = &(SDL_GPUColorTargetDescription){ .format = format },
+            .num_color_targets = 1,
+        },
+    });
+}
+
+// Load post.frag for the current sampler slots.
+static bool post_shader(void) {
+    if (!gpu.post_fs) {
+        Uint32 samplers = gpu.samplers == FRAGMENT_SLOTS ? FRAGMENT_SLOTS : 2 + gpu.target.prefilter;
+        gpu.post_fs = shader("post", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, 0);
     }
-    return pipeline;
+    return gpu.post_fs != NULL;
+}
+
+// Build the pipeline with the first frame, once the session's extra inputs are known.
+static bool ensure_post(void) {
+    if (gpu.target.post && !gpu.post && post_shader()) gpu.post = post_pipeline(gpu.post_fs, COLOR);
+    return !gpu.target.post || gpu.post;
 }
 
 static SDL_GPUSampler *trilinear(Uint32 levels, SDL_GPUSamplerAddressMode address) {
@@ -342,13 +368,15 @@ static bool open_post(SDL_GPUTextureCreateInfo texture) {
         gpu.scene[2].sampler = trilinear(texture.num_levels, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE);
         if (!gpu.scene[2].sampler) return false;
     }
-    SDL_GPUShader *vs = shader("post", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
-    if (!vs) return false;
-    if (gpu.target.prefilter) gpu.prefilter = post_pipeline(vs, "prefilter", SCENE, 2);
-    if (!gpu.target.prefilter || gpu.prefilter)
-        gpu.post = post_pipeline(vs, "post", COLOR, 2 + gpu.target.prefilter);
-    SDL_ReleaseGPUShader(gpu.device, vs);
-    return gpu.post != NULL;
+    if (!(gpu.post_vs = shader("post", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0))) return false;
+    if (gpu.target.prefilter) {
+        SDL_GPUShader *fs = shader("prefilter", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2, 0);
+        if (!fs) return false;
+        gpu.prefilter = post_pipeline(fs, SCENE);
+        SDL_ReleaseGPUShader(gpu.device, fs);
+        if (!gpu.prefilter) return false;
+    }
+    return post_shader();
 }
 
 static SDL_GPUGraphicsPipeline *overlay_pipeline(void) {
@@ -870,6 +898,18 @@ bool gpu_layer(Uint32 array, Uint32 layer, const Uint8 *data, size_t bytes) {
     return layers_fill(&gpu.layers, gpu.device, array, layer, data, bytes);
 }
 
+bool gpu_textures(const ExtraTexture *textures, size_t count) {
+    if (!gpu.surface || gpu.textures.count) return SDL_SetError("textures requires a surface session without extra textures");
+    if (!textures_open(&gpu.textures, gpu.device, textures, count)) return false;
+    release_fragments();
+    gpu.samplers = FRAGMENT_SLOTS;
+    return true;
+}
+
+bool gpu_texture_layer(Uint32 texture, Uint32 layer, const Uint8 *data, size_t bytes) {
+    return textures_fill(&gpu.textures, gpu.device, texture, layer, data, bytes);
+}
+
 bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capacity) {
     if (!gpu.surface || gpu.overlay.pipeline || capacity < 3 || capacity > UINT32_MAX / sizeof(OverlayVertex))
         return SDL_SetError("invalid overlay session or capacity");
@@ -1131,6 +1171,12 @@ static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
     SDL_EndGPURenderPass(pass);
 }
 
+// Bind the optional inputs of surface.frag and post.frag. Call it before the session's own
+// samplers, which replace the fillers in slots 2 and 3.
+static void bind_extras(SDL_GPURenderPass *pass) {
+    if (gpu.samplers == FRAGMENT_SLOTS) textures_bind(&gpu.textures, pass, &gpu.images[0]);
+}
+
 static void draw_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
                       SDL_GPUTexture *output, Uint32 samplers) {
     // Clear so that a discarded or uncovered pixel stays repeatable.
@@ -1139,6 +1185,7 @@ static void draw_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeli
         .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE,
     }, 1, NULL);
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    bind_extras(pass);
     SDL_BindGPUFragmentSamplers(pass, 0, gpu.scene, samplers);
     SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, params_bytes());
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
@@ -1187,6 +1234,7 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
     const Span *spans = gpu.use_spans ? gpu.spans.items : &all;
     size_t count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0;
     if (gpu.surface) {
+        bind_extras(pass);
         SDL_BindGPUFragmentSamplers(pass, 0, gpu.images, 2);
         if (gpu.shadow)
             SDL_BindGPUFragmentSamplers(pass, 2,
@@ -1211,8 +1259,9 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
 bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     Target t = gpu.target;
     bool capture = len != 0;
-    if (!layers_complete(&gpu.layers)) return false;
+    if (!layers_complete(&gpu.layers) || !textures_complete(&gpu.textures)) return false;
     layers_trim(&gpu.layers, gpu.device);
+    textures_trim(&gpu.textures, gpu.device);
     if ((!gpu.mesh.count && !gpu.instances.meshes) || (capture ? !rgb || len != t.width * t.height * 3 : !gpu.window))
         return SDL_SetError("invalid GPU session or RGB buffer size");
     if (capture && !ensure_download()) return error("download buffer");
@@ -1222,6 +1271,7 @@ bool gpu_frame(bool depth, Uint8 *rgb, size_t len) {
     for (size_t i = 0, count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0; i < count; ++i)
         if (!ensure_pipeline(LIST, spans[i].shader, spans[i].premultiplied, spans[i].cull_back, depth))
             return error("main pipeline");
+    if (!ensure_post()) return error("post pipeline");
     if (!instances_stage(&gpu.instances, gpu.device)) return error("map instances");
     for (Uint32 i = 0; i < gpu.instances.batch_end[DRAW_BLENDED]; ++i) {
         Mesh m = gpu.instances.meshes[gpu.instances.batches[i].mesh];

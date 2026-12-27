@@ -83,33 +83,11 @@ bool layers_open(Layers *s, SDL_GPUDevice *device, const TextureArray *arrays, U
         largest = SDL_max(largest, layer_bytes(&arrays[i]));
     }
     s->count = count;
-    for (int i = 0; i < LAYER_STAGES; ++i) {
-        s->stages[i].buffer = SDL_CreateGPUTransferBuffer(device, &(SDL_GPUTransferBufferCreateInfo){
-            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = largest,
-        });
-        if (!s->stages[i].buffer) return false;
-    }
-    return true;
+    return staging_open(&s->staging, device, largest);
 }
 
-// SDL reuses a released fence at once, so release it only after it has signaled.
-static void release_stage(LayerStage *stage, SDL_GPUDevice *device) {
-    if (stage->fence) SDL_ReleaseGPUFence(device, stage->fence);
-    if (stage->buffer) SDL_ReleaseGPUTransferBuffer(device, stage->buffer);
-    SDL_zerop(stage);
-}
-
-void layers_close(Layers *s, SDL_GPUDevice *device) {
-    for (int i = 0; i < LAYER_STAGES; ++i) {
-        if (s->stages[i].fence) SDL_WaitForGPUFences(device, true, &s->stages[i].fence, 1);
-        release_stage(&s->stages[i], device);
-    }
-}
-
-void layers_trim(Layers *s, SDL_GPUDevice *device) {
-    for (int i = 0; i < LAYER_STAGES; ++i)
-        if (!s->stages[i].fence || SDL_QueryGPUFence(device, s->stages[i].fence)) release_stage(&s->stages[i], device);
-}
+void layers_close(Layers *s, SDL_GPUDevice *device) { staging_close(&s->staging, device); }
+void layers_trim(Layers *s, SDL_GPUDevice *device) { staging_trim(&s->staging, device); }
 
 static bool all_filled(const Layers *s) {
     return !s->empty[0] && !s->empty[1] && !s->empty[2];
@@ -128,17 +106,11 @@ bool layers_fill(Layers *s, SDL_GPUDevice *device, Uint32 array, Uint32 layer, c
                             array, layer, bytes, layer_bytes(a), a->size.width, a->size.height,
                             formats[a->format].name, supplied);
 
-    LayerStage *stage = &s->stages[s->stage];
-    if (stage->fence) {
-        // Wait for the oldest upload instead of adding staging memory.
-        if (!SDL_WaitForGPUFences(device, true, &stage->fence, 1)) return false;
-        SDL_ReleaseGPUFence(device, stage->fence);
-        stage->fence = NULL;
-    }
-    void *staging = SDL_MapGPUTransferBuffer(device, stage->buffer, false);
-    if (!staging) return false;
-    SDL_memcpy(staging, data, bytes);
-    SDL_UnmapGPUTransferBuffer(device, stage->buffer);
+    SDL_GPUTransferBuffer *staging;
+    void *p = staging_map(&s->staging, device, &staging);
+    if (!p) return false;
+    SDL_memcpy(p, data, bytes);
+    SDL_UnmapGPUTransferBuffer(device, staging);
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(device);
     if (!cmd) return false;
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
@@ -147,7 +119,7 @@ bool layers_fill(Layers *s, SDL_GPUDevice *device, Uint32 array, Uint32 layer, c
         ImageSize size = level_size(a, level);
         // Without cycling, the other layers and levels stay intact.
         SDL_UploadToGPUTexture(copy,
-            &(SDL_GPUTextureTransferInfo){ .transfer_buffer = stage->buffer, .offset = offset },
+            &(SDL_GPUTextureTransferInfo){ .transfer_buffer = staging, .offset = offset },
             &(SDL_GPUTextureRegion){
                 .texture = s->textures[array], .mip_level = level, .layer = layer,
                 .w = size.width, .h = size.height, .d = 1,
@@ -158,8 +130,7 @@ bool layers_fill(Layers *s, SDL_GPUDevice *device, Uint32 array, Uint32 layer, c
     // SDL makes the mip levels of a whole array at once, so wait for its last layer.
     if (!a->levels && s->empty[array] == 1 && layers_info(a).num_levels > 1)
         SDL_GenerateMipmapsForGPUTexture(cmd, s->textures[array]);
-    if (!(stage->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd))) return false;
-    s->stage = (s->stage + 1) % LAYER_STAGES;
+    if (!staging_submit(&s->staging, cmd)) return false;
     s->filled[array][layer] = true;
     --s->empty[array];
     return true;

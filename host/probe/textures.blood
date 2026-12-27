@@ -1,0 +1,343 @@
+namespace probe
+
+// Every test reads texels back through textures.frag, one per pixel of an 8 x 8 target.
+priv const EDGE: u64 = 8
+
+priv fn textured_target(post: u32, shadow_size: u32) -> gpu.Target {
+    gpu.Target { width: EDGE.to_u32(), height: EDGE.to_u32(), r: 0.0, g: 0.0, b: 0.0, post, shadow_size }
+}
+
+// Two one-pixel arrays. Their product adds this much blue, which every check expects.
+priv const MARK: u64 = 51
+
+priv fn open_textured(target: gpu.Target, third: bool) needs { gpu.Gpu } {
+    let size = gpu.ImageSize { width: 1, height: 1 }
+    let one = gpu.TextureArray { size, layers: 1, levels: 1 }
+    let pixel: [u8; 4] = [MARK.to_u8(), 255, 255, 255]
+    if third {
+        assert gpu.Gpu.surface_layers(3, target, false, true, [one, one, one])
+        for array in [0u32, 1, 2] { assert gpu.Gpu.layer(array, 0, pixel) }
+    } else {
+        let two = [pixel[0], pixel[1], pixel[2], pixel[3], pixel[0], pixel[1], pixel[2], pixel[3]]
+        assert gpu.Gpu.surface(3, target, false, size, two, size, two)
+    }
+    assert gpu.Gpu.upload(cover())
+}
+
+priv fn extra(width: u32, height: u32, layers: u32, shape: u32, format: u32, levels: u32) -> gpu.ExtraTexture {
+    gpu.ExtraTexture { size: gpu.ImageSize { width, height }, layers, shape, format, levels }
+}
+
+// The half float of n / 256, exact for every byte.
+priv fn half(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let power: u64 = 7
+    while n >> power == 0 { power -= 1 }
+    ((power + 7) << 10) | ((n - (1 << power)) << (10 - power))
+}
+
+// A constant BC6H block of (1, about 0.5, 0): mode 11 with two equal 10-bit endpoints.
+priv fn light_block() -> Vec<u8> {
+    let block = Vec.filled<u8>(16, 0)
+    let fields: [(u64, u64, u64); 5] = [(0, 5, 3), (5, 10, 495), (15, 10, 462), (35, 10, 495), (45, 10, 462)]
+    for field in fields {
+        for i in 0..field.1 {
+            if field.2 >> i & 1 == 1 { block[(field.0 + i) / 8] |= (1 << ((field.0 + i) % 8)).to_u8() }
+        }
+    }
+    block
+}
+
+// The bytes of one layer and the RGB that each of its texels must show, level after level.
+priv struct Filled {
+    bytes: Vec<u8>
+    rgb: Vec<u8>
+}
+
+// value picks the noise of one texel. HDR formats keep five bits, which all of them hold exactly.
+priv fn encode(format: u32, texels: u64, seed: u64) -> Filled {
+    let source = noise(3 * texels, seed)
+    let out = Filled { bytes: [], rgb: [] }
+    for i in 0..texels {
+        let r = source[3 * i].to_u64()
+        let g = source[3 * i + 1].to_u64()
+        let b = source[3 * i + 2].to_u64()
+        if format == gpu.FORMAT_R8 {
+            g = 0
+            b = 0
+            out.bytes.push(r.to_u8())
+        } else if format == gpu.FORMAT_RG8 {
+            b = 0
+            out.bytes.push(r.to_u8())
+            out.bytes.push(g.to_u8())
+        } else if format == gpu.FORMAT_D16 {
+            g = 0
+            b = 0
+            out.bytes.push(r.to_u8())
+            out.bytes.push(r.to_u8())
+        } else if format == gpu.FORMAT_RGBA8 {
+            for value in [r, g, b, 255] { out.bytes.push(value.to_u8()) }
+        } else if format == gpu.FORMAT_RGBA16F {
+            for value in [r, g, b, 128] {
+                out.bytes.push((half(value) & 255).to_u8())
+                out.bytes.push((half(value) >> 8).to_u8())
+            }
+        } else {
+            assert format == gpu.FORMAT_R11G11B10F
+            r = r & 248
+            g = g & 248
+            b = b & 248
+            // The small floats are half floats without a sign and with fewer mantissa bits.
+            let packed = (half(r) >> 4) | ((half(g) >> 4) << 11) | ((half(b) >> 5) << 22)
+            for shift in [0u64, 8, 16, 24] { out.bytes.push((packed >> shift & 255).to_u8()) }
+        }
+        for value in [r, g, b] { out.rgb.push(value.to_u8()) }
+    }
+    out
+}
+
+// Blocks show one constant color each layer, so the layer number is the only secret.
+priv fn encode_blocks(format: u32, blocks: u64, texels: u64, value: u64) -> Filled {
+    let out = Filled { bytes: [], rgb: [] }
+    let light = light_block()
+    for _ in 0..blocks {
+        if format == gpu.FORMAT_BC6H {
+            for byte in light { out.bytes.push(byte) }
+        } else {
+            out.bytes.push(value.to_u8())
+            out.bytes.push(value.to_u8())
+            for _ in 0..6 { out.bytes.push(0) }
+        }
+    }
+    for _ in 0..texels {
+        out.rgb.push(if format == gpu.FORMAT_BC6H { 255 } else { value.to_u8() })
+        out.rgb.push(if format == gpu.FORMAT_BC6H { 128 } else { 0 })
+        out.rgb.push(0)
+    }
+    out
+}
+
+priv fn bigger(value: u32, level: u32) -> u64 { std.num.max(value >> level, 1).to_u64() }
+
+// Fill one layer and return the RGB of its texels.
+priv fn fill_extra(index: u32, t: gpu.ExtraTexture, layer: u32, seed: u64) -> Vec<u8> needs { gpu.Gpu } {
+    let len = gpu.texture_layer_bytes(t, layer)
+    let filled = if t.format == gpu.FORMAT_BC7 {
+        Filled { bytes: Vec.filled<u8>(len, 0), rgb: [] }
+    } else if t.format == gpu.FORMAT_BC4 || t.format == gpu.FORMAT_BC6H {
+        let texels: u64 = 0
+        for level in 0..t.levels { texels += bigger(t.size.width, level) * bigger(t.size.height, level) }
+        let block: u64 = if t.format == gpu.FORMAT_BC4 { 8 } else { 16 }
+        encode_blocks(t.format, len / block, texels, 40 + 100 * layer.to_u64())
+    } else {
+        let bytes: u64 = if t.format == gpu.FORMAT_R8 { 1 } else if t.format == gpu.FORMAT_RGBA16F { 8 } else if t.format == gpu.FORMAT_RG8 || t.format == gpu.FORMAT_D16 { 2 } else { 4 }
+        encode(t.format, len / bytes, seed + layer.to_u64())
+    }
+    assert filled.bytes.len() == len
+    assert gpu.Gpu.texture_layer(index, layer, filled.bytes)
+    filled.rgb.clone()
+}
+
+priv fn picture(params: [f32]) -> Vec<u8> needs { gpu.Gpu } {
+    assert gpu.Gpu.params(params)
+    let rgb = Vec.filled<u8>(3 * EDGE * EDGE, 9)
+    assert gpu.Gpu.frame(false, mut rgb.items.slice_mut(0, 3 * EDGE * EDGE))
+    rgb
+}
+
+// Compare one slice of one level. from is the texel in rgb where it starts.
+priv fn same_texels(index: u32, t: gpu.ExtraTexture, slice: u32, level: u32, rgb: [u8], from: u64) needs { gpu.Gpu } {
+    let params = Vec.filled<f32>(32, 0.0)
+    params[24] = index.to_f32()
+    params[25] = slice.to_f32()
+    params[26] = level.to_f32()
+    // Bytes stored as n / 256 come back as n.
+    params[27] = if t.format == gpu.FORMAT_RGBA16F || t.format == gpu.FORMAT_R11G11B10F { 256.0 / 255.0 } else { 1.0 }
+    let shown = picture(params)
+    let width = bigger(t.size.width, level)
+    for y in 0..bigger(t.size.height, level) {
+        for x in 0..width {
+            // A cube shows the texel in the middle of each face everywhere.
+            let texel = if t.shape == gpu.SHAPE_CUBE { width * (width / 2) + width / 2 } else { width * y + x }
+            for channel in 0..3 {
+                let wanted = rgb[3 * (from + texel) + channel].to_u64()
+                if channel == 2 { wanted = std.num.min(wanted + MARK, 255) }
+                assert shown[3 * (EDGE * y + x) + channel].to_u64() == wanted
+            }
+        }
+    }
+}
+
+priv fn every_shape() -> Vec<gpu.ExtraTexture> {
+    let cube = extra(4, 4, 6, gpu.SHAPE_CUBE, gpu.FORMAT_RGBA8, 1)
+    cube.filter = gpu.FILTER_NEAREST
+    [
+        extra(8, 8, 1, gpu.SHAPE_2D, gpu.FORMAT_R8, 4),
+        extra(4, 4, 3, gpu.SHAPE_ARRAY, gpu.FORMAT_RG8, 1),
+        extra(8, 4, 5, gpu.SHAPE_3D, gpu.FORMAT_RGBA16F, 3),
+        cube,
+        extra(4, 4, 1, gpu.SHAPE_2D, gpu.FORMAT_R11G11B10F, 1),
+        // Small depth levels are not a multiple of four bytes long.
+        extra(5, 3, 1, gpu.SHAPE_2D, gpu.FORMAT_D16, 3),
+        extra(8, 8, 2, gpu.SHAPE_ARRAY, gpu.FORMAT_BC4, 4),
+        extra(4, 4, 1, gpu.SHAPE_2D, gpu.FORMAT_BC6H, 1),
+        // Compute passes alone could read this one.
+        extra(4, 4, 1, gpu.SHAPE_2D, gpu.FORMAT_BC7, 1),
+    ]
+}
+
+// Read every texel of every shape, format, layer and level, then change one layer.
+priv fn extra_texels(third: bool, shadow_size: u32) needs { gpu.Gpu } {
+    open_textured(textured_target(0, shadow_size), third)
+    defer gpu.Gpu.close()
+    refused(gpu.Gpu.texture_layer(0, 0, [0]), "texture 0 does not exist: the session has 0")
+    let list = every_shape()
+    assert gpu.Gpu.textures(list)
+    refused(gpu.Gpu.textures(list), "textures requires a surface session without extra textures")
+    let total: u32 = 0
+    for t in list { total += gpu.texture_layers(t) }
+    assert total == 1 + 3 + (5 + 2 + 1) + 6 + 1 + 1 + 2 + 1 + 1
+    let rgb = Vec.filled<u8>(3 * EDGE * EDGE, 9)
+    assert !gpu.Gpu.frame(false, mut rgb.items.slice_mut(0, 3 * EDGE * EDGE))
+    assert gpu.error_text() == "frame needs every texture layer: texture 0 layer 0 is empty, $total in total"
+
+    let expected: Vec<Vec<u8>> = []
+    for i in 0..list.len() {
+        let t = list[i]
+        // The last layer first shows that the order does not matter.
+        let count = gpu.texture_layers(t)
+        let layers: Vec<Vec<u8>> = []
+        for back in 0..count { layers.push(fill_extra(i.to_u32(), t, count - 1 - back, 100 * i)) }
+        for layer in 0..count { expected.push(layers[(count - 1 - layer).to_u64()].clone()) }
+    }
+    let at: u64 = 0
+    for i in 0..gpu.SURFACE_TEXTURES {
+        let t = list[i.to_u64()]
+        if t.shape == gpu.SHAPE_3D {
+            for level in 0..t.levels {
+                for slice in 0..bigger(t.layers, level) {
+                    same_texels(i, t, slice.to_u32(), level, expected[at], 0)
+                    at += 1
+                }
+            }
+        } else {
+            for layer in 0..t.layers {
+                let from: u64 = 0
+                for level in 0..t.levels {
+                    same_texels(i, t, layer, level, expected[at], from)
+                    from += bigger(t.size.width, level) * bigger(t.size.height, level)
+                }
+                at += 1
+            }
+        }
+    }
+    // Replace one slice of the volume. Its neighbors stay.
+    let volume = list[2]
+    let changed = fill_extra(2, volume, 1, 999)
+    same_texels(2, volume, 1, 0, changed, 0)
+    same_texels(2, volume, 0, 0, expected[4], 0)
+    same_texels(2, volume, 2, 0, expected[6], 0)
+
+    refused(gpu.Gpu.texture_layer(9, 0, [0]), "texture 9 does not exist: the session has 9")
+    refused(gpu.Gpu.texture_layer(2, 8, [0]), "texture 2 layer 8 does not exist: it has 8")
+    refused(gpu.Gpu.texture_layer(2, 5, [0]), "texture 2 layer 5 has 1 bytes, but must have 64 (RGBA16F, levels 1 to 1)")
+    refused(gpu.Gpu.texture_layer(6, 1, []), "texture 6 layer 1 has 0 bytes, but must have 56 (BC4, levels 0 to 3)")
+}
+
+priv fn fill_all(list: [gpu.ExtraTexture]) needs { gpu.Gpu } {
+    for i in 0..list.len() {
+        for layer in 0..gpu.texture_layers(list[i]) { let _ = fill_extra(i.to_u32(), list[i], layer, 1) }
+    }
+}
+
+// One row of two texels, 0 and 200, read halfway over its left edge.
+priv fn filter_and_wrap() needs { gpu.Gpu } {
+    open_textured(textured_target(0, 0), false)
+    defer gpu.Gpu.close()
+    let row = extra(2, 1, 1, gpu.SHAPE_2D, gpu.FORMAT_R8, 1)
+    let list = every_shape()
+    for i in [0u64, 4, 5] { list[i] = row }
+    list[4].wrap = gpu.WRAP_CLAMP
+    list[5].filter = gpu.FILTER_NEAREST
+    assert gpu.Gpu.textures(list)
+    fill_all(list)
+    for i in [0u32, 4, 5] { assert gpu.Gpu.texture_layer(i, 0, [0, 200]) }
+    let params = Vec.filled<f32>(32, 0.0)
+    params[27] = 1.0
+    params[28] = 1.0
+    params[30] = 0.5
+    let expected: [(f32, f32, u8); 5] = [(0.0, 0.0, 100), (4.0, 0.0, 0), (4.0, 1.5, 200), (5.0, -0.1, 200), (5.0, 0.1, 0)]
+    for check in expected {
+        params[24] = check.0
+        params[29] = check.1
+        let shown = picture(params)
+        // Hardware blends in steps of 1/256.
+        assert shown[0] >= check.2 - std.num.min(check.2, 1) && shown[0] <= check.2 + 1
+    }
+}
+
+// post.frag reads the same bindings, also when the surface shader reads none of them.
+priv fn post_textures() needs { gpu.Gpu } {
+    open_textured(textured_target(1, 0), false)
+    defer gpu.Gpu.close()
+    let list = every_shape()
+    list[0] = extra(1, 1, 1, gpu.SHAPE_2D, gpu.FORMAT_R8, 1)
+    assert gpu.Gpu.textures(list)
+    fill_all(list)
+    assert gpu.Gpu.texture_layer(0, 0, [200])
+    let params = Vec.filled<f32>(32, 0.0)
+    params[27] = 1.0
+    params[28] = 1.0
+    let shown = picture(params)
+    // Half of the scene's 200 and half of the texture's.
+    assert shown[0] == 200 && shown[1] == 0
+}
+
+// Bad descriptions leave a usable session behind.
+priv fn refused_textures() needs { gpu.Gpu } {
+    refused(gpu.Gpu.textures(every_shape()), "textures requires a surface session without extra textures")
+    open_textured(textured_target(0, 0), false)
+    defer gpu.Gpu.close()
+    let good = extra(8, 8, 1, gpu.SHAPE_2D, gpu.FORMAT_R8, 1)
+    refused(gpu.Gpu.textures([]), "textures takes 1 to 24 descriptions, not 0")
+    refused(gpu.Gpu.textures(Vec.filled<gpu.ExtraTexture>(25, good)), "textures takes 1 to 24 descriptions, not 25")
+    refused(gpu.Gpu.textures([good, extra(8, 8, 1, 4, gpu.FORMAT_R8, 1)]), "texture 1 has unknown shape 4")
+    refused(gpu.Gpu.textures([extra(8, 8, 1, 0, 10, 1)]), "texture 0 has unknown format 10")
+    refused(gpu.Gpu.textures([extra(8, 0, 1, 0, gpu.FORMAT_R8, 1)]),
+        "texture 0 is 8x0, but each side of a 2D texture must be 1 to 16384")
+    refused(gpu.Gpu.textures([extra(8, 2049, 1, gpu.SHAPE_3D, gpu.FORMAT_R8, 1)]),
+        "texture 0 is 8x2049, but each side of a 3D texture must be 1 to 2048")
+    refused(gpu.Gpu.textures([extra(6, 8, 1, 0, gpu.FORMAT_BC6H, 1)]), "texture 0 is 6x8, but BC6H sides must be multiples of 4")
+    refused(gpu.Gpu.textures([extra(8, 8, 2, 0, gpu.FORMAT_R8, 1)]), "texture 0 has 2 layers, but a 2D texture must have 1")
+    refused(gpu.Gpu.textures([extra(8, 8, 257, gpu.SHAPE_ARRAY, gpu.FORMAT_R8, 1)]),
+        "texture 0 has 257 layers, but a 2D array texture must have 1 to 256")
+    refused(gpu.Gpu.textures([extra(8, 8, 5, gpu.SHAPE_CUBE, gpu.FORMAT_R8, 1)]), "texture 0 has 5 layers, but a cube texture must have 6")
+    refused(gpu.Gpu.textures([extra(8, 4, 6, gpu.SHAPE_CUBE, gpu.FORMAT_R8, 1)]), "texture 0 is 8x4, but a cube texture must be square")
+    refused(gpu.Gpu.textures([extra(8, 8, 1, 0, gpu.FORMAT_R8, 5)]), "texture 0 has 5 levels, but must have 1 to 4")
+    refused(gpu.Gpu.textures([extra(8, 8, 1, 0, gpu.FORMAT_R8, 0)]), "texture 0 has 0 levels, but must have 1 to 4")
+    let bad = good
+    bad.wrap = 2
+    refused(gpu.Gpu.textures([bad]), "texture 0: filter, wrap and written must be 0 or 1")
+    let written = extra(4, 4, 2, gpu.SHAPE_ARRAY, gpu.FORMAT_RGBA8, 1)
+    written.written = 1
+    refused(gpu.Gpu.textures([written]), "texture 0 is a 2D array texture, but compute passes write only 2D and 3D ones")
+    written = extra(4, 4, 1, 0, gpu.FORMAT_BC7, 1)
+    written.written = 1
+    refused(gpu.Gpu.textures([written]), "GPU compute passes cannot write BC7 textures (texture 0, 2D)")
+    // Written textures start as zeros and need no layers.
+    written = extra(8, 8, 1, 0, gpu.FORMAT_R8, 1)
+    written.written = 1
+    let list = every_shape()
+    list[0] = written
+    assert gpu.Gpu.textures(list)
+    refused(gpu.Gpu.texture_layer(0, 0, []), "texture 0 is written by compute passes and takes no layers")
+    fill_all(list)
+    let params = Vec.filled<f32>(32, 0.0)
+    params[27] = 1.0
+    let shown = picture(params)
+    for i in 0..EDGE * EDGE { assert shown[3 * i] == 0 && shown[3 * i + 1] == 0 && shown[3 * i + 2].to_u64() == MARK }
+    // A fresh scene starts without extra textures.
+    assert gpu.Gpu.unload()
+    open_textured(textured_target(0, 0), false)
+    assert gpu.Gpu.textures([good])
+}

@@ -1,0 +1,45 @@
+#!/bin/sh
+# Check the optional effect parts on a native GPU: extra textures.
+# Without an argument, compile everything and run it. --build only compiles and --run only uses
+# the GPU, for a few seconds, so a shared machine can hold a lock for no longer than that.
+set -eu
+cd "$(dirname "$0")"
+step=${1:-all}
+case "$step" in all | --build | --run) ;; *) echo "Usage: effects-check [--build | --run]" >&2; exit 2 ;; esac
+
+# Start a directory with its own copy of the probe.
+probe_dir() {
+    out=target/effects/$1
+    mkdir -p "$out"
+    cp target/probe "$out/probe"
+}
+# Compile one probe shader into it. Further arguments go to glslc.
+shader() {
+    source=$1
+    name=$2
+    shift 2
+    sh gpu/compile.sh gpu "probe/$source" "$out/$name" "$@"
+}
+
+if [ "$step" != --run ]; then
+    blood build probe.main --release -o target/probe
+    probe_dir textures
+    shader surface.vert surface.vert
+    shader textures.frag surface.frag
+    probe_dir textures-shadow
+    shader surface.vert surface.vert
+    shader textures.frag surface.frag -DTHIRD -DSHADOW
+    shader shadow.vert shadow.vert
+    shader shadow.frag shadow.frag
+    probe_dir textures-post
+    shader surface.vert surface.vert
+    shader textures.frag surface.frag -DHDR
+    shader post.vert post.vert
+    shader textures.frag post.frag -DPOST
+fi
+if [ "$step" != --build ]; then
+    for part in textures textures-shadow textures-post; do
+        "target/effects/$part/probe" "--$part"
+        echo "$part passed."
+    done
+fi

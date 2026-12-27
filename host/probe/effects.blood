@@ -1,0 +1,22 @@
+namespace probe
+
+// Run one check of the optional effect parts and return true, or false for another argument.
+// ./host/effects-check compiles the shaders that each one needs beside its own copy of the probe.
+priv fn effects(args: [str]) -> bool needs { gpu.Gpu } {
+    if args.len() != 1 { return false }
+    if args[0] == "--textures" {
+        extra_texels(false, 0)
+        filter_and_wrap()
+        refused_textures()
+        return true
+    }
+    if args[0] == "--textures-shadow" {
+        extra_texels(true, 4)
+        return true
+    }
+    if args[0] == "--textures-post" {
+        post_textures()
+        return true
+    }
+    false
+}

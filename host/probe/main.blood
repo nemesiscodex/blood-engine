@@ -340,6 +340,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             vertex(-1.0, -1.0, 0.0, 1.0), vertex(1.0, -1.0, 0.0, 1.0), vertex(0.0, 1.0, 0.0, 1.0),
         ]
         let args = std.os.args()
+        if effects(args) { return }
         if args.len() == 1 && args[0] == "--window" {
             // First, because window() ends offscreen and later windows would stay there.
             provide { Events, Desk } { reload_window(true) }

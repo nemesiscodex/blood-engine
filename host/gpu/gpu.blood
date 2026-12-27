@@ -268,6 +268,21 @@ pub extern service Gpu {
     /// Reject other sessions, unknown or filled layers and wrong byte counts. Rejection
     /// changes nothing, so the layer can be filled again.
     fn layer(array: u32, layer: u32, data: [u8]) -> bool = "gpu_layer"
+    /// Create 1 to MAX_TEXTURES further textures, once per surface session. Number them from zero in
+    /// this order. The first SURFACE_TEXTURES of them are also visible to surface.frag, its numbered
+    /// variants and post.frag, at the bindings that EXTRA(n) in bindings.glsl names. Shaders that
+    /// read none of them need no change.
+    /// The next frame loads the fragment shaders again, so call this while loading.
+    /// Reject other sessions, invalid descriptions and formats that the device cannot use in that
+    /// way. error_text names the texture and the reason. Rejection changes nothing.
+    fn textures(textures: [ExtraTexture]) -> bool = "gpu_textures"
+    /// Fill one layer of a texture that compute passes do not write. texture_layers gives the number
+    /// of layers and texture_layer_bytes the length of data, tightly packed and top row first.
+    /// Any order works. frame returns false until every layer has been filled once. Fill a layer
+    /// again at any time to change it for later frames.
+    /// Copies the data. A call can wait while three earlier ones are still in flight.
+    /// Reject unknown textures or layers and wrong byte counts. Rejection changes nothing.
+    fn texture_layer(texture: u32, layer: u32, data: [u8]) -> bool = "gpu_texture_layer"
     /// Replace surface triangles and select all of them with the session's winding rule.
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.

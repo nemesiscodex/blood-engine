@@ -1,0 +1,47 @@
+namespace gpu
+
+priv fn image(width: u32, height: u32, layers: u32, shape: u32, format: u32, levels: u32) -> ExtraTexture {
+    ExtraTexture { size: ImageSize { width, height }, layers, shape, format, levels }
+}
+
+test "an array layer or cube face holds all of its levels" {
+    let array = image(8, 4, 5, SHAPE_ARRAY, FORMAT_RG8, 4)
+    assert texture_layers(array) == 5
+    for layer in 0u32..5 { assert texture_layer_bytes(array, layer) == 2 * (32 + 8 + 2 + 1) }
+    assert texture_layer_bytes(array, 5) == 0
+    // Levels below 4x4 still take one whole block each.
+    let cube = image(8, 8, 6, SHAPE_CUBE, FORMAT_BC6H, 4)
+    assert texture_layers(cube) == 6 && texture_layer_bytes(cube, 5) == 16 * 7
+    assert texture_layer_bytes(image(8, 8, 1, SHAPE_2D, FORMAT_BC4, 4), 0) == 8 * 7
+}
+
+test "a volume takes one slice of one level per layer" {
+    let volume = image(16, 8, 5, SHAPE_3D, FORMAT_RGBA16F, 5)
+    assert texture_layers(volume) == 5 + 2 + 1 + 1 + 1
+    let sizes: [u64; 11] = [1024, 1024, 1024, 1024, 1024, 256, 256, 64, 16, 8, 0]
+    for i in 0..11 { assert texture_layer_bytes(volume, i.to_u32()) == sizes[i] }
+}
+
+test "every format has its size and written textures take no layers" {
+    let sizes: [(u32, u64); 10] = [
+        (FORMAT_RGBA8, 64), (FORMAT_BC7, 16), (FORMAT_BC5, 16), (FORMAT_R8, 16), (FORMAT_RG8, 32),
+        (FORMAT_RGBA16F, 128), (FORMAT_R11G11B10F, 64), (FORMAT_D16, 32), (FORMAT_BC4, 8), (FORMAT_BC6H, 16),
+    ]
+    for i in 0..10 {
+        assert sizes[i].0 == i.to_u32()
+        assert texture_layer_bytes(image(4, 4, 1, SHAPE_2D, sizes[i].0, 1), 0) == sizes[i].1
+    }
+    let written = image(4, 4, 4, SHAPE_3D, FORMAT_RGBA16F, 1)
+    written.written = 1
+    assert texture_layers(written) == 0 && texture_layer_bytes(written, 0) == 0
+}
+
+test "extra textures need an open surface" {
+    provide { Gpu } {
+        Gpu.close()
+        assert !Gpu.textures([image(4, 4, 1, SHAPE_2D, FORMAT_R8, 1)])
+        assert error_text() == "textures requires a surface session without extra textures"
+        assert !Gpu.texture_layer(0, 0, [0])
+        assert error_text() == "texture 0 does not exist: the session has 0"
+    }
+}

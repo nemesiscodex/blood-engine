@@ -1,0 +1,111 @@
+namespace gpu
+
+/// Formats of extra textures only. FORMAT_RGBA8, FORMAT_BC7 and FORMAT_BC5 work there too.
+/// One byte per pixel, read as red from 0 to 1.
+pub const FORMAT_R8: u32 = 3
+/// Two bytes per pixel, read as red and green from 0 to 1.
+pub const FORMAT_RG8: u32 = 4
+/// Eight bytes per pixel, four little-endian half floats.
+pub const FORMAT_RGBA16F: u32 = 5
+/// Four bytes per pixel, three small floats without a sign. Red is in the lowest 11 bits, then
+/// green in 11 and blue in 10. Good for light.
+pub const FORMAT_R11G11B10F: u32 = 6
+/// Two bytes per pixel, a little-endian depth from 0 to 65535, read as red from 0 to 1.
+pub const FORMAT_D16: u32 = 7
+/// Block compression to half a byte per pixel for one channel, read as red.
+pub const FORMAT_BC4: u32 = 8
+/// Block compression to one byte per pixel for three half floats without a sign. Good for baked light.
+pub const FORMAT_BC6H: u32 = 9
+
+/// One image, read with sampler2D.
+pub const SHAPE_2D: u32 = 0
+/// Up to 256 images of equal size, read with sampler2DArray.
+pub const SHAPE_ARRAY: u32 = 1
+/// A volume, read with sampler3D. Its layers are the slices along z.
+pub const SHAPE_3D: u32 = 2
+/// Six square images in the order +X, -X, +Y, -Y, +Z, -Z, read with samplerCube.
+pub const SHAPE_CUBE: u32 = 3
+
+/// Blend neighboring texels and mip levels.
+pub const FILTER_LINEAR: u32 = 0
+/// Read the nearest texel of the nearest level.
+pub const FILTER_NEAREST: u32 = 1
+
+/// Repeat the texture outside 0 to 1.
+pub const WRAP_REPEAT: u32 = 0
+/// Continue the edge texels outside 0 to 1.
+pub const WRAP_CLAMP: u32 = 1
+
+/// Most textures that Gpu.textures accepts. Compute passes can use all of them.
+pub const MAX_TEXTURES: u32 = 24
+/// The first ones, which surface.frag, its numbered variants and post.frag can read as well.
+pub const SURFACE_TEXTURES: u32 = 8
+
+/// One further texture of a surface session, beside its arrays. See Gpu.textures.
+@repr(C)
+@derive(Copy)
+pub struct ExtraTexture {
+    /// Size of level zero, 1 to 16384 pixels per side, 1 to 2048 for SHAPE_3D. The BC formats need
+    /// multiples of four, a cube equal sides.
+    pub size: ImageSize
+    /// 1 for SHAPE_2D, 1 to 256 images for SHAPE_ARRAY, 1 to 2048 slices for SHAPE_3D, 6 for SHAPE_CUBE.
+    pub layers: u32 = 1
+    pub shape: u32 = SHAPE_2D
+    /// One of the FORMAT constants. All are linear: shaders read the stored values unchanged.
+    pub format: u32 = FORMAT_RGBA8
+    /// Mip levels, from 1 up to a full chain down to 1x1. The caller supplies all of them.
+    pub levels: u32 = 1
+    pub filter: u32 = FILTER_LINEAR
+    /// Applies to every axis. Cubes always blend across their edges.
+    pub wrap: u32 = WRAP_REPEAT
+    /// 1 lets compute passes write the texture. It then starts as zeros and takes no layers. Only
+    /// SHAPE_2D and SHAPE_3D, and only uncompressed color formats that the GPU can write.
+    pub written: u32 = 0
+}
+
+priv fn block_bytes(format: u32) -> u64 {
+    if format == FORMAT_R8 { return 1 }
+    if format == FORMAT_RG8 || format == FORMAT_D16 { return 2 }
+    if format == FORMAT_RGBA8 || format == FORMAT_R11G11B10F { return 4 }
+    if format == FORMAT_RGBA16F || format == FORMAT_BC4 { return 8 }
+    16
+}
+
+/// Number of layers that Gpu.texture_layer takes to fill this texture, 0 if compute passes write
+/// it. It is the number of images, except for SHAPE_3D: there each slice of each level counts, all
+/// slices of level zero first. A volume of 8 slices and 2 levels takes layers 0 to 7 for level
+/// zero and 8 to 11 for level one.
+pub fn texture_layers(texture: ExtraTexture) -> u32 {
+    if texture.written != 0 { return 0 }
+    if texture.shape != SHAPE_3D { return texture.layers }
+    let total: u32 = 0
+    for level in 0..std.num.min(texture.levels, 12) { total += std.num.max(texture.layers >> level, 1) }
+    total
+}
+
+/// Bytes that Gpu.texture_layer takes for one layer: every level of one image, largest first, or
+/// one slice of one level of a SHAPE_3D texture. Zero for a layer outside texture_layers.
+/// Gpu.textures checks the description itself.
+pub fn texture_layer_bytes(texture: ExtraTexture, layer: u32) -> u64 {
+    if layer >= texture_layers(texture) || texture.levels > 15 { return 0 }
+    let first: u32 = 0
+    let end = texture.levels
+    if texture.shape == SHAPE_3D {
+        let left = layer
+        while left >= std.num.max(texture.layers >> first, 1) {
+            left -= std.num.max(texture.layers >> first, 1)
+            first += 1
+        }
+        end = first + 1
+    }
+    let blocks = texture.format == FORMAT_BC7 || texture.format == FORMAT_BC5 || texture.format == FORMAT_BC4 ||
+        texture.format == FORMAT_BC6H
+    let side: u64 = if blocks { 4 } else { 1 }
+    let bytes: u64 = 0
+    for level in first..end {
+        let width = std.num.max(texture.size.width >> level, 1).to_u64()
+        let height = std.num.max(texture.size.height >> level, 1).to_u64()
+        bytes += (width + side - 1) / side * ((height + side - 1) / side) * block_bytes(texture.format)
+    }
+    bytes
+}

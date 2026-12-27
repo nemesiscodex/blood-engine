@@ -1,5 +1,5 @@
 #pragma once
-#include <SDL3/SDL.h>
+#include "staging.h"
 
 // Texture arrays that a session fills one layer at a time. gpu.c owns the textures and
 // samplers. This part checks descriptions and layers, stages the bytes and tracks what is empty.
@@ -10,17 +10,12 @@ typedef struct { Uint32 width, height; } ImageSize;
 // Matches the @repr(C) struct of the same name in gpu.blood.
 typedef struct { ImageSize size; Uint32 layers, format, levels; } TextureArray;
 
-// Uploads that can be in flight. This bounds staging memory to three of the largest layers.
-enum { LAYER_STAGES = 3 };
-typedef struct { SDL_GPUTransferBuffer *buffer; SDL_GPUFence *fence; } LayerStage;
-
 typedef struct {
     TextureArray arrays[MAX_ARRAYS];
     SDL_GPUTexture *textures[MAX_ARRAYS]; // Borrowed from the session.
     Uint32 count, empty[MAX_ARRAYS];      // Layers still empty in each array.
     bool filled[MAX_ARRAYS][MAX_LAYERS];
-    LayerStage stages[LAYER_STAGES];
-    Uint32 stage;
+    Staging staging;
 } Layers;
 
 // Length of a full mip chain down to 1x1.

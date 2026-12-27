@@ -5,6 +5,7 @@ Package {
         symbols: [
             "gpu_open", "gpu_reserve", "gpu_update",
             "gpu_surface", "gpu_surface_no_cull", "gpu_surface_layers", "gpu_layer",
+            "gpu_textures", "gpu_texture_layer",
             "gpu_upload", "gpu_patch", "gpu_spans", "gpu_casters", "gpu_params", "gpu_shade",
             "gpu_meshes", "gpu_instances", "gpu_patch_instances", "gpu_joints", "gpu_visible", "gpu_visible_casters", "gpu_error",
             "gpu_atlas", "gpu_overlay", "gpu_frame", "gpu_poll", "gpu_poll_input", "gpu_keys", "gpu_pressed",
@@ -16,7 +17,7 @@ Package {
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
         }
         common: Link {
-            c_sources: ["gpu.c", "instances.c", "layers.c"]
+            c_sources: ["gpu.c", "instances.c", "layers.c", "staging.c", "textures.c"]
             libs: ["SDL3"]
         }
     }

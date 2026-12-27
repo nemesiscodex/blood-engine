@@ -518,6 +518,80 @@ also used. Each value is the median of ten runs with the lowest and highest.
 `surface_layers` allocates every texture at once. It usually takes a few milliseconds,
 but one run in an earlier pass took 355 ms on this shared GPU.
 
+## Read more textures
+
+The surface arrays hold materials. `textures` adds up to 24 others to a surface session:
+baked light, a volume, a sky cube or an image that a compute pass writes. Each has its own
+shape, format, mip levels, filter and wrap mode. Sessions that never call it bind exactly
+what they did before.
+
+```blood
+let volume = gpu.ExtraTexture {
+    size: gpu.ImageSize { width: 64, height: 64 }, layers: 32, shape: gpu.SHAPE_3D,
+    format: gpu.FORMAT_RGBA16F, wrap: gpu.WRAP_CLAMP,
+}
+let sky = gpu.ExtraTexture {
+    size: gpu.ImageSize { width: 256, height: 256 }, layers: 6, shape: gpu.SHAPE_CUBE,
+    format: gpu.FORMAT_BC6H, levels: 7,
+}
+assert gpu.Gpu.textures([volume, sky])
+for slice in 0u32..32 { assert gpu.Gpu.texture_layer(0, slice, light_slice(slice)) }
+for face in 0u32..6 { assert gpu.Gpu.texture_layer(1, face, sky_face(face)) }
+```
+
+Call `textures` once, after opening the surface and before the first frame. It makes that
+frame load the fragment shaders again, because their sampler slots change.
+`frame` returns false until every layer is filled. Unlike `layer`, `texture_layer` can fill
+a layer again later, for example to stream or change baked light.
+
+| Shape | GLSL | Layers for `texture_layer` | Bytes in one call |
+| --- | --- | --- | --- |
+| `SHAPE_2D` | `sampler2D` | 1 | All mip levels |
+| `SHAPE_ARRAY` | `sampler2DArray` | 1 to 256 images | All mip levels of one image |
+| `SHAPE_CUBE` | `samplerCube` | 6 faces: +X, −X, +Y, −Y, +Z, −Z | All mip levels of one face |
+| `SHAPE_3D` | `sampler3D` | Slices of level 0, then those of level 1 and so on | One slice of one level |
+
+`gpu.texture_layers` counts the calls and `gpu.texture_layer_bytes` gives the length of each.
+
+| Format | Bytes per pixel | Read as |
+| --- | --- | --- |
+| `FORMAT_R8`, `FORMAT_RG8`, `FORMAT_RGBA8` | 1, 2, 4 | 0 to 1 |
+| `FORMAT_RGBA16F` | 8 | Four half floats |
+| `FORMAT_R11G11B10F` | 4 | Three small floats, never negative |
+| `FORMAT_D16` | 2 | Red from 0 to 1. The shader compares depths itself |
+| `FORMAT_BC4` | 0.5 | Red from 0 to 1 |
+| `FORMAT_BC5`, `FORMAT_BC7` | 1 | As in [surface arrays](#choose-a-format) |
+| `FORMAT_BC6H` | 1 | Three half floats, never negative |
+
+The host never makes mip levels here. A format that the device lacks fails with a message
+such as `GPU does not support BC6H textures (texture 1, cube)`.
+
+Include [bindings.glsl](gpu/bindings.glsl) for the binding numbers. The first eight textures
+are visible to `surface.frag`, its numbered variants and `post.frag`, all others only to
+compute passes.
+
+```glsl
+#version 450
+#include "bindings.glsl"
+layout(set=2, binding=EXTRA(0)) uniform sampler3D light;
+layout(set=2, binding=EXTRA(1)) uniform samplerCube sky;
+```
+
+| | GLSL and Vulkan | Metal |
+| --- | --- | --- |
+| `EXTRA(n)`, n from 0 to 7 | `set=2, binding=4+n` | `texture(4+n)`, `sampler(4+n)` |
+
+The numbers stay the same with and without shadows, a third array, post or prefilter.
+[compile.sh](gpu/compile.sh) compiles one shader for the current platform and finds the
+include file.
+
+```sh
+sh "$src/compile.sh" "$src" shaders/surface.frag target/surface.frag
+```
+
+`./host/effects-check` reads every shape and format back. On a shared machine compile first
+with `--build` and then hold a lock only for `--run`.
+
 ## Cast shadows from a point light
 
 Set `Target.shadow_size` to the side of one square face in pixels (1 through
