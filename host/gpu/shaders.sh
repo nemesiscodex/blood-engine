@@ -4,8 +4,9 @@ case "$#:${3:-}" in
     2:) stages= ;;
     3:overlay) stages="overlay.vert overlay.frag" ;;
     3:depth) stages="depth.frag cover.vert" ;;
+    3:upscale) stages="cover.vert easu.frag rcas.frag" ;;
     *)
-        echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR [overlay|depth]" >&2
+        echo "Usage: sh shaders.sh GPU_SOURCE_DIR EXECUTABLE_DIR [overlay|depth|upscale]" >&2
         exit 2
         ;;
 esac

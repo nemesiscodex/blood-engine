@@ -16,6 +16,8 @@ pub fn main() -> u8 {
             "--shadow-depth" => check_shadow_depth(false),
             "--shadow-depth-third" => check_shadow_depth(true),
             "--refuse-shadow-depth" => refuse_shadow_depth(),
+            "--scale" => check_scale(),
+            "--scale-prefilter" => check_scale_prefilter(),
             "--measure" => {
                 let done = measure() catch { std.sys.IoError { .. } => false }
                 if !done {

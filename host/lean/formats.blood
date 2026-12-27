@@ -45,7 +45,7 @@ priv fn shows(target: gpu.Target, output: f32, offset: f32, gain: f32, alpha: bo
 }
 
 // Tell the formats apart by what each one loses: range, sign, precision and channels.
-priv fn stored_values(scene_format: u32, second_format: u32, samples: u32) needs { gpu.Gpu } {
+priv fn stored_values(scene_format: u8, second_format: u8, samples: u32) needs { gpu.Gpu } {
     let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, samples, post: 1, scene_format, second_format }
     assert open(3, target, false)
     defer gpu.Gpu.close()
@@ -68,8 +68,8 @@ priv fn stored_values(scene_format: u32, second_format: u32, samples: u32) needs
 
 // A slanted white edge takes the values of whole samples only.
 priv fn edge_samples(samples: u32, post: u32) needs { gpu.Gpu } {
-    let formats = post * gpu.TARGET_RG11B10F
-    let target = gpu.Target { width: 32, height: 32, r: 0.0, g: 0.0, b: 0.0, samples, post, scene_format: formats }
+    let format = if post == 1 { gpu.TARGET_RG11B10F } else { gpu.TARGET_RGBA16F }
+    let target = gpu.Target { width: 32, height: 32, r: 0.0, g: 0.0, b: 0.0, samples, post, scene_format: format }
     assert open(3, target, false)
     defer gpu.Gpu.close()
     let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
@@ -129,8 +129,8 @@ priv fn check_formats() needs { gpu.Gpu } {
     bad.samples = 3
     refuse(bad, "samples must be 1, 2 or 4")
 
-    let scenes: [u32; 2] = [gpu.TARGET_RGBA16F, gpu.TARGET_RG11B10F]
-    let seconds: [u32; 3] = [gpu.TARGET_RGBA16F, gpu.TARGET_RGBA8, gpu.TARGET_RG16F]
+    let scenes: [u8; 2] = [gpu.TARGET_RGBA16F, gpu.TARGET_RG11B10F]
+    let seconds: [u8; 3] = [gpu.TARGET_RGBA16F, gpu.TARGET_RGBA8, gpu.TARGET_RG16F]
     let counts: [u32; 3] = [1, 2, 4]
     for samples in counts {
         for scene in scenes {

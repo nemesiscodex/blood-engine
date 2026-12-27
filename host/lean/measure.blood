@@ -43,6 +43,13 @@ priv fn choices() -> Vec<Choice> {
     all.prepass = 1
     let shaded = all
     shaded.prepass = 0
+    let half = base
+    half.scale = 0.67
+    let sharp = half
+    sharp.upscale = gpu.UPSCALE_SHARP
+    let least = all
+    least.scale = 0.67
+    least.upscale = gpu.UPSCALE_SHARP
     [
         Choice { name: "defaults, 4 samples", target: base },
         Choice { name: "small formats", target: small },
@@ -52,8 +59,11 @@ priv fn choices() -> Vec<Choice> {
         Choice { name: "D16 shadows, compared", target: depth, shader: 1 },
         Choice { name: "D16, five faces kept", target: depth, shader: 1, keep: 31 },
         Choice { name: "D16, all faces kept", target: depth, shader: 1, keep: 63 },
-        Choice { name: "everything, 2 samples", target: all, shader: 1, keep: 31 },
-        Choice { name: "everything but the pre-pass", target: shaded, shader: 1, keep: 31 },
+        Choice { name: "scale 0.67", target: half },
+        Choice { name: "scale 0.67, sharp upscale", target: sharp },
+        Choice { name: "all above but the scale", target: all, shader: 1, keep: 31 },
+        Choice { name: "all, without the pre-pass", target: shaded, shader: 1, keep: 31 },
+        Choice { name: "all, with scale and upscale", target: least, shader: 1, keep: 31 },
     ]
 }
 
@@ -147,7 +157,9 @@ priv fn target_bytes(target: gpu.Target) -> u64 {
         (if target.second_format == gpu.TARGET_RGBA16F { 8 } else { 4 })
     let main = (outputs + 4) * target.samples.to_u64() + (if target.samples > 1 { outputs } else { 0 })
     let texel: u64 = if target.shadow_format == gpu.SHADOW_D16 { 2 } else { 8 }
-    main * 2560 * 1440 + texel * 6 * 1024 * 1024
+    let scene = gpu.scene_size(target)
+    let enlarged = if target.upscale == gpu.UPSCALE_SHARP && target.scale < 1.0 { 2 * (if target.scene_format == gpu.TARGET_RGBA16F { 8 } else { 4 }) } else { 0 }
+    main * scene.width.to_u64() * scene.height.to_u64() + enlarged * 2560 * 1440 + texel * 6 * 1024 * 1024
 }
 
 // Write one PPM per choice into an existing directory, to compare them by eye.
@@ -156,7 +168,8 @@ priv fn pictures(directory: str) -> bool needs { gpu.Gpu, std.sys.Fs } fails { s
     let table = choices()
     for i in 0..table.len() {
         defer gpu.Gpu.close()
-        if !load(table[i], scene) { return false }
+        // A GPU may lack one format or sample count. Show the others.
+        if !load(table[i], scene) { continue }
         let image = std.bytes.Bytes.new()
         image.push_str("P6\n2560 1440\n255\n")
         let start = image.len()
@@ -171,17 +184,26 @@ priv fn measure() -> bool needs { gpu.Gpu, std.sys.Stdio } fails { std.sys.IoErr
     let scene = heavy_scene()
     let table = choices()
     let times: Vec<Vec<f64>> = [[] for _ in 0..table.len()]
+    let reasons = Vec.filled<str>(table.len(), "")
     // Visit every choice once per round, so that a slow moment of the machine hits them all.
     for _ in 0..ROUNDS {
         for i in 0..table.len() {
-            let .Some(ms) = time_choice(table[i], scene) else { return false }
-            times[i].push(ms)
+            if !reasons[i].is_empty() { continue }
+            if time_choice(table[i], scene) is .Some(ms) {
+                times[i].push(ms)
+            } else {
+                reasons[i] = gpu.error_text()
+            }
         }
     }
     let .Some(fixed) = fixed_cost(scene) else { return false }
     std.sys.Stdio.write_out("2560 x 1440: $LAYERS covered layers of which a depth test shades 4, $BLADES thin blades, six shadow faces of 1024\n")?
     std.sys.Stdio.write_out("${padded("", 30)}GPU ms per frame, median of $ROUNDS (range)   target MB\n")?
     for i in 0..table.len() {
+        if !reasons[i].is_empty() {
+            std.sys.Stdio.write_out("${padded(table[i].name, 30)}${reasons[i]}\n")?
+            continue
+        }
         let sorted = times[i].clone()
         sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let spread = "${hundredths(sorted[ROUNDS / 2])} (${hundredths(sorted[0])} to ${hundredths(sorted[ROUNDS - 1])})"

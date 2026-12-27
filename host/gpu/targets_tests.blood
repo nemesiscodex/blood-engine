@@ -26,7 +26,7 @@ test "output formats need post and a value their output can hold" {
             target.scene_format = format
             assert refused(target, "scene_format cannot be")
         }
-        for format in [4u32, std.u32.MAX] {
+        for format in [4u8, 255] {
             target.scene_format = format
             assert refused(target, "is unknown")
         }
@@ -44,7 +44,7 @@ test "only surface sessions accept the pre-pass" {
         assert target.prepass == 0
         target.prepass = 1
         assert !Gpu.reserve(3, target, false) && error_text().contains("prepass must be 0")
-        for value in [2u32, std.u32.MAX] {
+        for value in [2u8, 255] {
             target.prepass = value
             assert refused(target, "prepass must be 0, or 1")
         }
@@ -59,13 +59,58 @@ test "depth-only shadow faces need a shadow size, and kept faces need them" {
         assert refused(target, "shadow_format requires shadow_size")
         assert !Gpu.reserve(3, target, false)
         target.shadow_size = 16
-        for format in [2u32, std.u32.MAX] {
+        for format in [2u8, 255] {
             target.shadow_format = format
             assert refused(target, "is unknown")
         }
         Gpu.close()
         assert !Gpu.keep_faces(0) && error_text().contains("keep_faces requires")
         assert Gpu.time_frames(true, 1) == 0
+    }
+}
+
+test "scene sizes round to whole pixels" {
+    let target = plain()
+    target.width = 2560
+    target.height = 1440
+    let sizes: [[f32; 3]; 4] = [[1.0, 2560.0, 1440.0], [0.67, 1715.0, 965.0], [0.5, 1280.0, 720.0], [0.59, 1510.0, 850.0]]
+    for want in sizes {
+        target.scale = want[0]
+        let size = scene_size(target)
+        assert size.width == want[1].to_u32() && size.height == want[2].to_u32()
+    }
+    target.width = 1
+    target.height = 1
+    target.scale = 0.5
+    assert scene_size(target).width == 1 && scene_size(target).height == 1
+}
+
+test "a smaller scene needs post and a scale from one half to one" {
+    provide { Gpu } {
+        let target = plain()
+        assert target.scale == 1.0 && target.upscale == UPSCALE_NONE
+        target.scale = 0.75
+        assert refused(target, "scale below 1 requires post")
+        assert !Gpu.reserve(3, target, false)
+        target = plain()
+        target.upscale = UPSCALE_SHARP
+        assert refused(target, "upscale must be 0, or 1 with post")
+        target = plain()
+        target.post = 1
+        let nan = 0.0f32 / 0.0
+        for scale in [0.49f32, 1.01, 0.0, -1.0, nan] {
+            target.scale = scale
+            assert refused(target, "scale must be 0.5 to 1")
+        }
+        target.scale = 0.75
+        // 2 stays free for an upscaler that also reads earlier frames.
+        target.upscale = 2
+        assert refused(target, "upscale must be")
+        target.upscale = UPSCALE_SHARP
+        for sharpness in [-0.01f32, 1.01, nan] {
+            target.sharpness = sharpness
+            assert refused(target, "sharpness must be 0 to 1")
+        }
     }
 }
 

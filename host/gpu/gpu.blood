@@ -10,21 +10,26 @@ pub struct Vertex {
 }
 
 /// Red, green, blue and alpha as 16-bit floats. Eight bytes per sample.
-pub const TARGET_RGBA16F: u32 = 0
+pub const TARGET_RGBA16F: u8 = 0
 /// Red and green as 11-bit and blue as 10-bit floats. Four bytes per sample. No alpha (reads 1)
 /// and no sign: negative values become 0. Red and green keep 6 bits of mantissa, blue 5.
-pub const TARGET_RG11B10F: u32 = 1
+pub const TARGET_RG11B10F: u8 = 1
 /// Four values from 0 to 1 in steps of 1/255, clamped. Four bytes per sample.
-pub const TARGET_RGBA8: u32 = 2
+pub const TARGET_RGBA8: u8 = 2
 /// Red and green as 16-bit floats. Four bytes per sample. Blue reads 0 and alpha 1.
-pub const TARGET_RG16F: u32 = 3
+pub const TARGET_RG16F: u8 = 3
 
 /// Shadow faces hold the number that shadow.frag writes, in R32_FLOAT beside a D32_FLOAT depth
 /// buffer. Eight bytes per texel.
-pub const SHADOW_R32F: u32 = 0
+pub const SHADOW_R32F: u8 = 0
 /// Shadow faces hold the depth from gl_Position, z / w from 0 to 1 in steps of 1/65535, and
 /// nothing else. Two bytes per texel and no color output.
-pub const SHADOW_D16: u32 = 1
+pub const SHADOW_D16: u8 = 1
+
+/// Post reads the scene at its own size. Upscale it there, for example with linear reads.
+pub const UPSCALE_NONE: u8 = 0
+/// The host enlarges the scene along its edges and sharpens it before post reads it.
+pub const UPSCALE_SHARP: u8 = 1
 
 /// Pixel dimensions, clear color in [0, 1] and samples per pixel.
 /// Sessions accept 1 (default), 2 or 4 (MSAA) and reject unsupported counts.
@@ -61,10 +66,10 @@ pub struct Target {
     /// Format of output 0 with post: TARGET_RGBA16F or TARGET_RG11B10F. Other values fail to
     /// open. So does anything but the default without post, or a format the GPU cannot draw into.
     /// Shaders need no change. The prefilter pyramid stays RGBA16_FLOAT.
-    pub scene_format: u32 = TARGET_RGBA16F
+    pub scene_format: u8 = TARGET_RGBA16F
     /// Format of output 1 with post: TARGET_RGBA16F, TARGET_RGBA8 or TARGET_RG16F. The same
     /// checks apply.
-    pub second_format: u32 = TARGET_RGBA16F
+    pub second_format: u8 = TARGET_RGBA16F
     /// 1 draws opaque spans and meshes into depth first, then shades only what stays visible with
     /// an equal test. Default 0 shades in submission order. Reject other values, and 1 on solid
     /// sessions. Frames without depth ignore it.
@@ -73,7 +78,7 @@ pub struct Target {
     /// `invariant gl_Position;`, or opening it fails. Spans and meshes whose fragment shader
     /// contains discard, writes depth or uses the sample mask stay out and draw as before. The host
     /// reads that from the shader. Of two opaque surfaces at exactly equal depth the last one shows.
-    pub prepass: u32 = 0
+    pub prepass: u8 = 0
     /// SHADOW_R32F (default) or SHADOW_D16. Reject other values, and SHADOW_D16 without shadow_size.
     ///
     /// SHADOW_D16 loads depth.frag from beside the executable instead of shadow.frag. The shadow
@@ -81,7 +86,21 @@ pub struct Target {
     /// before (nearest, clamp to edge) and can also declare a sampler2DShadow at slot 4. That one
     /// returns how much of a 2x2 texel footprint is at the given depth or farther, from 0 for full
     /// shadow to 1 for full light (linear, clamp to edge). Slot 3 stays reserved for a third array.
-    pub shadow_format: u32 = SHADOW_R32F
+    pub shadow_format: u8 = SHADOW_R32F
+    /// UPSCALE_NONE (default) or UPSCALE_SHARP. Reject other values, and UPSCALE_SHARP without post.
+    ///
+    /// With UPSCALE_SHARP and a scale below 1, sampler slot 0 of post.frag holds the scene at
+    /// width by height, in scene_format with alpha 1 and no negative values. Slot 1 keeps the
+    /// scene's size, so read it with normalized coordinates. The surface arrays use sharper mip
+    /// levels to match, except on Metal, where SDL ignores that. Loads cover.vert, easu.frag and
+    /// rcas.frag from beside the executable. At scale 1 it does and loads nothing.
+    pub upscale: u8 = UPSCALE_NONE
+    /// Side length of the scene as a fraction of width and height, 0.5 to 1. Below 1 it needs post.
+    /// The main pass, its depth, both outputs and the prefilter's input take scene_size pixels.
+    /// Post, overlay, capture and window keep width and height. Default 1.
+    pub scale: f32 = 1.0
+    /// Strength of the sharpening after UPSCALE_SHARP, 0 for none to 1.
+    pub sharpness: f32 = 0.87
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.

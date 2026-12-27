@@ -1,0 +1,12 @@
+namespace gpu
+
+/// Pixels that a session draws its scene into: width and height times Target.scale, each rounded
+/// to the nearest whole number and at least 1. Use it for the camera's pixel size and for
+/// anything that divides gl_FragCoord in a surface shader.
+pub fn scene_size(target: Target) -> ImageSize {
+    ImageSize { width: scaled(target.width, target.scale), height: scaled(target.height, target.scale) }
+}
+
+priv fn scaled(side: u32, scale: f32) -> u32 {
+    std.num.max(1, (side.to_f64() * scale.to_f64() + 0.5).to_u32())
+}

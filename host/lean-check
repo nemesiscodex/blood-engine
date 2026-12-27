@@ -63,4 +63,17 @@ for mode in shadow-depth shadow-depth-third; do
     sh gpu/instance.sh gpu shadow lean/cast.vert "$out" -DPLACED
     "$out/lean" "--$mode"
 done
+for mode in scale scale-prefilter; do
+    directory "$mode"
+    define=-DTWO
+    if [ "$mode" = scale-prefilter ]; then define=-DPYRAMID; fi
+    sh gpu/shaders.sh gpu "$out" upscale
+    sh gpu/shaders.sh gpu "$out" overlay
+    compile flat.vert "$out/surface.vert"
+    compile flat.frag "$out/surface.frag" -DPOST
+    compile ../probe/post.vert "$out/post.vert"
+    compile scaled.frag "$out/post.frag" "$define"
+    if [ "$mode" = scale-prefilter ]; then compile scaled_prefilter.frag "$out/prefilter.frag"; fi
+    "$out/lean" "--$mode"
+done
 echo "Lean frame options passed."
