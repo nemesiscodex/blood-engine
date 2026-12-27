@@ -118,7 +118,7 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
          1.0, -1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
          0.0,  1.0, 0.0, 1.0, 1.25, 0.25, 0.75, 0.75, 1.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0,
     ]
-    assert gpu.Gpu.surface(3, target, false, gpu.ImageSize { width: 2, height: 2 }, a,
+    assert gpu.Gpu.surface(6, target, false, gpu.ImageSize { width: 2, height: 2 }, a,
         gpu.ImageSize { width: 1, height: 1 }, b)
     defer gpu.Gpu.close()
     assert !gpu.Gpu.upload(tri[..47])
@@ -128,6 +128,8 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     params[0] = 1.0
     params[2] = 1.0
     assert gpu.Gpu.params(params)
+    surface_depth()
+    assert gpu.Gpu.upload(tri)
     if target.samples == 4 {
         edge(200)
         return
@@ -137,6 +139,30 @@ priv fn surface(target: gpu.Target) needs { gpu.Gpu } {
     assert gpu.Gpu.params(params)
     assert !gpu.Gpu.params(params[..31])
     pixel(50, 120)
+}
+
+// Both depths round to 65534 in D16. Cover every sample with near red and far green.
+priv fn surface_depth() needs { gpu.Gpu } {
+    let xs: [f32; 3] = [-1.0, 3.0, -1.0]
+    let ys: [f32; 3] = [-1.0, -1.0, 3.0]
+    let rgb = Vec.filled<u8>(3, 0)
+    for nearFirst in [false, true] {
+        let data = Vec.with_capacity<f32>(6 * 16)
+        for near in [nearFirst, !nearFirst] {
+            let z: f32 = if near { 0.999981 } else { 0.999983 }
+            let red: f32 = if near { 1.0 } else { 0.0 }
+            for i in 0..3 {
+                let vertex: [f32; 16] = [
+                    xs[i], ys[i], z, 1.0, 0.25,0.25,0.0,0.0, red,0.0,0.0,0.0, 1.0-red,0.0,0.0,0.0,
+                ]
+                for value in vertex { data.push(value) }
+            }
+        }
+        assert gpu.Gpu.upload(data)
+        if nearFirst { pixel(0, 120) } else { pixel(200, 0) }
+        assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 3))
+        assert rgb[0] == 200 && rgb[1] == 0 && rgb[2] == 0
+    }
 }
 
 // Each triangle covers one pixel center. A negative half width reverses the winding.

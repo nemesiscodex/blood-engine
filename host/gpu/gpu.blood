@@ -11,6 +11,7 @@ pub struct Vertex {
 
 /// Pixel dimensions, clear color in [0, 1] and samples per pixel.
 /// Sessions accept 1 (default) or 4 (MSAA) and reject unsupported counts.
+/// Surface sessions require D32_FLOAT depth. Solid sessions require D16_UNORM.
 /// Set post to 1 on either surface session to add a fullscreen pass. Default 0 draws
 /// directly. Reject other values, and any nonzero value on open or reserve.
 ///

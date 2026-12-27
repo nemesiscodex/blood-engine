@@ -132,9 +132,12 @@ static SDL_GPUShader *shader(const char *name, SDL_GPUShaderStage stage, Uint32 
 
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
 #define SCENE SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
-#define DEPTH SDL_GPU_TEXTUREFORMAT_D16_UNORM
 #define SHADOW SDL_GPU_TEXTUREFORMAT_R32_FLOAT
-#define SHADOW_DEPTH SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+#define SURFACE_DEPTH SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+
+static SDL_GPUTextureFormat depth_format(void) {
+    return gpu.surface ? SURFACE_DEPTH : SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+}
 
 // Fill the attributes of this session's vertex layout and return their count.
 static Uint32 vertex_attributes(SDL_GPUVertexAttribute attributes[4]) {
@@ -174,7 +177,7 @@ static bool pipelines(Uint32 stride, SDL_GPUSampleCount samples, SDL_GPUCullMode
             },
             .target_info = {
                 .color_target_descriptions = outputs, .num_color_targets = gpu.target.post ? 2 : 1,
-                .depth_stencil_format = DEPTH, .has_depth_stencil_target = true,
+                .depth_stencil_format = depth_format(), .has_depth_stencil_target = true,
             },
         };
         for (int i = 0; i < 2; ++i) {
@@ -277,7 +280,7 @@ static bool shadow_pipeline(void) {
             .target_info = {
                 .color_target_descriptions = &(SDL_GPUColorTargetDescription){ .format = SHADOW },
                 .num_color_targets = 1,
-                .depth_stencil_format = SHADOW_DEPTH, .has_depth_stencil_target = true,
+                .depth_stencil_format = SURFACE_DEPTH, .has_depth_stencil_target = true,
             },
         });
         SDL_ReleaseGPUShader(gpu.device, fs);
@@ -287,16 +290,13 @@ static bool shadow_pipeline(void) {
 }
 
 static bool open_shadow(void) {
-    if (!SDL_GPUTextureSupportsFormat(gpu.device, SHADOW_DEPTH, SDL_GPU_TEXTURETYPE_2D,
-                                      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
-        return SDL_SetError("GPU does not support D32_FLOAT shadow depth");
     SDL_GPUTextureCreateInfo texture = {
         .width = gpu.target.shadow_size * SHADOW_COLUMNS, .height = gpu.target.shadow_size * SHADOW_ROWS,
         .layer_count_or_depth = 1, .num_levels = 1,
         .format = SHADOW, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
     };
     if (!(gpu.shadow = SDL_CreateGPUTexture(gpu.device, &texture))) return false;
-    texture.format = SHADOW_DEPTH;
+    texture.format = SURFACE_DEPTH;
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     if (!(gpu.shadow_depth = SDL_CreateGPUTexture(gpu.device, &texture))) return false;
     return shadow_pipeline();
@@ -491,10 +491,15 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
     }
     gpu.target = *target;
     gpu.surface = surface;
+    if (!SDL_GPUTextureSupportsFormat(gpu.device, depth_format(), SDL_GPU_TEXTURETYPE_2D,
+                                      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        SDL_SetError("GPU does not support %s depth", surface ? "D32_FLOAT" : "D16_UNORM");
+        goto fail;
+    }
     SDL_GPUTextureFormat output = target->post ? SCENE : COLOR;
     if (samples == SDL_GPU_SAMPLECOUNT_4 &&
         (!SDL_GPUTextureSupportsSampleCount(gpu.device, output, samples) ||
-         !SDL_GPUTextureSupportsSampleCount(gpu.device, DEPTH, samples))) {
+         !SDL_GPUTextureSupportsSampleCount(gpu.device, depth_format(), samples))) {
         SDL_SetError("GPU does not support 4x MSAA for color and depth");
         goto fail;
     }
@@ -534,7 +539,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, bool sur
         for (Uint32 i = 0; i <= target->post; ++i)
             if (!(gpu.msaa[i] = SDL_CreateGPUTexture(gpu.device, &texture))) goto fail;
     }
-    texture.format = DEPTH;
+    texture.format = depth_format();
     texture.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     gpu.depth = SDL_CreateGPUTexture(gpu.device, &texture);
     if (!gpu.depth || !pipelines(stride, samples, cull)) goto fail;

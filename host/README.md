@@ -162,6 +162,11 @@ change lights with `gpu.Gpu.params` without replacing geometry.
 `gpu.Gpu.surface_no_cull` with the same arguments. Counterclockwise triangles
 remain front-facing.
 
+Both surface modes use D32_FLOAT for the main depth buffer and shadow maps.
+This keeps nearby depths distinct even near the far end of a perspective
+projection. The solid viewer uses D16_UNORM. Opening fails if the device
+cannot supply the format at the requested sample count.
+
 After a surface upload, use `gpu.Gpu.spans` to draw selected triangles without
 uploading the vertices again. This draws the first and third triangles. With
 `surface_no_cull`, only the first uses hardware backface culling.
