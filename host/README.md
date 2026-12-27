@@ -869,7 +869,7 @@ buffer itself, two bytes per texel, and no shadow fragment shader runs.
 3. Read plain depth at binding 2 as before, or let the hardware compare and blend 2 x 2 texels:
 
    ```glsl
-   layout(set=2,binding=4) uniform sampler2DShadow compared;
+   layout(set=2,binding=11) uniform sampler2DShadow compared;
    float light = textureLod(compared, vec3(atlas_uv, stored_depth(d) - bias), 0);
    ```
 
@@ -877,7 +877,11 @@ buffer itself, two bytes per texel, and no shadow fragment shader runs.
 | --- | --- | --- |
 | 2 | `sampler2D`, the number from `shadow.frag` | `sampler2D`, stored depth |
 | 3 | Third texture array, if any | The same |
-| 4 | Not available | `sampler2DShadow` on the same atlas |
+| 4 to 10 | Free for extra textures | The same |
+| 11 | Free for an extra texture | `sampler2DShadow` on the same atlas |
+
+On Metal these are the texture and sampler indices. The comparison takes the last of eight
+slots for extra textures, 4 to 11, so a `SHADOW_D16` session leaves seven of them instead of eight.
 
 The comparison clamps to the whole atlas, not to one face. Keep its footprint half a texel
 inside the tile.

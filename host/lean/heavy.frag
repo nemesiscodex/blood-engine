@@ -3,7 +3,7 @@
 layout(location=0) in vec4 shade;
 layout(location=1) in vec4 extra;
 #ifdef COMPARED
-layout(set=2,binding=4) uniform sampler2DShadow atlas;
+layout(set=2,binding=11) uniform sampler2DShadow atlas;
 #else
 layout(set=2,binding=2) uniform sampler2D atlas;
 #endif

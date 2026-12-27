@@ -6,7 +6,7 @@ layout(set=2,binding=2) uniform sampler2D atlas;
 #ifdef THIRD
 layout(set=2,binding=3) uniform sampler2DArray third;
 #endif
-layout(set=2,binding=4) uniform sampler2DShadow compared;
+layout(set=2,binding=11) uniform sampler2DShadow compared;
 layout(set=3,binding=0) uniform Params { vec4 data[8]; };
 layout(location=0) out vec4 color;
 

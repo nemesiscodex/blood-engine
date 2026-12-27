@@ -14,6 +14,8 @@ typedef struct { void *items; size_t count, capacity; } RangeList;
 enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
 enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 16 };
 enum { MAX_TIMED_FRAMES = 1000 };
+// The last of the fragment sampler slots that surface shaders may use. 4 to 10 stay free.
+enum { COMPARE_SLOT = 11 };
 // Vertex inputs: the expanded triangle list, then indexed instances without and with joints.
 enum { LIST, INSTANCED, SKINNED, INPUTS };
 // Depth states of a main pipeline: no test, test and write, or shade what the pre-pass left visible.
@@ -360,8 +362,8 @@ static SDL_GPUGraphicsPipeline *main_pipeline(int input, Uint32 fragment, bool p
 
 static bool open_shaders(SDL_GPUCullMode cull, Uint32 arrays) {
     // A third array always sits behind the shadow slot, so its binding never moves. The comparison
-    // sampler takes the slot behind that one, also without a third array.
-    gpu.samplers = gpu.target.shadow_format == SHADOW_D16 ? 5 : arrays == 3 ? 4 : arrays && gpu.target.shadow_size ? 3 : arrays;
+    // sampler takes the last slot, and SDL wants every slot below it counted.
+    gpu.samplers = gpu.target.shadow_format == SHADOW_D16 ? COMPARE_SLOT + 1 : arrays == 3 ? 4 : arrays && gpu.target.shadow_size ? 3 : arrays;
     gpu.cull_back = cull == SDL_GPU_CULLMODE_BACK;
     if (gpu.target.prepass && !open_depth_only()) return false;
     return open_vertex(LIST) && open_fragment(0);
@@ -1384,9 +1386,10 @@ static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool d
             SDL_BindGPUFragmentSamplers(pass, 3, &gpu.images[2], 1);
         }
         if (gpu.compare) {
-            // Shaders of a session with two arrays ignore slot 3.
-            if (!gpu.images[2].texture) SDL_BindGPUFragmentSamplers(pass, 3, &gpu.images[0], 1);
-            SDL_BindGPUFragmentSamplers(pass, 4,
+            // Shaders ignore the slots between, but every slot needs a texture.
+            for (Uint32 slot = gpu.images[2].texture ? 4 : 3; slot < COMPARE_SLOT; ++slot)
+                SDL_BindGPUFragmentSamplers(pass, slot, &gpu.images[0], 1);
+            SDL_BindGPUFragmentSamplers(pass, COMPARE_SLOT,
                 &(SDL_GPUTextureSamplerBinding){ .texture = gpu.shadow, .sampler = gpu.compare }, 1);
         }
         SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, params_bytes());

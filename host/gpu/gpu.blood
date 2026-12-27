@@ -83,9 +83,10 @@ pub struct Target {
     ///
     /// SHADOW_D16 loads depth.frag from beside the executable instead of shadow.frag. The shadow
     /// vertex shaders stay the same. The surface fragment shader reads plain depth at slot 2 as
-    /// before (nearest, clamp to edge) and can also declare a sampler2DShadow at slot 4. That one
+    /// before (nearest, clamp to edge) and can also declare a sampler2DShadow at slot 11. That one
     /// returns how much of a 2x2 texel footprint is at the given depth or farther, from 0 for full
     /// shadow to 1 for full light (linear, clamp to edge). Slot 3 stays reserved for a third array.
+    /// Do not declare slots 4 to 10.
     pub shadow_format: u8 = SHADOW_R32F
     /// UPSCALE_NONE (default) or UPSCALE_SHARP. Reject other values, and UPSCALE_SHARP without post.
     ///

@@ -119,9 +119,8 @@ priv fn prepass_order(post: u32) needs { gpu.Gpu } {
     }
 }
 
-priv fn check_prepass(post: u32) needs { gpu.Gpu } {
-    let counts: [u32; 3] = [1, 2, 4]
-    for samples in counts { same_pixels(samples, post) }
+priv fn check_prepass(post: u32) needs { gpu.Gpu, std.sys.Stdio } {
+    for samples in sample_counts(post) { same_pixels(samples, post) }
     prepass_order(post)
 }
 

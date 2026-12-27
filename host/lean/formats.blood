@@ -23,6 +23,18 @@ priv fn open(capacity: u64, target: gpu.Target, window: bool) -> bool needs { gp
     gpu.Gpu.surface(capacity, target, window, size, white, size, white)
 }
 
+// Every Vulkan GPU has 1 and 4 samples. Only some have 2, so say when that part is skipped.
+priv fn sample_counts(post: u32) -> Vec<u32> needs { gpu.Gpu, std.sys.Stdio } {
+    let two = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, samples: 2, post }
+    if open(3, two, false) {
+        gpu.Gpu.close()
+        return [1, 2, 4]
+    }
+    assert gpu.error_text().contains("does not support 2x MSAA")
+    std.sys.Stdio.eprintln("Skipping 2 samples: ${gpu.error_text()}")
+    [1, 4]
+}
+
 priv fn capture(target: gpu.Target) -> Vec<u8> needs { gpu.Gpu } {
     let size = 3 * target.width.to_u64() * target.height.to_u64()
     let rgb = Vec.filled<u8>(size, 0)
@@ -114,7 +126,7 @@ priv fn check_timing() needs { gpu.Gpu } {
     assert shows(target, 0.0, 0.0, 1.0, false, [51, 102, 153])
 }
 
-priv fn check_formats() needs { gpu.Gpu } {
+priv fn check_formats() needs { gpu.Gpu, std.sys.Stdio } {
     check_timing()
     let target = gpu.Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0, post: 1 }
     let bad = target
@@ -131,8 +143,7 @@ priv fn check_formats() needs { gpu.Gpu } {
 
     let scenes: [u8; 2] = [gpu.TARGET_RGBA16F, gpu.TARGET_RG11B10F]
     let seconds: [u8; 3] = [gpu.TARGET_RGBA16F, gpu.TARGET_RGBA8, gpu.TARGET_RG16F]
-    let counts: [u32; 3] = [1, 2, 4]
-    for samples in counts {
+    for samples in sample_counts(1) {
         for scene in scenes {
             for second in seconds { stored_values(scene, second, samples) }
         }
