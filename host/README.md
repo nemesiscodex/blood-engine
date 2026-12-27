@@ -104,6 +104,12 @@ The GPU host initializes SDL video for the session. It copies the vertices befor
   for a GPU fence and returns top-to-bottom RGB24 at the target resolution.
   Check each result and stop on a device error.
 
+Opening a solid or surface session loads the shaders. Each `frame` creates
+only the main pipelines it needs for the requested depth setting and the
+selected blend and culling modes. The session caches them until `close`.
+If creation fails, `frame` returns false before acquiring a command buffer.
+The selection stays intact and a retry reuses any completed pipelines.
+
 Run `./host/target/probe --window` after `./host/check` in a desktop session to
 compare captured pixels with offscreen pixels. See [Record gameplay](RECORD.md)
 to stream those frames and game sound to an MP4.
@@ -201,7 +207,7 @@ light in RGB and zero in alpha.
 The depth test still follows the frame setting. Blending preserves depth,
 destination alpha and all four channels of the optional second output.
 The default is `premultiplied: 0` for opaque geometry. Values above 1 are
-invalid. Each combination of blending and culling is cached on first use.
+invalid.
 Run `./host/blend-check` to verify the result with one or two outputs.
 
 The session copies the selection and reuses its storage. Invalid calls return

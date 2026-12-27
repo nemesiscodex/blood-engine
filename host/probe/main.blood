@@ -374,6 +374,8 @@ pub fn main() {
                 blend_spans(1, noCull, post)
                 blend_spans(4, noCull, post)
             }
+            // A new session per order leaves each depth mode to be drawn first once.
+            for depthFirst in [false, true] { blend_modes(depthFirst, post) }
             return
         }
         assert args.is_empty()
