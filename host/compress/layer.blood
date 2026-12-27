@@ -1,0 +1,100 @@
+namespace compress
+
+/// Layouts that gpu.layer_file reads.
+@derive(Copy, Eq)
+pub enum Format {
+    Rgba8
+    Bc7
+    Bc5
+}
+
+/// The BC7 encoder and decoder. Both take whole 4x4 blocks: 64 bytes of RGBA pixels against
+/// 16 encoded bytes. They return false for other lengths, and decode for an invalid block.
+pub extern service Blocks {
+    /// Quality 0 (fast) to 2 (best). The same input gives the same output.
+    fn encode(quality: u32, pixels: [u8], mut blocks: [u8]) -> bool = "compress_encode"
+    fn decode(blocks: [u8], mut pixels: [u8]) -> bool = "compress_decode"
+}
+
+/// One encoded mip level.
+priv fn encode_level(level: Image, format: Format, quality: u64) -> Vec<u8> needs { Blocks } {
+    match format {
+        .Rgba8 => level.rgba.clone(),
+        .Bc5 => encode_bc5(to_blocks(level), quality),
+        .Bc7 => {
+            let pixels = to_blocks(level)
+            let len = pixels.len() / 4
+            let out = Vec.filled<u8>(len, 0)
+            assert Blocks.encode(quality.to_u32(), pixels, mut out.items.slice_mut(0, len))
+            out
+        },
+    }
+}
+
+/// What a shader reads from one encoded level, or .None for bytes that are no valid level.
+pub fn decode_level(bytes: [u8], format: Format, width: u64, height: u64) -> Option<Image> needs { Blocks } {
+    if bytes.len() != level_bytes(format, width, height) { return .None }
+    match format {
+        .Rgba8 => .Some(Image { width, height, rgba: bytes.to_vec() }),
+        .Bc5 => .Some(from_blocks(decode_bc5(bytes), width, height)),
+        .Bc7 => {
+            let len = bytes.len() * 4
+            let pixels = Vec.filled<u8>(len, 0)
+            if !Blocks.decode(bytes, mut pixels.items.slice_mut(0, len)) { return .None }
+            .Some(from_blocks(pixels, width, height))
+        },
+    }
+}
+
+/// Bytes of one level of this size.
+pub fn level_bytes(format: Format, width: u64, height: u64) -> u64 {
+    if format == .Rgba8 { width * height * 4 } else { (width + 3) / 4 * ((height + 3) / 4) * 16 }
+}
+
+priv fn header(format: Format, width: u64, height: u64, levels: u64) -> std.bytes.Bytes {
+    let dxgi: u32 = match format {
+        .Rgba8 => 28,
+        .Bc7 => 98,
+        .Bc5 => 83,
+    }
+    // Caps, height, width, pixel format and mip count, then row pitch or level size.
+    let flags: u32 = 0x21007 | (if format == .Rgba8 { 8 } else { 0x80000 })
+    let pitch = if format == .Rgba8 { width * 4 } else { level_bytes(format, width, height) }
+    let out = std.bytes.Bytes.with_capacity(148)
+    out.push_u32_le(0x20534444) // "DDS "
+    for field in [124u32, flags, height.to_u32(), width.to_u32(), pitch.to_u32(), 0, levels.to_u32()] { out.push_u32_le(field) }
+    for _ in 0..11 { out.push_u32_le(0) }
+    // A 32-byte pixel format that defers to the "DX10" header below.
+    for field in [32u32, 4, 0x30315844, 0, 0, 0, 0, 0] { out.push_u32_le(field) }
+    for field in [0x401008u32, 0, 0, 0, 0] { out.push_u32_le(field) }
+    // Format, 2D texture, no flags, one layer.
+    for field in [dxgi, 3, 0, 1, 0] { out.push_u32_le(field) }
+    out
+}
+
+/// One encoded layer as a DDS file, and the error of its full-size level.
+pub struct Encoded {
+    pub file: std.bytes.Bytes
+    /// PSNR in decibels for red, green, blue and alpha. .None is exact, or a channel that the
+    /// format does not store.
+    pub psnr: [Option<f64>; 4]
+}
+
+/// Make the mip levels and encode each one. levels must be 1 to chain(width, height). BC7 and
+/// BC5 sides must be multiples of four. quality is 0 to 2 and does not change RGBA8.
+pub fn encode(move image: Image, format: Format, levels: u64, quality: u64) -> Encoded needs { Blocks } {
+    let file = header(format, image.width, image.height, levels)
+    let psnrs: [Option<f64>; 4] = [.None, .None, .None, .None]
+    let level = move image
+    for i in 0..levels {
+        let bytes = encode_level(level, format, quality)
+        if i == 0 {
+            if decode_level(bytes, format, level.width, level.height) is .Some(shown) {
+                for channel in 0u64..(if format == .Bc5 { 2 } else { 4 }) { psnrs[channel] = psnr(level, shown, channel) }
+            }
+        }
+        file.push_bytes(bytes)
+        if i + 1 < levels { level = half(level) }
+    }
+    Encoded { file: move file, psnr: psnrs }
+}

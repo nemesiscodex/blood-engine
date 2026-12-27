@@ -1,0 +1,86 @@
+namespace compress
+
+/// Tightly packed RGBA8 pixels from the top left.
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+/// The next smaller mip level. Each pixel is the rounded average of the source pixels it
+/// covers, on the stored values without a color space. For even sides that is a 2x2 box.
+pub fn half(source: Image) -> Image {
+    let width = std.num.max(source.width / 2, 1)
+    let height = std.num.max(source.height / 2, 1)
+    let out = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        let top = y * source.height / height
+        let bottom = (y + 1) * source.height / height
+        for x in 0..width {
+            let left = x * source.width / width
+            let right = (x + 1) * source.width / width
+            let count = (bottom - top) * (right - left)
+            for channel in 0..4 {
+                let sum: u64 = 0
+                for sy in top..bottom {
+                    for sx in left..right { sum += source.rgba[4 * (sy * source.width + sx) + channel].to_u64() }
+                }
+                out.push(((sum + count / 2) / count).to_u8())
+            }
+        }
+    }
+    Image { width, height, rgba: out }
+}
+
+/// Mip levels from the full size down to 1x1.
+pub fn chain(width: u64, height: u64) -> u64 {
+    let levels: u64 = 1
+    let side = std.num.max(width, height)
+    while side > 1 {
+        side /= 2
+        levels += 1
+    }
+    levels
+}
+
+/// The image as 4x4 blocks in rows, 16 pixels each. Blocks beyond an edge repeat its last pixels.
+pub fn to_blocks(image: Image) -> Vec<u8> {
+    let across = (image.width + 3) / 4
+    let down = (image.height + 3) / 4
+    let out = Vec.with_capacity<u8>(across * down * 64)
+    for block in 0..across * down {
+        for i in 0..16 {
+            let x = std.num.min(block % across * 4 + i % 4, image.width - 1)
+            let y = std.num.min(block / across * 4 + i / 4, image.height - 1)
+            let at = 4 * (y * image.width + x)
+            for channel in 0..4 { out.push(image.rgba[at + channel]) }
+        }
+    }
+    out
+}
+
+/// Undo to_blocks for an image of this size.
+pub fn from_blocks(blocks: [u8], width: u64, height: u64) -> Image {
+    let across = (width + 3) / 4
+    let out = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let at = 64 * (y / 4 * across + x / 4) + 4 * (y % 4 * 4 + x % 4)
+            for channel in 0..4 { out.push(blocks[at + channel]) }
+        }
+    }
+    Image { width, height, rgba: out }
+}
+
+/// Peak signal-to-noise ratio of one channel in decibels, or .None when it is exact.
+pub fn psnr(a: Image, b: Image, channel: u64) -> Option<f64> {
+    let sum: u64 = 0
+    for i in 0..a.width * a.height {
+        let x = a.rgba[4 * i + channel].to_u64()
+        let y = b.rgba[4 * i + channel].to_u64()
+        let off = if x > y { x - y } else { y - x }
+        sum += off * off
+    }
+    if sum == 0 { return .None }
+    .Some(10.0 * std.f64.log10(65025.0 * (a.width * a.height).to_f64() / sum.to_f64()))
+}

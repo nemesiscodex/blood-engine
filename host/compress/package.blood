@@ -1,0 +1,10 @@
+Package {
+    name: "compress"
+    entry: "compress.main"
+    ffi: Ffi {
+        symbols: ["compress_encode", "compress_decode"]
+        common: Link {
+            c_sources: ["blocks.cpp"]
+        }
+    }
+}

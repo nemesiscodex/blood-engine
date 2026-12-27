@@ -1,0 +1,138 @@
+namespace compress
+
+// A repeatable image with smooth ramps, one hard edge and an alpha ramp.
+priv fn picture(width: u64, height: u64) -> Image {
+    let rgba = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let dark = x > y
+            rgba.push((40 + x * 200 / width).to_u8())
+            rgba.push((if dark { 30 } else { 180 + y * 40 / height }).to_u8())
+            rgba.push((90 + (x + y) * 100 / (width + height)).to_u8())
+            rgba.push((255 - y * 255 / height).to_u8())
+        }
+    }
+    Image { width, height, rgba }
+}
+
+test "each smaller level averages the pixels it covers" {
+    let four = Image { width: 2, height: 2, rgba: [0,10,0,255, 1,20,0,255, 1,30,0,255, 1,41,0,255] }
+    let one = half(four)
+    assert one.width == 1 && one.height == 1
+    assert one.rgba == [1, 25, 0, 255]
+    // Three pixels become one without losing any of them.
+    let three = half(Image { width: 3, height: 1, rgba: [0,0,0,0, 30,0,0,0, 60,0,0,9] })
+    assert three.width == 1 && three.rgba == [30, 0, 0, 3]
+    assert chain(1, 1) == 1 && chain(2048, 2048) == 12 && chain(3, 9) == 4
+}
+
+test "blocks keep every pixel and repeat the edge" {
+    let image = picture(6, 5)
+    let blocks = to_blocks(image)
+    assert blocks.len() == 4 * 64
+    assert from_blocks(blocks, 6, 5).rgba == image.rgba
+    // The last block starts at (4, 4) and holds only the pixels at x 4 and 5.
+    for i in 0..4 { assert blocks[3 * 64 + 4 * 15 + i] == image.rgba[4 * 29 + i] }
+}
+
+test "flat and two-value BC5 blocks are exact" {
+    let pixels = Vec.filled<u8>(64, 0)
+    for i in 0..16 {
+        pixels[4 * i] = 77
+        pixels[4 * i + 1] = if i % 3 == 0 { 0 } else { 255 }
+    }
+    for quality in 0..3 {
+        let shown = decode_bc5(encode_bc5(pixels, quality))
+        for i in 0..16 {
+            assert shown[4 * i] == 77 && shown[4 * i + 1] == pixels[4 * i + 1]
+            assert shown[4 * i + 2] == 0 && shown[4 * i + 3] == 255
+        }
+    }
+}
+
+test "BC5 decodes the six-value order that other encoders write" {
+    // Endpoints 0 and 100 in ascending order, indices 0 to 7 twice.
+    let block: [u8; 16] = [0, 100, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA, 0, 0, 0, 0, 0, 0, 0, 0]
+    let shown = decode_bc5(block)
+    let expected: [u8; 8] = [0, 100, 20, 40, 60, 80, 0, 255]
+    for i in 0..16 { assert shown[4 * i] == expected[i % 8] }
+}
+
+test "higher quality never adds BC5 error" {
+    let image = picture(64, 64)
+    let last: [f64; 2] = [0.0, 0.0]
+    for quality in 0..3 {
+        let shown = from_blocks(decode_bc5(encode_bc5(to_blocks(image), quality)), 64, 64)
+        for channel in 0..2 {
+            let db = psnr(image, shown, channel) ?? 99.0
+            assert db >= last[channel] && db > 40.0
+            last[channel] = db
+        }
+    }
+}
+
+test "BC7 files repeat exactly and stay close to the source" {
+    provide { Blocks } {
+        let last: f64 = 0.0
+        for quality in 0..3 {
+            let first = encode(picture(64, 32), .Bc7, 7, quality)
+            let second = encode(picture(64, 32), .Bc7, 7, quality)
+            assert std.bytes.eq(first.file, second.file)
+            assert first.file.len() == 148 + 16 * (128 + 32 + 8 + 2 + 1 + 1 + 1)
+            let red = first.psnr[0] ?? 99.0
+            assert red > 38.0 && red >= last
+            last = red
+        }
+    }
+}
+
+test "encoded bytes decode to their source size only" {
+    provide { Blocks } {
+        assert decode_level([0, 0, 0], .Bc7, 4, 4) is .None
+        // Sixteen zero bytes name no BC7 mode.
+        assert decode_level(Vec.filled<u8>(16, 0), .Bc7, 4, 4) is .None
+        let exact = encode(picture(5, 3), .Rgba8, 1, 0)
+        assert exact.psnr[0] is .None
+        assert std.bytes.eq(exact.file.view_of()[148..], picture(5, 3).rgba)
+        let one = [1u8; 64]
+        let short = Vec.filled<u8>(15, 0)
+        assert !Blocks.encode(0, one, mut short.items.slice_mut(0, 15))
+        let block = Vec.filled<u8>(16, 0)
+        assert !Blocks.encode(3, one, mut block.items.slice_mut(0, 16))
+    }
+}
+
+priv fn rejected(args: [str]) -> Option<u64> {
+    match try parse(args) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.argument),
+    }
+}
+
+test "arguments name the first mistake" {
+    let job = parse(["--size", "8x4", "--format", "bc5", "--quality", "best", "--levels", "2", "--layer", "3", "in", "out"])?
+    assert job.width == 8 && job.height == 4 && job.format == .Bc5 && job.quality == 2
+    assert (job.levels ?? 0) == 2 && (job.layer ?? 0) == 3 && job.paths == ["in", "out"]
+    assert parse(["--decode", "in", "out"])?.decode
+    assert rejected([]) == .Some(0)
+    assert rejected(["in", "out"]) == .Some(2)
+    assert rejected(["--size", "8", "in", "out"]) == .Some(1)
+    assert rejected(["--size", "8x0", "in", "out"]) == .Some(1)
+    assert rejected(["--size", "8x8", "--format", "bc1", "in", "out"]) == .Some(3)
+    assert rejected(["--size", "8x8", "--wrong", "1", "in", "out"]) == .Some(3)
+    assert rejected(["--size", "8x8", "in", "out", "--levels"]) == .Some(5)
+    assert rejected(["--size", "8x8", "in", "out", "more"]) == .Some(4)
+}
+
+test "sizes that cannot be encoded are explained" {
+    let job = Job { width: 8, height: 8, paths: ["in", "out"] }
+    assert problem(job, 256) == ""
+    assert problem(job, 255) == "in: 255 bytes are not whole layers of 256"
+    assert problem(job, 512) == "in has 2 layers: choose one with --layer"
+    job.layer = .Some(2)
+    assert problem(job, 512) == "--layer: in has 2 layers, counted from 0"
+    job.levels = .Some(5)
+    assert problem(job, 512) == "--levels: this size allows 1 to 4"
+    job.width = 6
+    assert problem(job, 512) == "--size: bc7 and bc5 need sides that are multiples of 4"
+}

@@ -1,0 +1,110 @@
+namespace compress
+
+// BC5 stores red and green as two independent 8-byte halves. Each half holds two endpoints
+// and sixteen 3-bit indices into the eight evenly spaced values between them. All integers,
+// so every machine picks the same blocks.
+
+@derive(Copy)
+priv struct Half {
+    high: u64
+    low: u64
+}
+
+// Step 0 is high and step 7 is low. The result is seven times the value.
+priv fn sevenfold(h: Half, step: u64) -> u64 { h.high * (7 - step) + h.low * step }
+
+// The step nearest to a value, clamped to the endpoints. Needs high above low.
+priv fn nearest(h: Half, value: u64) -> u64 {
+    if value >= h.high { return 0 }
+    if value <= h.low { return 7 }
+    let range = h.high - h.low
+    (7 * (h.high - value) + range / 2) / range
+}
+
+priv fn half_error(values: [u64; 16], h: Half) -> u64 {
+    let sum: u64 = 0
+    for value in values {
+        let shown = sevenfold(h, nearest(h, value))
+        let wanted = 7 * value
+        let off = if shown > wanted { shown - wanted } else { wanted - shown }
+        sum += off * off
+    }
+    sum
+}
+
+// Search endpoints up to reach steps inside the block's own range.
+priv fn encode_half(values: [u64; 16], reach: u64) -> u64 {
+    let widest = Half { high: 0, low: 255 }
+    for value in values {
+        widest.high = std.num.max(widest.high, value)
+        widest.low = std.num.min(widest.low, value)
+    }
+    // Equal endpoints with zero indices reproduce a flat block exactly.
+    if widest.high == widest.low { return widest.high | (widest.low << 8) }
+    let best = widest
+    let least = half_error(values, best)
+    for down in 0..=reach {
+        for up in 0..=reach {
+            if widest.high - widest.low <= down + up { continue }
+            let h = Half { high: widest.high - down, low: widest.low + up }
+            let off = half_error(values, h)
+            if off < least {
+                least = off
+                best = h
+            }
+        }
+    }
+    let bits = best.high | (best.low << 8)
+    for i in 0..16 {
+        // The format numbers the endpoints 0 and 1 and the six steps between them 2 to 7.
+        let step = nearest(best, values[i])
+        let index = if step == 0 { 0 } else if step == 7 { 1 } else { step + 1 }
+        bits |= index << (16 + 3 * i)
+    }
+    bits
+}
+
+priv fn decode_half(bits: u64, i: u64) -> u64 {
+    let h = Half { high: bits & 255, low: bits >> 8 & 255 }
+    let index = bits >> (16 + 3 * i) & 7
+    if h.high > h.low {
+        let step = if index == 0 { 0 } else if index == 1 { 7 } else { index - 1 }
+        return (sevenfold(h, step) + 3) / 7
+    }
+    // With endpoints in this order the format has four steps between them, then 0 and 255.
+    if index == 6 { return 0 }
+    if index == 7 { return 255 }
+    let step = if index == 0 { 0 } else if index == 1 { 5 } else { index - 1 }
+    (h.high * (5 - step) + h.low * step + 2) / 5
+}
+
+/// Encode the red and green of 4x4 RGBA blocks, 64 bytes in and 16 out. Quality 0 to 2.
+pub fn encode_bc5(pixels: [u8], quality: u64) -> Vec<u8> {
+    let reach: u64 = if quality == 0 { 0 } else if quality == 1 { 3 } else { 8 }
+    let out = Vec.with_capacity<u8>(pixels.len() / 4)
+    for block in 0..pixels.len() / 64 {
+        for channel in 0..2 {
+            let values: [u64; 16] = [0; 16]
+            for i in 0..16 { values[i] = pixels[64 * block + 4 * i + channel].to_u64() }
+            let bits = encode_half(values, reach)
+            for i in 0..8 { out.push((bits >> (8 * i) & 255).to_u8()) }
+        }
+    }
+    out
+}
+
+/// Decode BC5 blocks to RGBA with blue 0 and alpha 255, as a shader reads them.
+pub fn decode_bc5(blocks: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(blocks.len() * 4)
+    for block in 0..blocks.len() / 16 {
+        let halves: [u64; 2] = [0, 0]
+        for i in 0..16 { halves[i / 8] |= blocks[16 * block + i].to_u64() << (8 * (i % 8)) }
+        for i in 0..16 {
+            out.push(decode_half(halves[0], i).to_u8())
+            out.push(decode_half(halves[1], i).to_u8())
+            out.push(0)
+            out.push(255)
+        }
+    }
+    out
+}
