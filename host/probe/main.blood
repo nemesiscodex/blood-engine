@@ -84,7 +84,7 @@ priv fn reject_params(vec4s: u32) needs { gpu.Gpu } {
 priv fn uniform_sizes(target: gpu.Target) needs { gpu.Gpu } {
     let size = gpu.ImageSize { width: 1, height: 1 }
     let white = Vec.filled<u8>(8, 255)
-    let sizes: [u32; 9] = [8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let sizes: [u32; 10] = [8, 9, 10, 11, 12, 13, 14, 15, 16, 32]
     for vec4s in sizes {
         let sized = target
         sized.uniform_vec4s = vec4s
@@ -93,7 +93,7 @@ priv fn uniform_sizes(target: gpu.Target) needs { gpu.Gpu } {
         reject_params(vec4s)
         gpu.Gpu.close()
     }
-    let invalid: [u32; 4] = [0, 7, 17, std.u32.MAX]
+    let invalid: [u32; 4] = [0, 7, 33, std.u32.MAX]
     for vec4s in invalid {
         let bad = target
         bad.uniform_vec4s = vec4s
@@ -106,8 +106,8 @@ priv fn uniform_sizes(target: gpu.Target) needs { gpu.Gpu } {
 priv fn block_size(arg: str) -> u32 {
     if arg == "8" { return 8 }
     if arg == "9" { return 9 }
-    assert arg == "16"
-    16
+    assert arg == "32"
+    32
 }
 
 // Swap the two arrays so each sampler must reach layer 127 and layer 64.

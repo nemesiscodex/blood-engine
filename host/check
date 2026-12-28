@@ -37,7 +37,7 @@ if [ "$(uname -s)" = Linux ]; then
     if command -v sway >/dev/null; then ./pace-check; fi
 fi
 # Repeat both optional passes with the default, an odd and the largest uniform block.
-for vec4s in 8 9 16; do
+for vec4s in 8 9 32; do
     # Keep the two-output surface fragment beside a separate executable.
     out=target/post$vec4s
     sh gpu/shaders.sh gpu "$out" overlay

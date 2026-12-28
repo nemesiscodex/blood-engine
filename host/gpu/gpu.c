@@ -18,7 +18,7 @@ typedef struct { Uint32 first, count, faces; } Caster;
 typedef struct { void *items; size_t count, capacity; } RangeList;
 typedef struct { Uint32 shader, input, cull_back, premultiplied; } Way;
 enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
-enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 16 };
+enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 32 };
 enum { MAX_TIMED_FRAMES = 1000 };
 enum { MAX_BUILDERS = 8 };
 // Vertex inputs: the uploaded triangle list, then indexed instances without and with joints.
@@ -1122,7 +1122,7 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
         return SDL_SetError("GPU target fewer_copies must be 0, or 1 for a surface session");
     if (target->uniform_vec4s < MIN_UNIFORM_VEC4S || target->uniform_vec4s > MAX_UNIFORM_VEC4S ||
         (target->uniform_vec4s != MIN_UNIFORM_VEC4S && !surface))
-        return SDL_SetError("GPU target uniform_vec4s must be 8, or 8 to 16 for a surface session");
+        return SDL_SetError("GPU target uniform_vec4s must be 8, or 8 to 32 for a surface session");
     if (!targets_valid(target)) return false;
     if (!gpu.device) {
 #ifdef SDL_PLATFORM_LINUX

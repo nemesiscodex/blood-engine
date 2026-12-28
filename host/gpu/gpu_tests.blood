@@ -160,12 +160,12 @@ test "prefilter defaults off and requires post mode one" {
     }
 }
 
-test "uniform blocks default to 8 float4 values and only surfaces accept up to 16" {
+test "uniform blocks default to 8 float4 values and only surfaces accept up to 32" {
     provide { Gpu } {
         let target = Target { width: 1, height: 1, r: 0.0, g: 0.0, b: 0.0 }
         assert target.uniform_vec4s == 8
         let p = Vertex { x: 0.0, y: 0.0, z: 0.0, r: 1.0, g: 0.0, b: 0.0 }
-        let solid: [u32; 5] = [0, 7, 9, 16, std.u32.MAX]
+        let solid: [u32; 5] = [0, 7, 9, 32, std.u32.MAX]
         for count in solid {
             target.uniform_vec4s = count
             assert !Gpu.open([p, p, p], target, false)
@@ -173,7 +173,7 @@ test "uniform blocks default to 8 float4 values and only surfaces accept up to 1
         }
         let size = ImageSize { width: 1, height: 1 }
         let pixels = Vec.filled<u8>(8, 255)
-        let invalid: [u32; 4] = [0, 7, 17, std.u32.MAX]
+        let invalid: [u32; 4] = [0, 7, 33, std.u32.MAX]
         for count in invalid {
             target.uniform_vec4s = count
             assert !Gpu.surface(3, target, false, size, pixels, size, pixels)

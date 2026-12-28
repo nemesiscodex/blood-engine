@@ -53,9 +53,9 @@ pub struct Target {
     pub post: u32 = 0
     /// Pixels per shadow face. Zero disables shadows. Surface sessions accept up to 2048.
     pub shadow_size: u32 = 0
-    /// Size of the Gpu.params block in float4 values. Surface sessions accept 8 through 16.
-    /// Solid sessions accept only the default. Declare the same array length in every shader
-    /// that reads the block. The shadow face index follows the last configured float4.
+    /// Size of the Gpu.params block in float4 values. Surface sessions accept 8 through 32.
+    /// Solid sessions accept only the default. A shader that needs only the first of them may declare
+    /// a shorter array, but not `shadow.vert`: its face index follows the last configured float4.
     pub uniform_vec4s: u32 = 8
     /// Default 0 skips the prefilter. Accept 1 only with post = 1 and reject other values.
     /// Before post, run post.vert and prefilter.frag with the same two resolved inputs

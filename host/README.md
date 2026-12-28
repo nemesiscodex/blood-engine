@@ -415,7 +415,7 @@ with `#ifdef` can build them all.
 
 `Target.uniform_vec4s` sets how many float4 values `gpu.Gpu.params` copies to
 the shaders. The default is 8. A surface session accepts any count from 8
-through 16. Other counts, and anything but 8 on a solid session, fail to open.
+through 32. Other counts, and anything but 8 on a solid session, fail to open.
 
 ```blood
 let target = gpu.Target {
@@ -427,11 +427,12 @@ This session needs exactly 48 floats per `params` call, four for each float4.
 Any other length returns false and keeps the previous values. All values are
 zero until the first successful call. The count stays fixed until `close`.
 
-Declare the same array length, here `vec4 data[12]`, in every shader that reads
-the block. The host cannot check this. A mismatch in `shadow.vert` reads the
+Declare the same array length, here `vec4 data[12]`, in the shaders that read
+the block. One that needs only the first values may declare a shorter array,
+except `shadow.vert`. The host cannot check this. A mismatch in `shadow.vert` reads the
 face index from the wrong place. `./host/check` compiles the
 [shadow](probe/shadow.vert) and [post](probe/post.frag) probe shaders for 8, 9
-and 16 values and checks that the last one reaches every stage.
+and 32 values and checks that the last one reaches every stage.
 
 Rebuild the Blood package and its C host together when updating because the
 target structure has grown.
