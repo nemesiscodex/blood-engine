@@ -1,0 +1,200 @@
+namespace audio
+
+// Every signal here is made up. Only the last test opens a device, and only SDL's dummy or disk one.
+
+/// A buzz of a few harmonics with a slow swell, a little like a vowel. From -1 to 1.
+priv fn buzz(i: u64) -> f64 {
+    let t = i.to_f64() / SPEECH_RATE.to_f64()
+    let voice: f64 = 0.0
+    // The pitch glides, so that no two moments sound alike.
+    let turns = 140.0 * t + 6.0 * (std.f64.TAU * 1.3 * t).sin()
+    for k in 1..=9u64 { voice += (std.f64.TAU * turns * k.to_f64()).sin() / k.to_f64() }
+    0.25 * voice * (0.6 + 0.4 * (std.f64.TAU * 3.0 * t).sin())
+}
+
+priv fn spoken(from: u64, count: u64) -> Vec<i16> { [(buzz(from + i) * 30000.0).round().to_i16() for i in 0..count] }
+
+priv fn frames(count: u64) -> Vec<std.bytes.Bytes> {
+    let encoder = SpeechEncoder {}
+    [encoder.encode(spoken(n * SPEECH_FRAME, SPEECH_FRAME)) for n in 0..count]
+}
+
+/// The largest jump between two samples in a row.
+priv fn jump(sound: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for i in 1..sound.len() { most = std.f32.max(most, (sound[i] - sound[i - 1]).abs()) }
+    most
+}
+
+/// Pull `ticks` of 800 samples, pushing at each what `due` says has come by then.
+priv fn listen(ticks: u64, sent: [std.bytes.Bytes], due: (u64) -> Vec<u64>) -> Vec<f32> {
+    let line = SpeechLine {}
+    let heard: Vec<f32> = []
+    let block = Vec.filled<f32>(800, 0.0)
+    for tick in 0..ticks {
+        for n in due(tick) { let _ = line.push(n, sent[n]) }
+        let _ = line.pull(mut block)
+        for v in block { heard.push(v) }
+    }
+    heard
+}
+
+/// The frames whose 20 ms have passed at this 60 Hz tick.
+priv fn on_time(tick: u64, count: u64) -> Vec<u64> { [n for n in 0..count if ((n + 1) * 60 + 49) / 50 == tick] }
+
+test "a decoded frame is close to what was spoken, and stands on its own" {
+    let sent = frames(50)
+    let (signal, noise): (f64, f64) = (0.0, 0.0)
+    for n in 0..50u64 {
+        assert sent[n].len() == SPEECH_BYTES
+        let .Some(back) = decode_speech(sent[n]) else { assert false; return }
+        let was = spoken(n * SPEECH_FRAME, SPEECH_FRAME)
+        // The first frame still finds its step.
+        for i in 0..SPEECH_FRAME {
+            if n == 0 { continue }
+            let off = (back[i].to_i32() - was[i].to_i32()).to_f64()
+            signal += was[i].to_f64() * was[i].to_f64()
+            noise += off * off
+        }
+    }
+    assert 10.0 * std.f64.log10(signal / noise) > 20.0
+}
+
+test "silence stays silent, and full scale never wraps around" {
+    let encoder = SpeechEncoder {}
+    let .Some(quiet) = decode_speech(encoder.encode(Vec.filled<i16>(SPEECH_FRAME, 0))) else { assert false; return }
+    assert quiet.all({ s => s.to_i32().abs() <= 8 })
+    let square: Vec<i16> = [if i / 40 % 2 == 0 { std.i16.MAX } else { std.i16.MIN } for i in 0..SPEECH_FRAME]
+    let _ = encoder.encode(square)
+    let .Some(loud) = decode_speech(encoder.encode(square)) else { assert false; return }
+    for i in 0..SPEECH_FRAME { if i % 40 > 8 { assert (loud[i] > 0) == (square[i] > 0) } }
+    assert encoder.encode(square[..319]).is_empty() && encoder.encode([]).is_empty()
+}
+
+test "bytes that no encoder wrote are refused, and any others only make noise" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let line = SpeechLine {}
+    let block = Vec.filled<f32>(800, 0.0)
+    for round in 0u64..200 {
+        let rubbish = [dice.below(256).to_u8() for _ in 0..(if dice.below(3) == 0 { dice.below(400) } else { SPEECH_BYTES })]
+        let decoded = decode_speech(rubbish)
+        assert decoded.is_some() == (rubbish.len() == SPEECH_BYTES && rubbish[2] <= 88)
+        assert !line.push(round, rubbish) || decoded.is_some()
+        let _ = line.push(dice.next(), rubbish)
+        assert line.frames.len() <= MOST_WAITING
+        let _ = line.pull(mut block)
+        assert block.all({ v => v.is_finite() && v.abs() < 2.0 }) && line.samples.len() < 8192
+    }
+}
+
+test "a line on time gives the voice back whole, 60 ms later" {
+    let sent = frames(60)
+    let heard = listen(80, sent, { tick => on_time(tick, 60) })
+    let voice = [(buzz(i) * 30000.0 / 32768.0).to_f32() for i in 0u64..16_000]
+    // Find the delay, then compare with the voice itself.
+    let best: (f32, u64) = (0.0, 0)
+    for delay in 2000u64..5000 {
+        let alike: f32 = 0.0
+        for i in 3000u64..16_000 { alike += heard[3 * i + delay] * voice[i] }
+        if alike > best.0 { best = (alike, delay) }
+    }
+    // Three frames in hand, less what the 60 Hz tick rounds.
+    assert best.1 >= 2700 && best.1 <= 4300
+    let (signal, noise): (f32, f32) = (0.0, 0.0)
+    for i in 3000u64..16_000 {
+        let off = heard[3 * i + best.1] - voice[i]
+        signal += voice[i] * voice[i]
+        noise += off * off
+    }
+    assert 10.0 * std.f64.log10((signal / noise).to_f64()) > 18.0
+}
+
+test "lost frames leave a soft gap and never a click" {
+    let sent = frames(100)
+    let whole = listen(130, sent, { tick => on_time(tick, 100) })
+    let lossy = listen(130, sent, { tick => [n for n in on_time(tick, 100) if n % 7 != 3 && n != 50 && n != 51 && n != 52] })
+    let limit = jump(whole)
+    assert limit > 0.0 && jump(lossy) <= 1.2 * limit
+    // It is a gap: the lost 60 ms are silent in the middle.
+    let quiet: u64 = 0
+    for v in lossy { if v == 0.0 { quiet += 1 } }
+    let quiet_whole: u64 = 0
+    for v in whole { if v == 0.0 { quiet_whole += 1 } }
+    assert quiet > quiet_whole + 2 * 960
+}
+
+test "frames that come late, twice and out of order are played once and in order" {
+    let sent = frames(60)
+    let whole = listen(90, sent, { tick => on_time(tick, 60) })
+    let shuffled = listen(90, sent, { tick =>
+        let due: Vec<u64> = []
+        for n in 0u64..60 {
+            // Every fifth 30 ms late, and everything a second time a tick later.
+            let at = ((n + 1) * 60 + 49) / 50 + (if n % 5 == 4 { 2 } else { 0 })
+            if at == tick || at + 1 == tick { due.push(n) }
+        }
+        due.reverse()
+        due
+    })
+    assert whole.len() == shuffled.len() && jump(shuffled) <= 1.2 * jump(whole)
+    let line = SpeechLine {}
+    assert line.push(7, sent[0]) && !line.push(7, sent[0]) && line.push(9, sent[2]) && line.push(8, sent[1])
+    assert [n for (n, _) in line.frames] == [7, 8, 9]
+    let block = Vec.filled<f32>(4000, 0.0)
+    assert line.pull(mut block) && !line.push(7, sent[0])
+}
+
+test "a voice ends softly, the line falls silent, and the next word starts it again" {
+    let sent = frames(80)
+    let heard = listen(160, sent, { tick => [n for n in on_time(tick, 80) if n < 20 || n >= 60] })
+    assert jump(heard) <= 1.2 * jump(listen(100, sent, { tick => on_time(tick, 80) }))
+    let silent = heard[36_000..56_000]
+    assert silent.all({ v => v == 0.0 }) && heard[62_000..80_000].any({ v => v.abs() > 0.05 })
+    // One lone frame is heard too, once it is clear that no more will come.
+    let word = listen(12, sent, { tick => if tick == 0 { [5] } else { [] } })
+    assert word[..2880].all({ v => v == 0.0 }) && word.any({ v => v.abs() > 0.05 })
+    let block = Vec.filled<f32>(800, 1.0)
+    let nobody = SpeechLine {}
+    assert !nobody.pull(mut block) && block.all({ v => v == 0.0 })
+}
+
+test "a voice that falls behind jumps ahead" {
+    let sent = frames(60)
+    let line = SpeechLine {}
+    for n in 0u64..60 { assert line.push(n, sent[n]) }
+    assert line.frames.len() == MOST_WAITING && line.frames[0].0 == 50
+}
+
+test "a speaker who starts again is heard, and no number is too large to refuse" {
+    let sent = frames(4)
+    let line = SpeechLine {}
+    let block = Vec.filled<f32>(9600, 0.0)
+    for n in 0u64..4 { assert line.push(100_000 + n, sent[n]) }
+    assert line.pull(mut block) && !line.push(99_900, sent[0])
+    for n in 0u64..4 { assert line.push(n, sent[n]) }
+    assert line.pull(mut block) && block.any({ v => v.abs() > 0.05 })
+    assert !line.push(std.u64.MAX, sent[0]) && line.push(MOST_NUMBER, sent[0]) && line.push(MOST_NUMBER - 1, sent[1])
+    for _ in 0..4 { let _ = line.pull(mut block) }
+    assert line.push(5, sent[0])
+}
+
+test "closed input records nothing, and a dummy device can be opened once" {
+    provide { std.sys.Host, Input } {
+        let sound = Vec.filled<u8>(640, 9)
+        Input.close()
+        assert Input.read(mut sound) == -1 && sound.all({ b => b == 9 })
+        if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
+        assert Input.open([])
+        defer Input.close()
+        assert !Input.open([])
+        let odd = Vec.filled<u8>(641, 9)
+        assert Input.read(mut odd) == -1
+        let none: Vec<u8> = []
+        assert Input.read(mut none) == 0
+        let name = Vec.filled<u8>(256, 0)
+        assert Input.name(1000, mut name) == 0
+        Input.close()
+        // A device that is not there gives the default one.
+        assert Input.open(std.bytes.of_str("no such microphone")) && Input.read(mut none) == 0
+    }
+}

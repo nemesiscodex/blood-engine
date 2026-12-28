@@ -27,3 +27,22 @@ pub extern service Output {
     /// Discard pending cues and blocks and release the session. Safe to call again.
     fn close() = "audio_close"
 }
+
+/// The main thread's session with one recording device. It records speech: 16 kHz, mono, signed
+/// 16-bit little-endian, whatever the device itself has. Nothing opens a microphone but `open`.
+/// macOS asks the user the first time and records silence if they refuse.
+pub extern service Input {
+    /// Copy the UTF-8 name of recording device `index`, from 0, and return its length. 0 when there
+    /// is none or it does not fit. The list can change while the program runs.
+    fn name(index: u64, mut text: [u8]) -> u64 = "audio_input_name"
+    /// Start to record from the device with this name. An empty name takes the system's default, and
+    /// so does a name that is not there now. Return false on a second open or device failure.
+    fn open(name: [u8]) -> bool = "audio_input_open"
+    /// Copy what has been recorded since the last read, up to the length of `samples`, an even
+    /// number of at most 32,000 bytes. Return the bytes copied, 0 when nothing new is there, or -1
+    /// for a closed session, a wrong length or device failure. Never waits. If more than a second
+    /// waits, the old sound is dropped first.
+    fn read(mut samples: [u8]) -> i64 = "audio_input_read"
+    /// Stop recording and release the device. Safe to call again.
+    fn close() = "audio_input_close"
+}

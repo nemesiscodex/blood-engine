@@ -1,0 +1,257 @@
+namespace audio
+
+// Speech small enough to send as it is spoken: mono, 16 kHz, 4 bits a sample (IMA ADPCM) in frames of 20 ms. A frame
+// carries all that its decoder needs, so a lost one spoils no other. SpeechLine turns frames that come late, twice, out
+// of order or never into sound without a click.
+
+/// Samples a second of captured and encoded speech.
+pub const SPEECH_RATE: u64 = 16_000
+/// Samples in one frame, 20 ms.
+pub const SPEECH_FRAME: u64 = 320
+/// Bytes of one encoded frame. 50 of them make 65 kbit/s.
+pub const SPEECH_BYTES: u64 = 163
+
+const STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060,
+    1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+    7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+const STEP_MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+/// Where encoder and decoder both stand after a sample.
+@derive(Copy)
+priv struct Track {
+    value: i32 = 0
+    step: i32 = 0
+}
+
+/// Follow one code. The encoder takes the same steps, so both stay together.
+priv fn Track.follow(mut t: Track, code: u8) {
+    let step = STEPS[t.step.to_u64()]
+    let size = (code & 7).to_i32()
+    let change = (step >> 3) + (if size & 4 != 0 { step } else { 0 }) + (if size & 2 != 0 { step >> 1 } else { 0 }) + (if size & 1 != 0 { step >> 2 } else { 0 })
+    t.value = std.num.clamp(if code & 8 != 0 { t.value - change } else { t.value + change }, -32768, 32767)
+    t.step = std.num.clamp(t.step + STEP_MOVES[size.to_u64()], 0, 88)
+}
+
+priv fn Track.nearest(t: Track, sample: i16) -> u8 {
+    let step = STEPS[t.step.to_u64()]
+    let off = sample.to_i32() - t.value
+    let code: u8 = 0
+    if off < 0 { code = 8; off = -off }
+    if off >= step { code |= 4; off -= step }
+    if off >= step >> 1 { code |= 2; off -= step >> 1 }
+    if off >= step >> 2 { code |= 1 }
+    code
+}
+
+/// Encodes one speaker's frames in order.
+@derive(Copy)
+pub struct SpeechEncoder {
+    priv track: Track = Track {}
+}
+
+pub fn SpeechEncoder.new() -> SpeechEncoder { SpeechEncoder {} }
+
+/// Encode exactly SPEECH_FRAME samples. Any other length gives no bytes and changes nothing.
+pub fn SpeechEncoder.encode(mut e: SpeechEncoder, samples: [i16]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if samples.len() != SPEECH_FRAME { return out }
+    out.push_u16_le(e.track.value.to_i16().to_u16())
+    out.push_byte(e.track.step.to_u8())
+    let low: u8 = 0
+    for i in 0..SPEECH_FRAME {
+        let code = e.track.nearest(samples[i])
+        e.track.follow(code)
+        if i % 2 == 0 { low = code } else { out.push_byte(low | (code << 4)) }
+    }
+    out
+}
+
+/// Decode one frame to SPEECH_FRAME samples. None for bytes that no encoder wrote.
+pub fn decode_speech(frame: [u8]) -> Option<Vec<i16>> {
+    if frame.len() != SPEECH_BYTES || frame[2] > 88 { return .None }
+    let track = Track { value: std.bytes.load_i16_le(frame, 0).to_i32(), step: frame[2].to_i32() }
+    let out = Vec.with_capacity<i16>(SPEECH_FRAME)
+    for i in 3..SPEECH_BYTES {
+        for code in [frame[i] & 15, frame[i] >> 4] {
+            track.follow(code)
+            out.push(track.value.to_i16())
+        }
+    }
+    .Some(out)
+}
+
+/// Whoever is this many frames behind their own count, ten seconds, has started to count anew.
+const ANEW: u64 = 500
+/// Nobody speaks long enough to count this far. It keeps rubbish from running over the end of a number.
+const MOST_NUMBER: u64 = 1_000_000_000_000
+/// Frames that wait before a line starts to speak, against an uneven connection.
+const LEAD: u64 = 3
+/// More than this and the oldest go, so that nobody is heard long after they spoke.
+const MOST_WAITING: u64 = 10
+/// Samples a cut voice takes to fade away, and one that is back takes to rise.
+const FADE_OUT: u64 = 160
+const FADE_IN: u64 = 80
+/// Taps of the filter from 16 to 48 kHz for each of the three samples between two others.
+const TAPS: u64 = 16
+
+/// One speaker as heard elsewhere. Push frames as they come and pull as much sound as time has passed.
+pub struct SpeechLine {
+    /// Frames that wait, by number.
+    priv frames: Vec<(u64, std.bytes.Bytes)> = []
+    /// The next frame to play. None while nobody speaks.
+    priv next: Option<u64> = .None
+    /// Below this number everything has been played or given up.
+    priv done: u64 = 0
+    /// Decoded samples, with TAPS already played ones before `at`.
+    priv samples: Vec<f32> = Vec.filled<f32>(16, 0.0)
+    priv at: u64 = 16
+    /// Behind the last sample that belongs to a voice or to its fade.
+    priv tail: u64 = 0
+    /// Output samples of silence since the last voice.
+    priv idle: u64 = 0
+    /// Which of the three output samples for this input sample comes next.
+    priv phase: u64 = 0
+    /// The voice is cut, so the next frame rises from silence.
+    priv cut: bool = true
+    priv filter: Vec<f32> = speech_filter()
+}
+
+/// A line on which nobody has spoken yet.
+pub fn SpeechLine.new() -> SpeechLine { SpeechLine {} }
+
+/// Windowed sinc for the three positions between two samples. Each position sums to 1.
+priv fn speech_filter() -> Vec<f32> {
+    let filter = Vec.with_capacity<f32>(3 * TAPS)
+    for phase in 0..3u64 {
+        let row = Vec.with_capacity<f64>(TAPS)
+        let sum: f64 = 0.0
+        for tap in 0..TAPS {
+            // Distance from the wanted moment, in input samples, eight on either side.
+            let x = tap.to_f64() - 7.0 - phase.to_f64() / 3.0
+            let sinc = if x.abs() < 0.000001 { 1.0 } else { (std.f64.PI * 0.92 * x).sin() / (std.f64.PI * 0.92 * x) }
+            let window = 0.5 + 0.5 * (std.f64.PI * x / 8.5).cos()
+            row.push(sinc * window)
+            sum += sinc * window
+        }
+        for value in row { filter.push((value / sum).to_f32()) }
+    }
+    filter
+}
+
+/// Take a frame by its number in the speaker's own count. Numbers grow with time, also while the speaker sends nothing.
+/// A speaker who starts again from a lower count, ten seconds or more behind, is heard from there.
+/// False for a frame that is malformed, here already, too late to play or numbered above a trillion.
+pub fn SpeechLine.push(mut l: SpeechLine, number: u64, frame: [u8]) -> bool {
+    if frame.len() != SPEECH_BYTES || frame[2] > 88 || number > MOST_NUMBER { return false }
+    if number + ANEW <= l.done {
+        l.frames.clear()
+        l.next = .None
+        l.done = 0
+        l.fade()
+    }
+    if number < l.done { return false }
+    for (known, _) in l.frames { if known == number { return false } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(frame)
+    l.frames.push((number, bytes))
+    let place = l.frames.len() - 1
+    while place > 0 && l.frames[place - 1].0 > number {
+        l.frames.swap(place - 1, place)
+        place -= 1
+    }
+    while l.frames.len() > MOST_WAITING {
+        // Too long a line: the voice jumps ahead instead of falling ever further behind.
+        l.done = l.frames[0].0 + 1
+        let _ = l.frames.try_remove(0)
+        if l.next is .Some(_) { l.next = .Some(l.frames[0].0); l.fade() }
+    }
+    true
+}
+
+/// Let what was heard last run out softly: it turns back on itself while it fades, so that nothing jumps.
+priv fn SpeechLine.fade(mut l: SpeechLine) {
+    if l.cut { return }
+    l.cut = true
+    let end = l.samples.len()
+    for i in 0..FADE_OUT {
+        let back = l.samples[end - 1 - std.num.min(i, end - 1)]
+        l.samples.push(back * (1.0 - (i + 1).to_f32() / FADE_OUT.to_f32()))
+    }
+    l.tail = l.samples.len()
+}
+
+/// Bring the next 20 ms. False when nobody speaks.
+priv fn SpeechLine.bring(mut l: SpeechLine) -> bool {
+    let number = l.next ?? 0
+    if l.next.is_none() {
+        // A few frames first. A word shorter than that is played once nothing more has come for as long.
+        if l.frames.is_empty() { l.idle = 0 }
+        if l.frames.is_empty() || (l.frames.len() < LEAD && l.idle < 3 * SPEECH_FRAME * LEAD) { return false }
+        l.idle = 0
+        number = l.frames[0].0
+    }
+    if l.frames.is_empty() {
+        l.next = .None
+        l.done = number
+        l.fade()
+        return false
+    }
+    l.next = .Some(number + 1)
+    l.done = number + 1
+    if l.frames[0].0 != number {
+        // Lost, or a pause between two words.
+        let was_cut = l.cut
+        l.fade()
+        for _ in 0..(if was_cut { SPEECH_FRAME } else { SPEECH_FRAME - FADE_OUT }) { l.samples.push(0.0) }
+        l.tail = l.samples.len()
+        // Nobody waits through a long pause frame by frame.
+        if l.frames[0].0 > number + LEAD { l.next = .None }
+        return true
+    }
+    let .Some((_, frame)) = l.frames.try_remove(0) else { return false }
+    let voice = decode_speech(frame) ?? []
+    for i in 0..voice.len() {
+        let rise = if l.cut && i < FADE_IN { (i + 1).to_f32() / FADE_IN.to_f32() } else { 1.0 }
+        l.samples.push(voice[i].to_f32() / 32768.0 * rise)
+    }
+    l.cut = false
+    l.tail = l.samples.len()
+    true
+}
+
+/// Fill `out` with mono samples at 48 kHz, from -1 to 1. False when nobody speaks and it is all silence.
+pub fn SpeechLine.pull(mut l: SpeechLine, mut out: [f32]) -> bool {
+    let spoke = false
+    for value in mut out {
+        // The filter looks half its length ahead.
+        if l.samples.len() <= l.at + TAPS / 2 && !l.bring() {
+            if l.at >= l.tail + TAPS / 2 {
+                value = 0.0
+                l.idle += 1
+                continue
+            }
+            for _ in 0..TAPS { l.samples.push(0.0) }
+        }
+        spoke = true
+        let sum: f32 = 0.0
+        for tap in 0..TAPS { sum += l.samples[l.at + tap - 7] * l.filter[l.phase * TAPS + tap] }
+        value = sum
+        l.phase += 1
+        if l.phase == 3 {
+            l.phase = 0
+            l.at += 1
+        }
+    }
+    // Keep only what the filter still looks back on.
+    if l.at > 4096 {
+        let past = l.at - TAPS
+        let rest = l.samples.slice(past, l.samples.len())
+        l.samples = rest
+        l.at = TAPS
+        l.tail = std.num.max(l.tail, past) - past
+    }
+    spoke
+}

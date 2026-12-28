@@ -1531,6 +1531,51 @@ steady gains and 55 µs with all gains moving and the limiter at work. That is
 0.3% of a 60 Hz tick. `./host/check` compares the hash and also plays into SDL's
 disk driver, whose capture must equal the offline mix byte for byte.
 
+### Record speech and send it
+
+`audio.Input` records from a microphone as 16 kHz mono. Nothing opens one but
+`Input.open`, so ask your user first, show that it is open, and close it when it is
+not needed.
+
+```blood
+if !audio.Input.open([]) { return } // The system's default microphone.
+let encoder = audio.SpeechEncoder.new()
+let waiting: Vec<i16> = []
+
+// Once per tick at the speaker's end.
+let bytes = Vec.filled<u8>(3200, 0)
+let count = audio.Input.read(mut bytes)
+if count > 0 { for i in 0..count.to_u64() / 2 { waiting.push(std.bytes.load_i16_le(bytes, 2 * i)) } }
+while waiting.len() >= audio.SPEECH_FRAME {
+    send(number, encoder.encode(waiting[..audio.SPEECH_FRAME]))
+    number += 1
+    waiting = waiting.slice(audio.SPEECH_FRAME, waiting.len())
+}
+
+// Once per tick at the listener's end, with one line for each speaker.
+if received is .Some((number, frame)) { let _ = line.push(number, frame) }
+let sound = Vec.filled<f32>(800, 0.0)
+if line.pull(mut sound) { add_to_the_mix(sound) }
+```
+
+- A frame is 20 ms in 163 bytes, 4 bits a sample (IMA ADPCM), about 65 kbit/s. It
+  carries what its decoder needs, so any frame can be lost.
+- Count the number up for every 20 ms, also while you send nothing. The line then
+  knows a pause from a lost frame.
+- `SpeechLine` starts to speak with three frames in hand, 60 ms. It puts frames in
+  order and drops what comes twice or too late. A missing one fades out over 10 ms
+  and the voice rises again over 5 ms, without a click. A line that falls 200 ms
+  behind jumps ahead.
+- A count that starts again ten seconds or more behind is a speaker who started again.
+- `push` refuses bytes that no encoder wrote. What it takes can only make noise.
+- `decode_speech` gives the samples of one frame if you need no line.
+
+Every test uses made-up signals. SDL's disk driver stands in for a microphone:
+
+```sh
+SDL_AUDIO_DRIVER=disk SDL_AUDIO_DISK_INPUT_FILE=speech.raw target/sound --input speech.raw
+```
+
 ### Mix the same sounds offline
 
 A `Mix` needs no device. `render_stereo` returns the bytes that `feed` would queue

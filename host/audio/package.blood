@@ -2,13 +2,14 @@ Package {
     name: "audio"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["audio_open", "audio_play", "audio_play_stereo", "audio_queue", "audio_queued", "audio_close"]
+        symbols: ["audio_open", "audio_play", "audio_play_stereo", "audio_queue", "audio_queued", "audio_close",
+            "audio_input_name", "audio_input_open", "audio_input_read", "audio_input_close"]
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
         }
         common: Link {
-            c_sources: ["audio.c"]
+            c_sources: ["audio.c", "input.c"]
             libs: ["SDL3"]
         }
     }

@@ -13,6 +13,8 @@ target/sound >target/sound.json
 cat target/sound.json
 jq -e '. == {"frames":480000,"xxh64":"58b2204771c0226d"}' target/sound.json >/dev/null
 SDL_AUDIO_DRIVER=disk SDL_AUDIO_DISK_OUTPUT_FILE=target/sound.raw target/sound --device target/sound.raw
+# The same driver reads a file in place of a microphone. No check ever opens a real one.
+SDL_AUDIO_DRIVER=disk SDL_AUDIO_DISK_OUTPUT_FILE=/dev/null SDL_AUDIO_DISK_INPUT_FILE=target/speech.raw target/sound --input target/speech.raw
 # Compile a probe shader. The optional third argument sets its uniform block length.
 probe_shader() {
     glslc "-DVEC4S=${3:-8}" "probe/$1" -o "$2.spv"
