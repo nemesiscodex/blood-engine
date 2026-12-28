@@ -563,6 +563,12 @@ pub extern service Gpu {
     /// Reject other sessions, unknown shaders and inputs, and skinned or rigid ways without meshes.
     /// A shader that does not compile fails the frame that draws with it.
     fn prepare(ways: [Pipeline]) -> bool = "gpu_prepare"
+    /// How much of prepare is over, from 0 to 1. It is 1 when nothing is being compiled, and never
+    /// waits. Drivers can take many seconds the first time they meet a shader. A window that should
+    /// not stand still meanwhile calls loading_frame and poll until this is 1, and only then frame.
+    /// A shader that failed counts as over, and the frame that draws with it says why.
+    /// unload, close, textures and tables drop what has not begun and wait for what has.
+    fn prepared() -> f32 = "gpu_prepared"
     /// Present to the window when available. Pass an empty slice to skip capture in a window.
     /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.
     /// Capture waits for the same resolved frame before window scaling, even when minimized.

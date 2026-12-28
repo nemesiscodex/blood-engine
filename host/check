@@ -84,6 +84,13 @@ for n in 0 1 2; do
     fi
 done
 "$out/probe" --numbered
+# A loading picture goes on while they compile, and a scene can go away in the middle.
+"$out/probe" --prepare
+# A library that makes every pipeline of another thread slow. macOS has no simple way to load one.
+if [ "$(uname -s)" = Linux ]; then
+    clang -shared -fPIC probe/slow_pipelines.c -o "$out/slow_pipelines.so"
+    LD_PRELOAD="$out/slow_pipelines.so" "$out/probe" --prepare slow
+fi
 # Instances must match the same scene drawn from one expanded list, byte for byte.
 out=target/instances
 mkdir -p "$out"

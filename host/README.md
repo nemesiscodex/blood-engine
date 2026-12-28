@@ -392,13 +392,19 @@ with `#ifdef` can build them all.
 - **Leave out what a scene cannot show.** Constants let the compiler drop whole branches.
 - **Compile them while loading.** The first frame with a new shader compiles it, which can take a second. Name
   all of them in `gpu.Gpu.prepare` once the textures, tables and meshes are in place. It compiles on several
-  threads while loading goes on, and the first frame waits for the rest.
+  threads while loading goes on, and the first frame waits for the rest. To keep a loading picture moving
+  instead, draw it until `gpu.Gpu.prepared()` is 1:
 
   ```blood
   assert gpu.Gpu.prepare([
       gpu.Pipeline { shader: 1 }, gpu.Pipeline { shader: 1, cull_back: 1 },
       gpu.Pipeline { shader: 3, input: gpu.INPUT_SKINNED },
   ])
+  while gpu.Gpu.prepared() < 1.0 {
+      if gpu.Gpu.poll() == 1 { return }
+      // A window needs no copy of the picture. Paint it with loading_paint to show how far it is.
+      assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+  }
   ```
 - **Say what a copy never draws.** A copy for one kind of surface needs fewer registers, so the GPU runs more
   pixels at once. This counts for more than the instructions it saves, most of all on a tile GPU.
