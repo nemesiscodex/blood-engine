@@ -1,4 +1,5 @@
 #include "instances.h"
+#include "uploads.h"
 
 SDL_COMPILE_TIME_ASSERT(mesh_size, sizeof(Mesh) == 32);
 SDL_COMPILE_TIME_ASSERT(skin_size, sizeof(Skin) == 12);
@@ -52,32 +53,6 @@ static bool valid_geometry(const Geometry *g) {
         }
     }
     return true;
-}
-
-// Create a buffer that never changes and release its staging storage.
-static SDL_GPUBuffer *fixed_buffer(SDL_GPUDevice *device, SDL_GPUBufferUsageFlags usage, const void *data, Uint32 bytes) {
-    SDL_GPUBuffer *buffer = SDL_CreateGPUBuffer(device, &(SDL_GPUBufferCreateInfo){ .usage = usage, .size = bytes });
-    SDL_GPUTransferBuffer *staging = SDL_CreateGPUTransferBuffer(device, &(SDL_GPUTransferBufferCreateInfo){
-        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes,
-    });
-    bool done = false;
-    void *p = buffer && staging ? SDL_MapGPUTransferBuffer(device, staging, false) : NULL;
-    if (p) {
-        SDL_memcpy(p, data, bytes);
-        SDL_UnmapGPUTransferBuffer(device, staging);
-        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(device);
-        if (cmd) {
-            SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
-            SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = staging },
-                &(SDL_GPUBufferRegion){ .buffer = buffer, .size = bytes }, false);
-            SDL_EndGPUCopyPass(pass);
-            done = SDL_SubmitGPUCommandBuffer(cmd);
-        }
-    }
-    if (staging) SDL_ReleaseGPUTransferBuffer(device, staging);
-    if (done) return buffer;
-    if (buffer) SDL_ReleaseGPUBuffer(device, buffer);
-    return NULL;
 }
 
 static bool open_stream(Stream *stream, SDL_GPUDevice *device, SDL_GPUBufferUsageFlags usage, Uint32 bytes) {

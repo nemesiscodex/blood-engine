@@ -48,6 +48,68 @@ pub fn index_vertices(data: [f32]) -> Indexed fails { std.Malformed } {
     out
 }
 
+/// A range of triangle corners, zero-based. Both numbers are multiples of three.
+@derive(Copy, Eq)
+pub struct CornerRange { pub first: u32, pub count: u32 }
+
+// share_corners remembers the last WAYS vertices of each group of places.
+const GROUPS: u64 = 1024
+const WAYS: u64 = 4
+
+/// Shrink a triangle list for Gpu.upload in place, and return the corners for Gpu.upload_shared.
+/// Merge a vertex with an earlier one when all 16 floats have equal bits. This remembers only recent
+/// vertices, so it is fast on millions of them and finds nearly all sharing within a mesh.
+/// Vertices in the ascending, disjoint ranges of `own` stay apart, ready for Gpu.patch.
+/// Fail with at = the list length unless it holds whole triangles of 48 floats, or with at = the
+/// index of a range that is out of order or outside the list. A failure leaves the list alone.
+pub fn share_corners(mut data: Vec<f32>, own: [CornerRange]) -> Vec<u32> fails { std.Malformed } {
+    if data.len() % 48 != 0 || data.len() / 16 > std.u32.MAX.to_u64() { fail std.Malformed { at: data.len() } }
+    let total = data.len() / 16
+    let end: u64 = 0
+    for i in 0..own.len() {
+        let (first, count) = (own[i].first.to_u64(), own[i].count.to_u64())
+        if first < end || first % 3 != 0 || count % 3 != 0 || first + count > total { fail std.Malformed { at: i } }
+        end = first + count
+    }
+    let corners = Vec.with_capacity<u32>(total)
+    let recent = Vec.filled<u32>(GROUPS * WAYS, std.u32.MAX)
+    let (range, kept) = (0u64, 0u64)
+    for v in 0..total {
+        while range < own.len() && v >= own[range].first.to_u64() + own[range].count.to_u64() { range += 1 }
+        let from = v * 16
+        if range == own.len() || v < own[range].first.to_u64() {
+            let slot = recent_slot(data[from].to_bits(), data[from + 1].to_bits(), data[from + 2].to_bits())
+            let known = std.u32.MAX
+            for way in slot..(slot + WAYS) {
+                if recent[way] == std.u32.MAX { break }
+                if same_vertex(data, recent[way].to_u64() * 16, from) { known = recent[way]; break }
+            }
+            if known != std.u32.MAX {
+                corners.push(known)
+                continue
+            }
+            for way in 1..WAYS { recent[slot + WAYS - way] = recent[slot + WAYS - way - 1] }
+            recent[slot] = kept.to_u32()
+        }
+        corners.push(kept.to_u32())
+        if kept != v { for i in 0..16 { data[kept * 16 + i] = data[from + i] } }
+        kept += 1
+    }
+    data.truncate(kept * 16)
+    corners
+}
+
+@overflow(wrap)
+priv fn recent_slot(x: u32, y: u32, z: u32) -> u64 {
+    let h = (x.to_u64() * 0x9e3779b97f4a7c15) ^ (y.to_u64() * 0xc2b2ae3d27d4eb4f) ^ (z.to_u64() * 0x165667b19e3779f9)
+    (h >> 40) % GROUPS * WAYS
+}
+
+priv fn same_vertex(data: [f32], a: u64, b: u64) -> bool {
+    for i in 0..16 { if data[a + i].to_bits() != data[b + i].to_bits() { return false } }
+    true
+}
+
 /// Round four weights to a Skin that sums to 65535. The largest weight takes the rounding
 /// error. Scale the weights first when their sum is not 1. Fail with at = the weight that is
 /// negative, above 1 or not a number, or with at = 4 when the sum is off by more than 0.001.

@@ -1,6 +1,7 @@
 #include "facts.h"
 #include "instances.h"
 #include "code.h"
+#include "corners.h"
 #include "half.h"
 #include "passes.h"
 #include "targets.h"
@@ -17,7 +18,7 @@ typedef struct { void *items; size_t count, capacity; } RangeList;
 enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
 enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 16 };
 enum { MAX_TIMED_FRAMES = 1000 };
-// Vertex inputs: the expanded triangle list, then indexed instances without and with joints.
+// Vertex inputs: the uploaded triangle list, then indexed instances without and with joints.
 enum { LIST, INSTANCED, SKINNED, INPUTS };
 enum { HIDDEN_FRAMES = 3 };
 // Depth states of a main pipeline: no test, test and write, or shade what the pre-pass left visible.
@@ -57,6 +58,7 @@ static struct Session {
     Target target;
     SDL_GPUTexture *color, *msaa[2], *depth;
     VertexBuffer mesh;
+    Corners corners; // Which vertex of mesh stands at each corner, after upload_shared.
     Overlay overlay;
     Uint32 keys, pressed;
     float dx, dy;
@@ -171,6 +173,7 @@ static void release_scene(void) {
         release_overlay(&gpu.overlay);
     }
     release_vertices(&gpu.mesh);
+    corners_close(&gpu.corners, dev);
     instances_close(&gpu.instances, dev);
     layers_close(&gpu.layers, dev);
     textures_close(&gpu.textures, dev);
@@ -657,22 +660,28 @@ static bool copy_vertices(VertexBuffer *buffer, SDL_GPUTransferBuffer *staging,
 }
 
 static bool replace_vertices(VertexBuffer *buffer, const void *vertices, size_t count, Uint32 stride) {
-    if ((count && !vertices) || count % 3 || count > buffer->capacity)
-        return SDL_SetError("invalid GPU vertex list");
+    if ((count && !vertices) || count > buffer->capacity) return SDL_SetError("invalid GPU vertex list");
     // Cycle and draw only the freshly written prefix of the new backing storage.
     if (count && !copy_vertices(buffer, buffer->upload, vertices, 0, (Uint32)count * stride, true)) return false;
     buffer->count = (Uint32)count;
     return true;
 }
 
-static bool upload(const void *vertices, size_t count, bool surface) {
-    if (!gpu.loaded || gpu.surface != surface || !count)
-        return SDL_SetError("invalid GPU session or vertex list");
-    if (!replace_vertices(&gpu.mesh, vertices, count, vertex_size(surface))) return false;
-    uploads_clear(&gpu.patches); // They changed the replaced list.
+// Forget everything that chose from the replaced list or changed it.
+static void list_replaced(void) {
+    uploads_clear(&gpu.patches);
     gpu.use_spans = false;
     gpu.casters.count = 0;
     gpu.keep_faces = 0;
+}
+
+static bool upload(const void *vertices, size_t count, bool surface) {
+    if (!gpu.loaded || gpu.surface != surface || !count)
+        return SDL_SetError("invalid GPU session or vertex list");
+    if (count % 3) return SDL_SetError("invalid GPU vertex list");
+    if (!replace_vertices(&gpu.mesh, vertices, count, vertex_size(surface))) return false;
+    corners_close(&gpu.corners, gpu.device);
+    list_replaced();
     return true;
 }
 
@@ -683,6 +692,27 @@ bool gpu_update(const Vertex *vertices, size_t count) {
 bool gpu_upload(const float *data, size_t count) {
     if (count % SURFACE_FLOATS) return SDL_SetError("incomplete surface vertex");
     return upload(data, count / SURFACE_FLOATS, true);
+}
+
+bool gpu_upload_shared(const float *data, size_t floats, const Uint32 *corners, size_t count) {
+    size_t vertices = floats / SURFACE_FLOATS;
+    if (!gpu.loaded || !gpu.surface || !vertices || floats % SURFACE_FLOATS || vertices > gpu.mesh.capacity)
+        return SDL_SetError("invalid surface session or vertex list");
+    Corners next = { 0 };
+    if (!corners_open(&next, gpu.device, corners, count, vertices)) return false;
+    if (!replace_vertices(&gpu.mesh, data, vertices, vertex_size(true))) {
+        corners_close(&next, gpu.device);
+        return false;
+    }
+    corners_close(&gpu.corners, gpu.device);
+    gpu.corners = next;
+    list_replaced();
+    return true;
+}
+
+// How many triangle corners the uploaded list has. Spans, casters and patches count in them.
+static Uint32 list_length(void) {
+    return gpu.corners.buffer ? gpu.corners.count : gpu.mesh.count;
 }
 
 // Send the waiting patches now, without a frame.
@@ -700,14 +730,16 @@ static bool flush_patches(void) {
 
 bool gpu_patch(Uint32 first, const float *data, size_t count) {
     if (!gpu.surface || !data || !count || count % (3 * SURFACE_FLOATS) || first % 3 ||
-        first > gpu.mesh.count || count / SURFACE_FLOATS > gpu.mesh.count - first)
+        first > list_length() || count / SURFACE_FLOATS > list_length() - first)
         return SDL_SetError("invalid surface session or vertex patch");
+    Uint32 vertex = corners_run(&gpu.corners, first, (Uint32)(count / SURFACE_FLOATS));
+    if (vertex == UINT32_MAX) return SDL_SetError("the patch from corner %u covers vertices out of order", first);
     Uint32 stride = vertex_size(true);
     Uint32 bytes = (Uint32)(count / SURFACE_FLOATS) * stride;
     if (gpu.target.fewer_copies) {
         // Many patches without a frame must not pile up beyond the size of the list itself.
         if (gpu.patches.bytes > gpu.mesh.capacity * stride - bytes && !flush_patches()) return false;
-        return uploads_add(&gpu.patches, first * stride, data, bytes);
+        return uploads_add(&gpu.patches, vertex * stride, data, bytes);
     }
     if (bytes > gpu.patch_bytes) {
         // Keep this apart from upload, which would cycle storage for the whole capacity.
@@ -724,18 +756,18 @@ bool gpu_patch(Uint32 first, const float *data, size_t count) {
     }
     // Overwrite in place to keep the other vertices. SDL orders the GPU copy after the
     // vertex reads of earlier frames and before those of later ones.
-    return copy_vertices(&gpu.mesh, gpu.patch, data, first * stride, bytes, false);
+    return copy_vertices(&gpu.mesh, gpu.patch, data, vertex * stride, bytes, false);
 }
 
 static bool valid_range(Uint32 first, Uint32 count, Uint32 end) {
     return first >= end && first % 3 == 0 && count && count % 3 == 0 &&
-           first <= gpu.mesh.count && count <= gpu.mesh.count - first;
+           first <= list_length() && count <= list_length() - first;
 }
 
 static bool copy_ranges(RangeList *list, const void *ranges, size_t count, size_t stride) {
     if (count > list->capacity) {
-        // At most one span per triangle in a u32-sized vertex buffer.
-        size_t capacity = SDL_min(count * 2, gpu.mesh.capacity / 3);
+        // At most one span per triangle.
+        size_t capacity = SDL_min(count * 2, list_length() / 3);
         void *items = SDL_realloc(list->items, capacity * stride);
         if (!items) return SDL_OutOfMemory();
         list->items = items;
@@ -747,7 +779,7 @@ static bool copy_ranges(RangeList *list, const void *ranges, size_t count, size_
 }
 
 bool gpu_spans(const Span *visible, size_t count) {
-    if (!gpu.surface || !gpu.mesh.count || (count && !visible) || count > gpu.mesh.count / 3)
+    if (!gpu.surface || !gpu.mesh.count || (count && !visible) || count > list_length() / 3)
         return SDL_SetError("invalid surface session or span count");
     Uint32 end = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -765,7 +797,7 @@ bool gpu_spans(const Span *visible, size_t count) {
 
 bool gpu_casters(const Caster *casters, size_t count) {
     if (!gpu.target.shadow_size) return SDL_SetError("casters require a surface session with shadow_size");
-    if (!gpu.mesh.count || (count && !casters) || count > gpu.mesh.count / 3)
+    if (!gpu.mesh.count || (count && !casters) || count > list_length() / 3)
         return SDL_SetError("invalid surface session or caster count");
     Uint32 end = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -1299,8 +1331,9 @@ bool gpu_overlay(const OverlayVertex *vertices, size_t count) {
     for (size_t i = 0; vertices && i < count; ++i)
         if (vertices[i].sheet >= gpu.overlay.sheets || !(gpu.overlay.filled >> vertices[i].sheet & 1))
             return SDL_SetError("overlay sheet %u is not there or empty", vertices[i].sheet);
+    if (count % 3) return SDL_SetError("invalid GPU vertex list");
     if (!gpu.target.fewer_copies) return replace_vertices(mesh, vertices, count, sizeof(OverlayVertex));
-    if ((count && !vertices) || count % 3 || count > mesh->capacity) return SDL_SetError("invalid GPU vertex list");
+    if ((count && !vertices) || count > mesh->capacity) return SDL_SetError("invalid GPU vertex list");
     if (count) {
         // Earlier submissions can still read the staging buffer, so always cycle it.
         void *p = SDL_MapGPUTransferBuffer(gpu.device, mesh->upload, true);
@@ -1516,6 +1549,17 @@ static void draw_instances(SDL_GPURenderPass *pass, int list, bool depth, bool p
     }
 }
 
+static void bind_list(SDL_GPURenderPass *pass) {
+    SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.mesh.vertices }, 1);
+    if (gpu.corners.buffer)
+        SDL_BindGPUIndexBuffer(pass, &(SDL_GPUBufferBinding){ .buffer = gpu.corners.buffer }, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+}
+
+static void draw_list(SDL_GPURenderPass *pass, Uint32 first, Uint32 count) {
+    if (gpu.corners.buffer) SDL_DrawGPUIndexedPrimitives(pass, count, 1, first, 0, 0);
+    else SDL_DrawGPUPrimitives(pass, count, 1, first, 0);
+}
+
 static SDL_GPURenderPass *begin_shadow(SDL_GPUCommandBuffer *cmd, bool keep) {
     if (gpu.target.shadow_format == SHADOW_D16)
         return SDL_BeginGPURenderPass(cmd, NULL, 0, &(SDL_GPUDepthStencilTargetInfo){
@@ -1558,11 +1602,11 @@ static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
             SDL_PushGPUVertexUniformData(cmd, 0, uniforms, params_bytes() + 4 * sizeof(float));
             if (gpu.casters.count) {
                 SDL_BindGPUGraphicsPipeline(pass, gpu.shadow_pipeline[LIST]);
-                SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.mesh.vertices }, 1);
+                bind_list(pass);
             }
             for (size_t i = 0; i < gpu.casters.count; ++i) {
                 Caster s = ((const Caster *)gpu.casters.items)[i];
-                if (s.faces >> face & 1) SDL_DrawGPUPrimitives(pass, s.count, 1, s.first, 0);
+                if (s.faces >> face & 1) draw_list(pass, s.first, s.count);
             }
             draw_instances(pass, DRAW_FACES + face, true, false);
         }
@@ -1636,14 +1680,14 @@ enum { INTO_DEPTH, INTO_MAIN, INTO_HALF };
 
 static void draw_spans(SDL_GPURenderPass *pass, const Span *spans, size_t count, bool depth, int into) {
     if (!count) return;
-    SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = gpu.mesh.vertices }, 1);
+    bind_list(pass);
     SDL_GPUGraphicsPipeline *bound = NULL;
     for (size_t i = 0; i < count; ++i) {
         if ((spans[i].premultiplied == BLEND_HALF) != (into == INTO_HALF)) continue;
         SDL_GPUGraphicsPipeline *next = span_pipeline(spans[i], depth, into == INTO_DEPTH);
         if (!next) continue;
         if (next != bound) SDL_BindGPUGraphicsPipeline(pass, bound = next);
-        SDL_DrawGPUPrimitives(pass, spans[i].count, 1, spans[i].first, 0);
+        draw_list(pass, spans[i].first, spans[i].count);
     }
 }
 
@@ -1669,7 +1713,7 @@ static void bind_surface(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass) {
 }
 
 static void draw_main(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, bool depth) {
-    Span all = { .count = gpu.mesh.count };
+    Span all = { .count = list_length() };
     const Span *spans = gpu.use_spans ? gpu.spans.items : &all;
     size_t count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0;
     bind_surface(cmd, pass);

@@ -20,3 +20,6 @@ bool uploads_stage(Uploads *s, SDL_GPUDevice *device);
 void uploads_copy(const Uploads *s, SDL_GPUCopyPass *pass, SDL_GPUBuffer *buffer);
 void uploads_clear(Uploads *s);
 void uploads_close(Uploads *s, SDL_GPUDevice *device);
+
+// Create a buffer that never changes and release its staging storage.
+SDL_GPUBuffer *fixed_buffer(SDL_GPUDevice *device, SDL_GPUBufferUsageFlags usage, const void *data, Uint32 bytes);

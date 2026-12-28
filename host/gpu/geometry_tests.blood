@@ -73,3 +73,45 @@ test "a closed session rejects every instance call and explains the last one" {
         assert error_text() == "a selection requires a successful meshes call"
     }
 }
+
+// Triangle corners that differ only in their last float.
+priv fn corner_list(ids: [f32]) -> Vec<f32> {
+    let data = Vec.filled<f32>(ids.len() * 16, 0.5)
+    for v in 0..ids.len() { data[16 * v + 15] = ids[v] }
+    data
+}
+
+test "sharing corners keeps every triangle and every float" {
+    let data = corner_list([0.0, 1.0, 2.0, 2.0, 1.0, 3.0, 3.0, -0.0, 0.0])
+    for v in 0..9 { data[16 * v] = data[16 * v + 15].abs() }
+    let whole = data.clone()
+    let corners = share_corners(mut data, [])?
+    assert data.len() == 5 * 16
+    let expected: [u32; 9] = [0, 1, 2, 2, 1, 3, 3, 4, 4]
+    for i in 0..8 { assert corners[i] == expected[i] }
+    for i in 0..9 {
+        for k in 0..16 { assert data[16 * corners[i].to_u64() + k].to_bits() == whole[16 * i + k].to_bits() }
+    }
+}
+
+test "corners in their own ranges name one vertex after the other" {
+    let data = corner_list([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    let corners = share_corners(mut data, [CornerRange { first: 3, count: 3 }])?
+    let expected: [u32; 9] = [0, 0, 0, 1, 2, 3, 0, 4, 0]
+    for i in 0..9 { assert corners[i] == expected[i] }
+    assert data.len() == 5 * 16
+}
+
+test "sharing rejects partial triangles and ranges out of place" {
+    let data = corner_list([0.0, 1.0, 2.0, 2.0, 1.0, 3.0])
+    let one = CornerRange { first: 3, count: 3 }
+    for own in [[one, one], [CornerRange { first: 1, count: 3 }, one], [CornerRange { first: 0, count: 3 }, CornerRange { first: 3, count: 6 }]] {
+        let failed = false
+        let _ = share_corners(mut data, own) catch { std.Malformed { .. } => { failed = true; Vec.new<u32>() } }
+        assert failed && data.len() == 6 * 16
+    }
+    data.push(0.0)
+    let failed = false
+    let _ = share_corners(mut data, []) catch { std.Malformed { at } => { failed = at == 97; Vec.new<u32>() } }
+    assert failed
+}

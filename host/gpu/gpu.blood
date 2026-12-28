@@ -423,6 +423,14 @@ pub extern service Gpu {
     /// Each vertex has four float4 attributes at locations 0 to 3.
     /// Reject other sessions, empty, partial or over-capacity lists and upload failures.
     fn upload(data: [f32]) -> bool = "gpu_upload"
+    /// The same for vertices that several triangles share: corners holds three vertex numbers per
+    /// triangle. Spans, casters and patch then count corners, exactly as if each were a vertex of
+    /// upload, so a program can switch without touching its ranges. The GPU runs the vertex shader
+    /// about once per vertex, and vertices take 64 bytes and corners 4. gl_VertexIndex is the vertex.
+    /// capacity limits the vertices. A patch must cover corners that name one vertex after the
+    /// other, so give what you patch its own vertices. share_corners prepares both lists.
+    /// Reject what upload rejects, partial triangles and unknown vertices.
+    fn upload_shared(vertices: [f32], corners: [u32]) -> bool = "gpu_upload_shared"
     /// Replace part of the last successful upload for subsequent frames. Pass 16 values per
     /// vertex, as in upload. The zero-based first vertex must be a multiple of three.
     /// Data must hold one or more whole triangles and end within the uploaded list.

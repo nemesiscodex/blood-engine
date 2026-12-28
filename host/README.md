@@ -915,6 +915,20 @@ A full upload or `Gpu.casters([])` leaves the atlas clear (1) on the next frame.
 See `probe/shadow.blood` for a complete readback test. For a quarter of the memory and faces
 that stay from the last frame, see [Draw shadow faces as depth only](#draw-shadow-faces-as-depth-only).
 
+## Share vertices between triangles
+
+A smooth mesh uses each vertex in about six triangles. `upload` stores it six times and the GPU
+runs the vertex shader six times. Give the same list to `share_corners` first and nothing else
+changes: spans, casters and patches keep counting triangle corners.
+
+```blood
+// What a later patch replaces keeps its own vertices.
+let corners = gpu.share_corners(mut data, [gpu.CornerRange { first: figure, count: 900 }])?
+assert gpu.Gpu.upload_shared(data, corners)
+```
+
+A patch over shared vertices is rejected, because it would bend other triangles too.
+
 ## Draw many copies and skinned figures
 
 `upload` stores every triangle corner of every copy. For repeated scenery and

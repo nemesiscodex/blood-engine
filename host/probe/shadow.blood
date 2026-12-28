@@ -131,6 +131,17 @@ priv fn shadow_faces(samples: u32, size: u32, vec4s: u32) needs { gpu.Gpu } {
         assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 18))
         assert rgb[0] > 0 && rgb[0] < 72
     }
+    // Shadow faces read the same corners.
+    let corners: [u32; 6] = [0, 1, 2, 6, 7, 8]
+    assert gpu.Gpu.upload_shared(data, corners)
+    assert gpu.Gpu.spans([receiver]) && gpu.Gpu.casters([gpu.Caster { first: 3, count: 3 }])
+    assert !gpu.Gpu.casters([far])
+    let edited = params[last]
+    params[last] = 1.5
+    assert gpu.Gpu.params(params)
+    assert atlas_matches([128, 144, 160, 176, 192, 208])
+    params[last] = edited
+    assert gpu.Gpu.params(params)
     assert gpu.Gpu.upload(data[..96])
     assert !gpu.Gpu.casters([far])
     assert gpu.Gpu.spans([receiver])

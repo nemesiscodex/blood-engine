@@ -297,6 +297,46 @@ priv fn patches(data: [f32]) needs { gpu.Gpu } {
     strip(51, 255, 0)
 }
 
+// The three faces of `data` through a corner list. The last one stands on the vertices of the first.
+priv fn shared(data: [f32]) needs { gpu.Gpu } {
+    let faces = data.to_vec()
+    for i in 0..48 { faces.push(data[i]) }
+    let own = gpu.CornerRange { first: 3, count: 3 }
+    let corners = gpu.share_corners(mut faces, [own]) catch { std.Malformed { .. } => Vec.new<u32>() }
+    assert corners.len() == 12 && faces.len() == 9 * 16
+    assert gpu.Gpu.upload(data[..48])
+    assert !gpu.Gpu.upload_shared(faces, [])
+    assert !gpu.Gpu.upload_shared(faces, corners[..4])
+    assert !gpu.Gpu.upload_shared(faces[..47], corners)
+    assert !gpu.Gpu.upload_shared(faces[..128], corners)
+    assert gpu.error_text().contains("corner 8 is vertex 8")
+    // Rejection keeps the first list, which has no corners beyond its own.
+    assert !gpu.Gpu.spans([gpu.Span { first: 3, count: 3 }])
+    strip(255, 0, 0)
+    assert gpu.Gpu.upload_shared(faces, corners)
+    strip(255, 255, 255)
+    // Spans count corners, also beyond the last vertex.
+    assert gpu.Gpu.spans([gpu.Span { first: 9, count: 3 }])
+    assert !gpu.Gpu.spans([gpu.Span { first: 12, count: 3 }])
+    strip(255, 0, 0)
+    assert gpu.Gpu.spans([gpu.Span { first: 0, count: 6 }, gpu.Span { first: 6, count: 3, cull_back: 1 }])
+    strip(255, 255, 0)
+    // A patch goes to the vertices behind its corners, and only when they follow each other.
+    let dark = data[48..96].to_vec()
+    for v in 0..3 { dark[16 * v + 8] = 0.4 }
+    assert gpu.Gpu.patch(3, dark)
+    strip(255, 102, 0)
+    let backwards: [u32; 12] = [0, 1, 2, 5, 4, 3, 6, 7, 8, 0, 1, 2]
+    assert gpu.Gpu.upload_shared(faces, backwards)
+    assert !gpu.Gpu.patch(3, dark)
+    assert gpu.Gpu.patch(9, data[..48])
+    strip(255, 255, 255)
+    // A plain list forgets the corners.
+    assert gpu.Gpu.upload(data)
+    assert !gpu.Gpu.spans([gpu.Span { first: 9, count: 3 }])
+    strip(255, 255, 255)
+}
+
 priv fn winding(noCull: bool) needs { gpu.Gpu } {
     let target = gpu.Target { width: 3, height: 1, r: 0.0, g: 0.0, b: 0.0 }
     let size = gpu.ImageSize { width: 1, height: 1 }
@@ -324,6 +364,7 @@ priv fn winding(noCull: bool) needs { gpu.Gpu } {
         assert gpu.Gpu.params(params)
         spans(data)
         patches(data)
+        shared(data)
     } else {
         strip(255, 0, 0)
         assert gpu.Gpu.spans([gpu.Span { first: 0, count: 9, cull_back: 1 }])

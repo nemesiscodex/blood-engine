@@ -7,7 +7,7 @@ Package {
             "gpu_surface", "gpu_surface_no_cull", "gpu_surface_layers", "gpu_layer",
             "gpu_textures", "gpu_texture_layer", "gpu_tables", "gpu_table", "gpu_table_words",
             "gpu_pass", "gpu_pass_params", "gpu_run", "gpu_depth_source", "gpu_half_layer",
-            "gpu_upload", "gpu_patch", "gpu_spans", "gpu_casters", "gpu_keep_faces", "gpu_params", "gpu_shade",
+            "gpu_upload", "gpu_upload_shared", "gpu_patch", "gpu_spans", "gpu_casters", "gpu_keep_faces", "gpu_params", "gpu_shade",
             "gpu_meshes", "gpu_instances", "gpu_patch_instances", "gpu_joints", "gpu_visible", "gpu_visible_casters", "gpu_error",
             "gpu_atlas", "gpu_overlay_sheets", "gpu_overlay_sheet", "gpu_overlay", "gpu_frame", "gpu_frame_hidden", "gpu_finish", "gpu_time_frames", "gpu_poll", "gpu_poll_input", "gpu_keys", "gpu_pressed",
             "gpu_relative", "gpu_mouse_dx", "gpu_mouse_dy", "gpu_unload", "gpu_loading_paint", "gpu_loading_frame",
@@ -19,7 +19,7 @@ Package {
         }
         common: Link {
             c_sources: [
-                "gpu.c", "code.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
+                "gpu.c", "code.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
                 "targets.c", "textures.c", "uploads.c"
             ]
             libs: ["SDL3"]

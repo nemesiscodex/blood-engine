@@ -64,3 +64,28 @@ void uploads_close(Uploads *s, SDL_GPUDevice *device) {
     SDL_free(s->ranges);
     SDL_zerop(s);
 }
+
+SDL_GPUBuffer *fixed_buffer(SDL_GPUDevice *device, SDL_GPUBufferUsageFlags usage, const void *data, Uint32 bytes) {
+    SDL_GPUBuffer *buffer = SDL_CreateGPUBuffer(device, &(SDL_GPUBufferCreateInfo){ .usage = usage, .size = bytes });
+    SDL_GPUTransferBuffer *staging = SDL_CreateGPUTransferBuffer(device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes,
+    });
+    bool done = false;
+    void *p = buffer && staging ? SDL_MapGPUTransferBuffer(device, staging, false) : NULL;
+    if (p) {
+        SDL_memcpy(p, data, bytes);
+        SDL_UnmapGPUTransferBuffer(device, staging);
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(device);
+        if (cmd) {
+            SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
+            SDL_UploadToGPUBuffer(pass, &(SDL_GPUTransferBufferLocation){ .transfer_buffer = staging },
+                &(SDL_GPUBufferRegion){ .buffer = buffer, .size = bytes }, false);
+            SDL_EndGPUCopyPass(pass);
+            done = SDL_SubmitGPUCommandBuffer(cmd);
+        }
+    }
+    if (staging) SDL_ReleaseGPUTransferBuffer(device, staging);
+    if (done) return buffer;
+    if (buffer) SDL_ReleaseGPUBuffer(device, buffer);
+    return NULL;
+}
