@@ -2,47 +2,47 @@ namespace audio
 
 /// The main thread's session with the default playback device. It plays the blocks that a `Mix`
 /// has finished, and up to four short cues on its own.
-pub extern service Output {
+pub service Output {
     /// Open the default playback device. Return false on a second open or device failure.
-    fn open() -> bool = "audio_open"
+    fn open() -> bool
     /// Copy up to three seconds of mono 48 kHz signed 16-bit little-endian PCM.
     /// You can reuse the bytes on return. Each voice plays at one eighth gain.
     /// Return false for empty input, an odd byte count, more than 288,000 bytes,
     /// a closed session, four busy voices or a queue failure.
-    fn play(samples: [u8]) -> bool = "audio_play"
+    fn play(samples: [u8]) -> bool
     /// Copy up to three seconds of stereo 48 kHz signed 16-bit little-endian PCM,
     /// interleaved left then right. Voices, gain and queueing are shared with play,
     /// which centers its mono cue by sending it to both channels.
     /// Return false for empty input, a partial four-byte frame, more than 576,000 bytes,
     /// a closed session, four busy voices or a queue failure.
-    fn play_stereo(samples: [u8]) -> bool = "audio_play_stereo"
+    fn play_stereo(samples: [u8]) -> bool
     /// Copy the next finished block of the same stereo PCM. Blocks play back to back at full
     /// level, added to any cues from play. `Mix.feed` calls this for you.
     /// Return false for empty input, a partial four-byte frame, a closed session, more than
     /// ten seconds waiting in total or a queue failure.
-    fn queue(block: [u8]) -> bool = "audio_queue"
+    fn queue(block: [u8]) -> bool
     /// Queued frames the device has not taken yet, or -1 for a closed session.
     /// At zero the device plays silence until the next block.
-    fn queued() -> i64 = "audio_queued"
+    fn queued() -> i64
     /// Discard pending cues and blocks and release the session. Safe to call again.
-    fn close() = "audio_close"
+    fn close()
 }
 
 /// The main thread's session with one recording device. It records speech: 16 kHz, mono, signed
 /// 16-bit little-endian, whatever the device itself has. Nothing opens a microphone but `open`.
 /// macOS asks the user the first time and records silence if they refuse.
-pub extern service Input {
+pub service Input {
     /// Copy the UTF-8 name of recording device `index`, from 0, and return its length. 0 when there
     /// is none or it does not fit. The list can change while the program runs.
-    fn name(index: u64, mut text: [u8]) -> u64 = "audio_input_name"
+    fn name(index: u64, mut text: [u8]) -> u64
     /// Start to record from the device with this name. An empty name takes the system's default, and
     /// so does a name that is not there now. Return false on a second open or device failure.
-    fn open(name: [u8]) -> bool = "audio_input_open"
+    fn open(name: [u8]) -> bool
     /// Copy what has been recorded since the last read, up to the length of `samples`, an even
     /// number of at most 32,000 bytes. Return the bytes copied, 0 when nothing new is there, or -1
     /// for a closed session, a wrong length or device failure. Never waits. If more than a second
     /// waits, the old sound is dropped first.
-    fn read(mut samples: [u8]) -> i64 = "audio_input_read"
+    fn read(mut samples: [u8]) -> i64
     /// Stop recording and release the device. Safe to call again.
-    fn close() = "audio_input_close"
+    fn close()
 }

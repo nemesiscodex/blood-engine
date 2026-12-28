@@ -1,0 +1,50 @@
+namespace audio
+
+/// SDL bindings for both audio sessions. Included by Devices.
+pub layer Backend = { Sdl }
+
+/// Provide Output and Input together on the main thread. Neither device opens until requested.
+/// The scope owns both sessions and releases any still open when it ends.
+pub layer Devices = { Backend, PlaybackSession, RecordingSession }
+
+// SDL3/SDL_audio.h. Borrow slices as one pointer for the duration of a call. SDL takes an
+// int byte count, not the size_t that a normal slice argument would pass.
+@derive(Copy)
+@repr(C)
+priv struct Spec {
+    format: u32 = 0x8010 // SDL_AUDIO_S16LE
+    channels: i32
+    freq: i32
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct Stream { priv raw: u64 }
+
+priv const AUDIO: u32 = 0x10
+priv const PLAYBACK: u32 = 0xffffffff
+priv const RECORDING: u32 = 0xfffffffe
+
+priv extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_InitSubSystem"
+    fn quit(flags: u32) = "SDL_QuitSubSystem"
+    fn open(id: u32, spec: Spec) -> u32 = "SDL_OpenAudioDevice"
+    fn close(id: u32) = "SDL_CloseAudioDevice"
+    fn create(src: Spec, dst: Option<std.ffi.Ptr<Spec>>) -> Option<Stream> = "SDL_CreateAudioStream"
+    fn destroy(stream: Stream) = "SDL_DestroyAudioStream"
+    fn gain(stream: Stream, level: f32) -> bool = "SDL_SetAudioStreamGain"
+    fn bind(id: u32, @ptr streams: [Stream], count: i32) -> bool = "SDL_BindAudioStreams"
+    fn format(stream: Stream, src: Spec, dst: Option<std.ffi.Ptr<Spec>>) -> bool = "SDL_SetAudioStreamFormat"
+    fn queued(stream: Stream) -> i32 = "SDL_GetAudioStreamQueued"
+    fn put(stream: Stream, @ptr data: [u8], bytes: i32) -> bool = "SDL_PutAudioStreamData"
+    fn flush(stream: Stream) -> bool = "SDL_FlushAudioStream"
+    fn clear(stream: Stream) -> bool = "SDL_ClearAudioStream"
+    fn recorders(@ptr mut count: [i32]) -> Option<std.ffi.MutPtr<u32>> = "SDL_GetAudioRecordingDevices"
+    fn name(id: u32) -> Option<std.ffi.CStr> = "SDL_GetAudioDeviceName"
+    fn copy(@ptr mut ids: [u32], src: std.ffi.MutPtr<u32>, len: std.ffi.CSize) -> std.ffi.MutPtr<u32> = "SDL_memcpy"
+    fn free(ids: std.ffi.MutPtr<u32>) = "SDL_free"
+    fn record(id: u32, spec: Spec, callback: Option<std.ffi.Ptr<u8>>, data: Option<std.ffi.MutPtr<u8>>) -> Option<Stream> = "SDL_OpenAudioDeviceStream"
+    fn resume(stream: Stream) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn available(stream: Stream) -> i32 = "SDL_GetAudioStreamAvailable"
+    fn get(stream: Stream, @ptr mut data: [u8], bytes: i32) -> i32 = "SDL_GetAudioStreamData"
+}

@@ -1,7 +1,7 @@
 namespace audio
 
 test "closed output rejects cues and repeated close is safe" {
-    provide { Output } {
+    provide { Devices } {
         Output.close()
         Output.close()
         assert !Output.play([1, 2])
@@ -9,7 +9,7 @@ test "closed output rejects cues and repeated close is safe" {
 }
 
 test "dummy output bounds whole cues and frees all voices on close" {
-    provide { std.sys.Host, Output } {
+    provide { std.sys.Host, Devices } {
         if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
         assert Output.open()
         defer Output.close()
@@ -31,7 +31,7 @@ test "dummy output bounds whole cues and frees all voices on close" {
 }
 
 test "dummy output bounds stereo cues and shares four voices with mono" {
-    provide { std.sys.Host, Output } {
+    provide { std.sys.Host, Devices } {
         Output.close()
         assert !Output.play_stereo([1, 2, 3, 4])
         if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
@@ -57,7 +57,7 @@ test "dummy output bounds stereo cues and shares four voices with mono" {
 }
 
 test "dummy output bounds finished blocks and keeps them apart from cues" {
-    provide { std.sys.Host, Output } {
+    provide { std.sys.Host, Devices } {
         Output.close()
         assert Output.queued() == -1
         assert !Output.queue([1, 2, 3, 4])
@@ -75,5 +75,27 @@ test "dummy output bounds finished blocks and keeps them apart from cues" {
         assert !Output.play([1, 0])
         Output.close()
         assert Output.queued() == -1
+    }
+}
+
+test "dummy devices can run together and close independently" {
+    provide { std.sys.Host, Devices } {
+        if (std.sys.Env.var("SDL_AUDIO_DRIVER") ?? "") != "dummy" { return }
+        let text = Vec.filled<u8>(256, 0)
+        let n = Input.name(0, mut text)
+        assert n > 0
+        let short = Vec.filled<u8>(n - 1, 7)
+        assert Input.name(0, mut short) == 0 && short.all({ b => b == 7 })
+        assert Output.open()
+        assert Input.open(text[..n])
+        let samples = Vec.filled<u8>(32002, 9)
+        assert Input.read(mut samples) == -1 && samples.all({ b => b == 9 })
+        Output.close()
+        assert Input.read(mut samples[..32000]) >= 0
+        assert Output.open()
+        Input.close()
+        assert Output.queue([0, 0, 0, 0])
+        assert Input.open([])
+        // Leave both open for the layer to release.
     }
 }

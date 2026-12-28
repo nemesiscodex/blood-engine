@@ -1452,8 +1452,19 @@ checks the resulting RGB bytes with and without post-processing.
 ## Play sound
 
 For sound alone, point a dependency named `audio` at `host/audio` with
-`allow_ffi: true`. It links SDL3 and needs no shader tools. Inside
-`provide { audio.Output }`, call `audio.Output.open()` on the main thread.
+`allow_ffi: true`. It links SDL3 and needs no shader tools. In your main function,
+replace `audio.Output`, `audio.Input` or both in the `provide` list with
+`audio.Devices`. Keep the other providers. For example, a game can use this line.
+
+```blood
+provide { std.sys.Host, gpu.Gpu, audio.Devices, std.tasks.PoolTasks } {
+```
+
+The scope owns both sessions and closes any left open on exit. Providing
+them opens neither device. Keep `needs { audio.Output }` and
+`needs { audio.Input }` on functions that use them.
+
+Call `audio.Output.open()` on the main thread.
 If it succeeds, use `defer audio.Output.close()`. Video and audio sessions
 can close in either order.
 

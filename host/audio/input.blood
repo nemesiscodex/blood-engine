@@ -1,0 +1,82 @@
+namespace audio
+
+priv const SPEECH_HZ: i32 = 16000
+priv const WAITING_BYTES: i32 = 32000
+
+// The device list belongs to SDL and can change between calls. Take a fresh snapshot of the IDs.
+priv fn recorders() -> Vec<u32> needs { Sdl } {
+    let count = [0i32]
+    let .Some(ids) = Sdl.recorders(mut count) else { return [] }
+    defer Sdl.free(ids)
+    if count[0] <= 0 { return [] }
+    let n = count[0].to_u64()
+    let list = Vec.filled<u32>(n, 0)
+    let _ = Sdl.copy(mut list, ids, std.ffi.CSize.from_u64(4 * n))
+    list
+}
+
+priv fn device_name(id: u32) -> str needs { Sdl } {
+    let .Some(name) = Sdl.name(id) else { return "" }
+    name.to_str() ?? ""
+}
+
+priv fn find_recorder(wanted: [u8]) -> u32 needs { Sdl } {
+    if !wanted.is_empty() {
+        for id in recorders() {
+            let name = device_name(id)
+            if std.bytes.of_str(name) == wanted { return id }
+        }
+    }
+    RECORDING
+}
+
+priv fn stop_input(mut input: Option<Stream>) needs { Sdl } {
+    if input is .Some(stream) {
+        // An SDL_OpenAudioDeviceStream owns its device.
+        Sdl.destroy(stream)
+        input = .None
+        Sdl.quit(AUDIO)
+    }
+}
+
+priv fn release_input(move session: std.sync.Mutex<Option<Stream>>) needs { Sdl } {
+    let input = std.sync.Mutex.into_inner(move session)
+    stop_input(mut input)
+}
+
+priv layer RecordingSession: Input needs { Sdl } {
+    let session: std.sync.Mutex<Option<Stream>> = std.sync.Mutex.new(.None)
+    defer release_input(move session)
+
+    fn name(index: u64, mut text: [u8]) -> u64 {
+        if !Sdl.init(AUDIO) { return 0 }
+        defer Sdl.quit(AUDIO)
+        let ids = recorders()
+        if index >= ids.len() { return 0 }
+        let name = device_name(ids[index])
+        let bytes = std.bytes.of_str(name)
+        if bytes.len() > text.len() { return 0 }
+        for i in 0..bytes.len() { text[i] = bytes[i] }
+        bytes.len()
+    }
+    fn open(name: [u8]) -> bool {
+        session.with { mut input =>
+            if input.is_some() || !Sdl.init(AUDIO) { return false }
+            let spec = Spec { channels: 1, freq: SPEECH_HZ }
+            let .Some(stream) = Sdl.record(find_recorder(name), spec, .None, .None) else { Sdl.quit(AUDIO); return false }
+            input = .Some(stream)
+            if Sdl.resume(stream) { return true }
+            stop_input(mut input)
+            false
+        }
+    }
+    fn read(mut samples: [u8]) -> i64 {
+        let input = session.with { mut current => current }
+        let .Some(stream) = input else { return -1 }
+        let len = samples.len()
+        if len % 2 != 0 || len > WAITING_BYTES.to_u64() { return -1 }
+        if Sdl.available(stream) > WAITING_BYTES && !Sdl.clear(stream) { return -1 }
+        if len == 0 { 0 } else { Sdl.get(stream, mut samples, len.to_i32()).to_i64() }
+    }
+    fn close() { session.with { mut input => stop_input(mut input) } }
+}

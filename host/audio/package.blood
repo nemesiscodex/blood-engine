@@ -2,14 +2,33 @@ Package {
     name: "audio"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["audio_open", "audio_play", "audio_play_stereo", "audio_queue", "audio_queued", "audio_close",
-            "audio_input_name", "audio_input_open", "audio_input_read", "audio_input_close"]
+        symbols: [
+            "SDL_InitSubSystem",
+            "SDL_QuitSubSystem",
+            "SDL_OpenAudioDevice",
+            "SDL_CloseAudioDevice",
+            "SDL_CreateAudioStream",
+            "SDL_DestroyAudioStream",
+            "SDL_SetAudioStreamGain",
+            "SDL_BindAudioStreams",
+            "SDL_SetAudioStreamFormat",
+            "SDL_GetAudioStreamQueued",
+            "SDL_PutAudioStreamData",
+            "SDL_FlushAudioStream",
+            "SDL_ClearAudioStream",
+            "SDL_GetAudioRecordingDevices",
+            "SDL_GetAudioDeviceName",
+            "SDL_memcpy",
+            "SDL_free",
+            "SDL_OpenAudioDeviceStream",
+            "SDL_ResumeAudioStreamDevice",
+            "SDL_GetAudioStreamAvailable",
+            "SDL_GetAudioStreamData"
+        ]
         macos: Link {
-            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
         }
         common: Link {
-            c_sources: ["audio.c", "input.c"]
             libs: ["SDL3"]
         }
     }

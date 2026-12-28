@@ -1,0 +1,80 @@
+namespace audio
+
+priv const SHORT_CUES: u64 = 4
+priv const PLAYBACK_HZ: u64 = 48000
+
+priv struct PlaybackDevice {
+    id: u32 = 0
+    streams: Vec<Stream> = []
+}
+
+priv fn shutdown(mut out: PlaybackDevice) needs { Sdl } {
+    if out.id == 0 { return }
+    Sdl.close(out.id)
+    for stream in out.streams { Sdl.destroy(stream) }
+    out.streams.clear()
+    out.id = 0
+    Sdl.quit(AUDIO)
+}
+
+priv fn start_output(mut out: PlaybackDevice) -> bool needs { Sdl } {
+    if out.id != 0 || !Sdl.init(AUDIO) { return false }
+    let pcm = Spec { channels: 2, freq: PLAYBACK_HZ.to_i32() }
+    out.id = Sdl.open(PLAYBACK, pcm)
+    if out.id == 0 { Sdl.quit(AUDIO); return false }
+    // SDL mixes four cues with half the range left free. The final stream is already mixed.
+    for i in 0..(SHORT_CUES + 1) {
+        let .Some(stream) = Sdl.create(pcm, .None) else { shutdown(mut out); return false }
+        out.streams.push(stream)
+        if !Sdl.gain(stream, if i == SHORT_CUES { 1.0 } else { 0.125 }) { shutdown(mut out); return false }
+    }
+    if Sdl.bind(out.id, out.streams, out.streams.len().to_i32()) { return true }
+    shutdown(mut out)
+    false
+}
+
+priv fn play_cue(out: PlaybackDevice, samples: [u8], channels: u64) -> bool needs { Sdl } {
+    let frame = channels * 2
+    if out.id == 0 || samples.is_empty() || samples.len() % frame != 0 || samples.len() > 3 * PLAYBACK_HZ * frame { return false }
+    let pcm = Spec { channels: channels.to_i32(), freq: PLAYBACK_HZ.to_i32() }
+    for i in 0..SHORT_CUES {
+        let stream = out.streams[i]
+        if Sdl.queued(stream) != 0 { continue }
+        if !Sdl.format(stream, pcm, .None) { return false }
+        if Sdl.put(stream, samples, samples.len().to_i32()) && Sdl.flush(stream) { return true }
+        let _ = Sdl.clear(stream)
+        return false
+    }
+    false
+}
+
+priv fn waiting(out: PlaybackDevice) -> i64 needs { Sdl } {
+    if out.id == 0 { return -1 }
+    let bytes = Sdl.queued(out.streams[SHORT_CUES])
+    if bytes < 0 { -1 } else { bytes.to_i64() / 4 }
+}
+
+priv fn release_output(move session: std.sync.Mutex<PlaybackDevice>) needs { Sdl } {
+    let out = std.sync.Mutex.into_inner(move session)
+    shutdown(mut out)
+}
+
+priv layer PlaybackSession: Output needs { Sdl } {
+    // A layer borrows its bindings. The mutex lets an operation update the owned session.
+    let session: std.sync.Mutex<PlaybackDevice> = std.sync.Mutex.new(PlaybackDevice {})
+    defer release_output(move session)
+
+    fn open() -> bool { session.with { mut out => start_output(mut out) } }
+    fn play(samples: [u8]) -> bool { session.with { mut out => play_cue(out, samples, 1) } }
+    fn play_stereo(samples: [u8]) -> bool { session.with { mut out => play_cue(out, samples, 2) } }
+    fn queued() -> i64 { session.with { mut out => waiting(out) } }
+    fn queue(block: [u8]) -> bool {
+        session.with { mut out =>
+            let frames = waiting(out)
+            if frames < 0 || block.is_empty() || block.len() % 4 != 0 || block.len() / 4 > 10 * PLAYBACK_HZ { return false }
+            if frames.to_u64() + block.len() / 4 > 10 * PLAYBACK_HZ { return false }
+            Sdl.put(out.streams[SHORT_CUES], block, block.len().to_i32())
+        }
+    }
+    fn close() { session.with { mut out => shutdown(mut out) } }
+}

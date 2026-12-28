@@ -267,7 +267,7 @@ test "block sizes never change the sound" (seed: u64) {
 }
 
 test "feed keeps the lead, and refuses a closed session without moving the mix" {
-    provide { std.sys.Host, Output } {
+    provide { std.sys.Host, Devices } {
         let bank: Vec<std.bytes.Bytes> = [flat(600, 100)]
         let mix = Mix.new()
         let .Some(voice) = mix.start(0, bank, full(false)) else { assert false; return }

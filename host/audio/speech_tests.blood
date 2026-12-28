@@ -179,7 +179,7 @@ test "a speaker who starts again is heard, and no number is too large to refuse"
 }
 
 test "closed input records nothing, and a dummy device can be opened once" {
-    provide { std.sys.Host, Input } {
+    provide { std.sys.Host, Devices } {
         let sound = Vec.filled<u8>(640, 9)
         Input.close()
         assert Input.read(mut sound) == -1 && sound.all({ b => b == 9 })
