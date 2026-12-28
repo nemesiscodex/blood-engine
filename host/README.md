@@ -150,7 +150,7 @@ and motion stay readable. A new target size does not resize the window. Frames
 scale to fill it. An offscreen session works the same way. Pass the same
 `window` value as before, because a session cannot gain or lose its window.
 
-**GPU memory.** `unload` releases the whole scene, including the overlay atlas,
+**GPU memory.** `unload` releases the whole scene, including the image of `atlas`,
 and waits for the GPU before it returns. The old and new scenes never need to
 fit together. Only the loading picture stays, at four bytes per pixel.
 
@@ -172,7 +172,8 @@ starts with its background color.
 steps. A close request reaches that poll. One call that runs for several seconds,
 such as a huge texture upload, can still make the desktop report the program as
 frozen. [Fill texture layers one at a time](#load-texture-layers-one-at-a-time) to
-avoid that. Call `atlas` again after loading if the new scene draws an overlay.
+avoid that. Call `atlas` again after loading if the new scene draws an overlay, or
+keep its images with [overlay sheets](#draw-a-2d-overlay).
 
 **Failures.** A failed load after `unload` returns false and leaves the session
 unloaded. Read `gpu.error_text()`, then load again or call `close`. Shaders are
@@ -1363,6 +1364,14 @@ left. The vertex tint defaults to white. Use straight alpha for both tint
 and image. Triangles draw in submission order over the finished frame, after
 multisample resolve and any post-processing. Readback and display see the
 same result. The list persists until replaced. Pass `[]` to clear it.
+
+For more pictures than one image holds, or an overlay that many scenes share, call
+`gpu.Gpu.overlay_sheets(size, sheets, capacity)` in place of `atlas`. It opens up to
+16 images of one size. Fill each with `gpu.Gpu.overlay_sheet(sheet, rgba)` when you
+have it, and name it in `OverlayVertex.sheet`. One list can mix them freely, because
+they are layers of one texture and need no extra draw. Sheets stay through `unload`
+and every later scene until `close`, so read and upload them once. Four bytes per
+pixel stay in use: 64 MiB for each sheet of 4096 by 4096.
 
 The [overlay probe](probe/overlay.blood) draws two overlapping shapes and
 checks the resulting RGB bytes with and without post-processing.

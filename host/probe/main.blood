@@ -432,6 +432,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         assert args.is_empty()
         overlay_pixels(1, 0, 8)
         overlay_pixels(4, 0, 8)
+        overlay_sheets()
         readback_sizes()
         reload_pixels()
         reject_disabled_shadows()

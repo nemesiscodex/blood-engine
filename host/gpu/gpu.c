@@ -9,7 +9,7 @@
 #include <stdio.h>
 
 typedef struct { float x, y, z, r, g, b; } Vertex;
-typedef struct { float x, y, u, v, r, g, b, a; } OverlayVertex;
+typedef struct { float x, y, u, v, r, g, b, a; Uint32 sheet; } OverlayVertex;
 typedef struct { Uint32 x, y, width, height; } Rect;
 typedef struct { Uint32 first, count, cull_back, premultiplied, shader; } Span;
 typedef struct { Uint32 first, count, faces; } Caster;
@@ -34,7 +34,12 @@ typedef struct {
     SDL_GPUGraphicsPipeline *pipeline, *window_pipeline; // Into color, and straight into the window.
     VertexBuffer mesh;
     bool waiting; // mesh.upload holds vertices for the next frame's copy pass.
+    ImageSize size;
+    Uint32 sheets, filled; // How many there are, and a mask of those that hold an image.
+    bool stays;            // Opened by overlay_sheets, so unload keeps everything but the vertices.
 } Overlay;
+
+enum { MAX_SHEETS = 16 };
 
 // One session on the main thread. No borrowed Blood storage survives a call.
 // release_scene lists the fields that outlive a scene. Everything else belongs to it.
@@ -153,11 +158,18 @@ static bool settle(SDL_GPUFence **fence) {
     return done;
 }
 
-// Release the scene. Keep the device, the window, input state and the loading picture.
+// Release the scene. Keep the device, the window, input state, the loading picture and overlay sheets.
 static void release_scene(void) {
     SDL_GPUDevice *dev = gpu.device;
     for (int i = 0; i < HIDDEN_FRAMES; ++i) settle(&gpu.hidden[i]);
-    release_overlay(&gpu.overlay);
+    Overlay overlay = { 0 };
+    if (gpu.overlay.stays) {
+        overlay = gpu.overlay;
+        overlay.waiting = false;
+        overlay.mesh.count = 0;
+    } else {
+        release_overlay(&gpu.overlay);
+    }
     release_vertices(&gpu.mesh);
     instances_close(&gpu.instances, dev);
     layers_close(&gpu.layers, dev);
@@ -204,6 +216,7 @@ static void release_scene(void) {
         .device = dev, .window = gpu.window, .claimed = gpu.claimed, .kept = gpu.kept,
         .picture = gpu.picture, .picture_download = gpu.picture_download, .picture_size = gpu.picture_size,
         .keys = gpu.keys, .pressed = gpu.pressed, .dx = gpu.dx, .dy = gpu.dy, .wheel = gpu.wheel,
+        .overlay = overlay,
     };
 }
 
@@ -214,6 +227,7 @@ void gpu_close(void) {
     if (gpu.claimed) SDL_ReleaseWindowFromGPUDevice(gpu.device, gpu.window);
     if (gpu.window) SDL_DestroyWindow(gpu.window);
     release_scene();
+    release_overlay(&gpu.overlay);
     release_picture();
     SDL_DestroyGPUDevice(gpu.device);
     SDL_zero(gpu);
@@ -497,6 +511,7 @@ static SDL_GPUGraphicsPipeline *overlay_pipeline(SDL_GPUTextureFormat format) {
         SDL_GPUVertexAttribute attributes[] = {
             { .location = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 },
             { .location = 1, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = offsetof(OverlayVertex, r) },
+            { .location = 2, .format = SDL_GPU_VERTEXELEMENTFORMAT_UINT, .offset = offsetof(OverlayVertex, sheet) },
         };
         SDL_GPUColorTargetDescription output = {
             .format = format,
@@ -1191,15 +1206,9 @@ bool gpu_pass_params(Uint32 pass, const float *values, size_t count) {
 
 bool gpu_run(Uint32 pass) { return passes_want(&gpu.passes, pass); }
 
-bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capacity) {
-    if (!gpu.surface || gpu.overlay.pipeline || capacity < 3 || capacity > UINT32_MAX / sizeof(OverlayVertex))
-        return SDL_SetError("invalid overlay session or capacity");
-    if (!size || !size->width || !size->height || size->width > 4096 || size->height > 4096 ||
-        !rgba || len != size->width * size->height * 4)
-        return SDL_SetError("invalid overlay atlas dimensions or RGBA byte count");
-
-    Overlay overlay = { 0 };
-    SDL_GPUTransferBuffer *staging = NULL;
+// Open the overlay with empty sheets, one texture array layer each.
+static bool open_sheets(const ImageSize *size, Uint32 sheets, Uint64 capacity) {
+    Overlay overlay = { .size = *size, .sheets = sheets };
     overlay.pipeline = overlay_pipeline(COLOR);
     if (!overlay.pipeline || !reserve_vertices(&overlay.mesh, (Uint32)capacity, sizeof(OverlayVertex))) goto fail;
     overlay.atlas.sampler = SDL_CreateGPUSampler(gpu.device, &(SDL_GPUSamplerCreateInfo){
@@ -1208,28 +1217,88 @@ bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capa
         .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
     });
     if (!overlay.atlas.sampler) goto fail;
-    staging = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
-        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)len,
+    overlay.atlas.texture = SDL_CreateGPUTexture(gpu.device, &(SDL_GPUTextureCreateInfo){
+        .type = SDL_GPU_TEXTURETYPE_2D_ARRAY, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        .width = size->width, .height = size->height, .layer_count_or_depth = sheets, .num_levels = 1,
     });
-    if (!staging) goto fail;
-    SDL_GPUTextureCreateInfo texture = {
-        .type = SDL_GPU_TEXTURETYPE_2D, .format = COLOR, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
-        .width = size->width, .height = size->height, .layer_count_or_depth = 1, .num_levels = 1,
-    };
-    if (!upload_texture(&overlay.atlas, &texture, staging, rgba)) goto fail;
-    SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    if (!overlay.atlas.texture) goto fail;
     gpu.overlay = overlay;
     return true;
 fail:
-    error("atlas");
-    if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    error("overlay sheets");
     release_overlay(&overlay);
     return false;
 }
 
+static bool fill_sheet(Uint32 sheet, const Uint8 *rgba, size_t len) {
+    SDL_GPUTransferBuffer *staging = SDL_CreateGPUTransferBuffer(gpu.device, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (Uint32)len,
+    });
+    void *pixels = staging ? SDL_MapGPUTransferBuffer(gpu.device, staging, false) : NULL;
+    SDL_GPUCommandBuffer *cmd = NULL;
+    if (pixels) {
+        SDL_memcpy(pixels, rgba, len);
+        SDL_UnmapGPUTransferBuffer(gpu.device, staging);
+        cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
+    }
+    bool done = false;
+    if (cmd) {
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        SDL_UploadToGPUTexture(copy, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = staging },
+            &(SDL_GPUTextureRegion){
+                .texture = gpu.overlay.atlas.texture, .layer = sheet,
+                .w = gpu.overlay.size.width, .h = gpu.overlay.size.height, .d = 1,
+            }, false);
+        SDL_EndGPUCopyPass(copy);
+        done = SDL_SubmitGPUCommandBuffer(cmd);
+    }
+    if (!done) error("overlay sheet");
+    if (staging) SDL_ReleaseGPUTransferBuffer(gpu.device, staging);
+    if (done) gpu.overlay.filled |= 1u << sheet;
+    return done;
+}
+
+static bool overlay_valid(const ImageSize *size, Uint64 capacity) {
+    if (!gpu.surface || gpu.overlay.pipeline || capacity < 3 || capacity > UINT32_MAX / sizeof(OverlayVertex))
+        return SDL_SetError("invalid overlay session or capacity");
+    if (!size || !size->width || !size->height || size->width > 4096 || size->height > 4096)
+        return SDL_SetError("overlay images must be 1 to 4096 pixels on each side");
+    return true;
+}
+
+bool gpu_atlas(const ImageSize *size, const Uint8 *rgba, size_t len, Uint64 capacity) {
+    if (!overlay_valid(size, capacity)) return false;
+    if (!rgba || len != (size_t)size->width * size->height * 4)
+        return SDL_SetError("invalid overlay atlas RGBA byte count");
+    if (!open_sheets(size, 1, capacity)) return false;
+    if (fill_sheet(0, rgba, len)) return true;
+    release_overlay(&gpu.overlay);
+    SDL_zero(gpu.overlay);
+    return false;
+}
+
+bool gpu_overlay_sheets(const ImageSize *size, Uint32 sheets, Uint64 capacity) {
+    if (!overlay_valid(size, capacity)) return false;
+    if (!sheets || sheets > MAX_SHEETS) return SDL_SetError("overlay sheets must be 1 to %d", MAX_SHEETS);
+    if (!open_sheets(size, sheets, capacity)) return false;
+    gpu.overlay.stays = true;
+    return true;
+}
+
+bool gpu_overlay_sheet(Uint32 sheet, const Uint8 *rgba, size_t len) {
+    if (!gpu.overlay.stays) return SDL_SetError("overlay_sheet requires overlay_sheets");
+    if (sheet >= gpu.overlay.sheets) return SDL_SetError("there is no overlay sheet %u of %u", sheet, gpu.overlay.sheets);
+    if (!rgba || len != (size_t)gpu.overlay.size.width * gpu.overlay.size.height * 4)
+        return SDL_SetError("invalid overlay sheet RGBA byte count");
+    return fill_sheet(sheet, rgba, len);
+}
+
 bool gpu_overlay(const OverlayVertex *vertices, size_t count) {
     VertexBuffer *mesh = &gpu.overlay.mesh;
-    if (!gpu.overlay.pipeline) return SDL_SetError("overlay requires an atlas");
+    if (!gpu.overlay.pipeline || !gpu.surface) return SDL_SetError("overlay requires a surface with an atlas or sheets");
+    for (size_t i = 0; vertices && i < count; ++i)
+        if (vertices[i].sheet >= gpu.overlay.sheets || !(gpu.overlay.filled >> vertices[i].sheet & 1))
+            return SDL_SetError("overlay sheet %u is not there or empty", vertices[i].sheet);
     if (!gpu.target.fewer_copies) return replace_vertices(mesh, vertices, count, sizeof(OverlayVertex));
     if ((count && !vertices) || count % 3 || count > mesh->capacity) return SDL_SetError("invalid GPU vertex list");
     if (count) {

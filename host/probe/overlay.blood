@@ -69,3 +69,96 @@ priv fn overlay_pixels(samples: u32, post: u32, vec4s: u32) needs { gpu.Gpu } {
     assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
     assert std.bytes.eq(rgb, base)
 }
+
+// Two one-colour rectangles, one from each sheet, over the left and right half of a 4x3 picture.
+priv fn halves(left: u32, right: u32) -> Vec<gpu.OverlayVertex> {
+    let list: Vec<gpu.OverlayVertex> = []
+    for half in [(0.0f32, left), (2.0, right)] {
+        let (x, sheet) = half
+        for corner in [(0.0f32, 0.0f32), (2.0, 0.0), (2.0, 3.0), (0.0, 0.0), (2.0, 3.0), (0.0, 3.0)] {
+            list.push(gpu.OverlayVertex { x: x + corner.0, y: corner.1, u: 0.5, v: 0.5, sheet })
+        }
+    }
+    list
+}
+
+priv fn split(left: [u8; 3], right: [u8; 3]) -> Vec<u8> {
+    let rgb: Vec<u8> = []
+    for _ in 0..3 {
+        for x in 0..4 {
+            for c in 0..3 { rgb.push(if x < 2 { left[c] } else { right[c] }) }
+        }
+    }
+    rgb
+}
+
+// Sheets fill one by one, change between frames and outlive their scene.
+priv fn overlay_sheets() needs { gpu.Gpu } {
+    let target = gpu.Target { width: 4, height: 3, r: 0.0, g: 0.0, b: 1.0 }
+    let one = gpu.ImageSize { width: 1, height: 1 }
+    let white = Vec.filled<u8>(8, 255)
+    let red: [u8; 4] = [255, 0, 0, 255]
+    let green: [u8; 4] = [0, 255, 0, 255]
+    let rgb = Vec.filled<u8>(36, 0)
+    assert !gpu.Gpu.overlay_sheets(one, 2, 12)
+    assert gpu.Gpu.surface(3, target, false, one, white, one, white)
+    defer gpu.Gpu.close()
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 0.0))
+    assert !gpu.Gpu.overlay_sheet(0, red)
+    assert !gpu.Gpu.overlay_sheets(one, 0, 12)
+    assert !gpu.Gpu.overlay_sheets(one, 17, 12)
+    assert !gpu.Gpu.overlay_sheets(gpu.ImageSize { width: 4097, height: 1 }, 2, 12)
+    assert !gpu.Gpu.overlay_sheets(one, 2, 2)
+    assert gpu.Gpu.overlay_sheets(one, 2, 12)
+    assert !gpu.Gpu.overlay_sheets(one, 2, 12)
+    assert !gpu.Gpu.atlas(one, red, 12)
+    assert !gpu.Gpu.overlay_sheet(2, red)
+    assert !gpu.Gpu.overlay_sheet(0, red[..3])
+
+    // Vertices may only name a sheet that holds an image.
+    assert gpu.Gpu.overlay([])
+    assert gpu.Gpu.overlay_sheet(0, red)
+    assert gpu.Gpu.overlay(halves(0, 0))
+    assert !gpu.Gpu.overlay(halves(0, 1))
+    assert gpu.error_text().contains("sheet 1")
+    assert gpu.Gpu.overlay_sheet(1, green)
+    assert !gpu.Gpu.overlay(halves(0, 2))
+    assert gpu.Gpu.overlay(halves(0, 1))
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, split([255, 0, 0], [0, 255, 0]))
+    // The same vertices show a replaced sheet in the next frame.
+    assert gpu.Gpu.overlay_sheet(1, red)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, split([255, 0, 0], [255, 0, 0]))
+
+    // The next scene has both sheets and no vertices. One of them was replaced in between.
+    assert gpu.Gpu.unload()
+    assert !gpu.Gpu.overlay(halves(0, 1))
+    assert gpu.Gpu.overlay_sheet(0, green)
+    assert gpu.Gpu.surface(3, target, false, one, white, one, white)
+    assert !gpu.Gpu.overlay_sheets(one, 2, 12)
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 0.0))
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, split([0, 0, 255], [0, 0, 255]))
+    assert gpu.Gpu.overlay(halves(0, 1))
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, split([0, 255, 0], [255, 0, 0]))
+    // A scene that failed to open keeps them too, and a solid scene cannot draw them.
+    assert gpu.Gpu.unload()
+    let shadows = target
+    shadows.shadow_size = 1
+    assert !gpu.Gpu.surface(3, shadows, false, one, white, one, white)
+    assert gpu.Gpu.reserve(3, target, false)
+    assert !gpu.Gpu.overlay([])
+    assert gpu.Gpu.unload()
+    assert gpu.Gpu.surface(3, target, false, one, white, one, white)
+    assert gpu.Gpu.upload(Vec.filled<f32>(48, 0.0)) && gpu.Gpu.overlay(halves(1, 0))
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 36))
+    assert std.bytes.eq(rgb, split([255, 0, 0], [0, 255, 0]))
+
+    // Closing ends them.
+    gpu.Gpu.close()
+    assert gpu.Gpu.surface(3, target, false, one, white, one, white)
+    assert !gpu.Gpu.overlay([])
+    assert gpu.Gpu.overlay_sheets(one, 1, 12)
+}
