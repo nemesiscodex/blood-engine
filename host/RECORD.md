@@ -17,6 +17,29 @@ Build the new one from a checkout of the engine, then run it from anywhere:
 host/target/record --size 1280x720 --fps 30 --out play.mp4 -- target/app --record
 ```
 
+An app that fetches the engine can build it from the fetched copy. Give it a
+package of its own in an empty directory, and pin the commit that the app pins.
+This is its whole `package.blood`:
+
+```blood
+Package {
+    name: "tools"
+    deps: [Dep { name: "record", source: .Git { url: "https://github.com/nemesiscodex/blood-engine.git", rev: "COMMIT", path: "host/record" } }]
+}
+```
+
+Then, in that directory:
+
+```sh
+blood pkg lock
+out=$PWD/record
+(cd "$(blood --json pkg info record | jq -er .cache_path)" && blood build record.main --release -o "$out")
+```
+
+Keep this package apart from the app's. `blood check` in a package that depends on
+`record` refuses the recorder's `main`, which asks for the whole machine. The same
+holds for the [texture tool](README.md#compress-a-layer), package `compress`.
+
 `record.py` ships inside the `gpu` package. An app that depends on `gpu` can run
 the copy that Blood fetched. Use `python3` because fetched files can lack
 execute permissions.
