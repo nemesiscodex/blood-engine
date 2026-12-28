@@ -529,9 +529,10 @@ alpha in decibels. Higher is closer, and `null` means exact or not stored. Mip l
 average the stored values, like those from the host. A test allows two steps of 255
 between them.
 
-`--quality` is `fast`, `normal` or `best`. A noisy 2048 x 2048 BC7 layer took 1.8, 3.2
-and 6.4 seconds on one desktop CPU core, for 37.8, 38.0 and 38.2 dB in red. Run one
-process per layer to use all cores, for example with `xargs -P 8`.
+`--quality` is `fast`, `normal` or `best`. On a noisy picture, `best` stored red 0.4 dB
+closer to the source than `fast`. The tool encodes on every core, and `BLOOD_THREADS=1`
+keeps it to one. A 2048 x 2048 BC7 layer of random noise took 0.18, 0.25 and 0.45
+seconds on a 12-core desktop CPU, and 1.0, 1.9 and 4.5 seconds on one of its cores.
 
 The same input gives the same file. Compare these SHA-256 sums after `./host/check` to
 see whether another machine agrees. They come from Linux on x86-64.
@@ -543,10 +544,11 @@ see whether another machine agrees. They come from Linux on x86-64.
 
 BC7 comes from [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) at commit
 `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`, by Richard Geldreich, Jr., under the MIT
-license or public domain. Encoding uses two unmodified files of it, and
-[the decoder](compress/bc7_decode.blood) is a Blood port of its `bc7decomp` that unpacks
-every block to the same bytes. [The license](compress/bc7enc/LICENSE) is stored beside
-them. It also names parts of that repository that are not included here.
+license or public domain. [The encoder](compress/bc7_encode.blood), its
+[endpoint search](compress/bc7_fit.blood) and [the decoder](compress/bc7_decode.blood)
+are Blood ports of its `bc7enc` and `bc7decomp`. They store and unpack blocks as the C++
+did, so a cache of compressed layers stays valid. [The license](compress/bc7enc/LICENSE)
+is kept here. It also names parts of that repository that are not included.
 
 ### Move from two buffers to layers
 

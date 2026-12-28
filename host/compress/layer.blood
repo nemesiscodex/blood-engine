@@ -8,24 +8,15 @@ pub enum Format {
     Bc5
 }
 
-/// The BC7 encoder. It takes whole 4x4 blocks: 64 bytes of RGBA pixels for every 16 encoded
-/// bytes. It returns false for other lengths.
-pub extern service Blocks {
-    /// Quality 0 (fast) to 2 (best). The same input gives the same output.
-    fn encode(quality: u32, pixels: [u8], mut blocks: [u8]) -> bool = "compress_encode"
-}
-
 /// One encoded mip level.
-priv fn encode_level(level: Image, format: Format, quality: u64) -> Vec<u8> needs { Blocks } {
+priv fn encode_level(level: Image, format: Format, quality: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     match format {
         .Rgba8 => level.rgba.clone(),
         .Bc5 => encode_bc5(to_blocks(level), quality),
         .Bc7 => {
-            let pixels = to_blocks(level)
-            let len = pixels.len() / 4
-            let out = Vec.filled<u8>(len, 0)
-            assert Blocks.encode(quality.to_u32(), pixels, mut out.items.slice_mut(0, len))
-            out
+            // Whole blocks, and encode's callers pass a quality from 0 to 2.
+            let .Some(blocks) = encode_bc7(quality, to_blocks(level)) else { assert false; return [] }
+            blocks
         },
     }
 }
@@ -79,7 +70,7 @@ pub struct Encoded {
 
 /// Make the mip levels and encode each one. levels must be 1 to chain(width, height). BC7 and
 /// BC5 sides must be multiples of four. quality is 0 to 2 and does not change RGBA8.
-pub fn encode(move image: Image, format: Format, levels: u64, quality: u64) -> Encoded needs { Blocks } {
+pub fn encode(move image: Image, format: Format, levels: u64, quality: u64) -> Encoded needs { std.tasks.Tasks } {
     let file = header(format, image.width, image.height, levels)
     let psnrs: [Option<f64>; 4] = [.None, .None, .None, .None]
     let level = move image

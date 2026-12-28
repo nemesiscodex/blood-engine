@@ -54,20 +54,9 @@ priv fn take(mut bits: Bits, count: u64) -> u64 {
 }
 
 /// The share of the second endpoint, in 64ths, that an index of 2, 3 or 4 bits selects.
-priv fn weight(bits: u64, index: u64) -> u64 {
-    if bits == 2 {
-        [0u64, 21, 43, 64][index]
-    } else if bits == 3 {
-        [0u64, 9, 18, 27, 37, 46, 55, 64][index]
-    } else {
-        [0u64, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64][index]
-    }
-}
-
-/// Widen an endpoint of 4 to 8 bits to eight by repeating its high bits.
-priv fn widen(value: u64, bits: u64) -> u64 {
-    let high = value << (8 - bits)
-    high | (high >> bits)
+@inline(always)
+priv fn weight(bits: u64, index: u64) -> i32 {
+    if bits == 2 { SHARES2[index] } else if bits == 3 { SHARES3[index] } else { SHARES4[index] }
 }
 
 priv fn anchor(subsets: u64, partition: u64, subset: u64) -> u64 {
@@ -95,25 +84,25 @@ priv fn decode_block(block: [u8], mut pixels: [u8]) -> bool {
 
     // Two endpoints per subset, four channels each.
     let ends = layout.subsets * 2
-    let endpoints: [u64; 24] = [0; 24]
+    let endpoints: [[i32; 4]; 6] = [[0; 4]; 6]
     for channel in 0u64..3 {
-        for e in 0..ends { endpoints[4 * e + channel] = take(mut bits, layout.color_bits) }
+        for e in 0..ends { endpoints[e][channel] = take(mut bits, layout.color_bits).to_i32() }
     }
-    for e in 0..ends { endpoints[4 * e + 3] = take(mut bits, layout.alpha_bits) }
+    for e in 0..ends { endpoints[e][3] = take(mut bits, layout.alpha_bits).to_i32() }
     let parities = layout.endpoint_parity * ends + layout.shared_parity * layout.subsets
     let parity = take(mut bits, parities)
     let extra = layout.endpoint_parity + layout.shared_parity
     for e in 0..ends {
-        let bit = if layout.shared_parity == 1 { parity >> (e / 2) & 1 } else { parity >> e & 1 }
+        let bit = (if layout.shared_parity == 1 { parity >> (e / 2) & 1 } else { parity >> e & 1 }).to_i32()
         for channel in 0u64..4 {
             let stored = if channel == 3 { layout.alpha_bits } else { layout.color_bits }
-            let at = 4 * e + channel
-            endpoints[at] = if stored == 0 {
+            let kept = endpoints[e][channel]
+            endpoints[e][channel] = if stored == 0 {
                 255
             } else if extra == 1 {
-                widen(endpoints[at] << 1 | bit, stored + 1)
+                widen8(kept << 1 | bit, stored + 1)
             } else {
-                widen(endpoints[at], stored)
+                widen8(kept, stored)
             }
         }
     }
@@ -155,17 +144,19 @@ priv fn decode_block(block: [u8], mut pixels: [u8]) -> bool {
                 color_width = layout.second_bits
             }
         }
-        let low = 8 * subset_of[i]
-        for channel in 0u64..4 {
-            let share = if channel == 3 { weight(alpha_width, alpha_index) } else { weight(color_width, color_index) }
-            let value = (endpoints[low + channel] * (64 - share) + endpoints[low + 4 + channel] * share + 32) >> 6
-            pixels[4 * i + channel] = value.to_u8()
-        }
+        let low = 2 * subset_of[i]
+        let colour = weight(color_width, color_index)
+        let share = std.simd.i32x4.from_array([colour, colour, colour, weight(alpha_width, alpha_index)])
+        let blended = (std.simd.i32x4.from_array(endpoints[low]) * (std.simd.i32x4.splat(64) - share) +
+            std.simd.i32x4.from_array(endpoints[low + 1]) * share + std.simd.i32x4.splat(32)) >>
+            std.simd.i32x4.splat(6)
+        let value = std.simd.i32x4.to_array(blended)
         if rotation != 0 {
-            let alpha = pixels[4 * i + 3]
-            pixels[4 * i + 3] = pixels[4 * i + rotation - 1]
-            pixels[4 * i + rotation - 1] = alpha
+            let alpha = value[3]
+            value[3] = value[rotation - 1]
+            value[rotation - 1] = alpha
         }
+        for channel in 0..4 { pixels[4 * i + channel] = value[channel].to_u8() }
     }
     true
 }

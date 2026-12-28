@@ -1,0 +1,82 @@
+namespace compress
+
+priv fn next_bytes(mut state: u64) -> [u8; 8] {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8 { out[i] = (state >> (8 * i) & 255).to_u8() }
+    out
+}
+
+// Blocks of seven kinds in turn: noise with and without alpha, two ramps, flat, near flat
+// and two noisy halves. The same on every machine.
+priv fn mixed_pixels(count: u64) -> Vec<u8> {
+    let state: u64 = 0x9E3779B97F4A7C15
+    let out = Vec.with_capacity<u8>(count * 64)
+    for index in 0..count {
+        let kind = index % 7
+        let ends = next_bytes(mut state)
+        for i in 0u64..16 {
+            let noise = next_bytes(mut state)
+            for c in 0u64..4 {
+                let first = ends[c].to_u64()
+                let last = ends[4 + c].to_u64()
+                let value = if kind < 2 {
+                    noise[c].to_u64()
+                } else if kind < 4 {
+                    (first * (15 - i) + last * i) / 15
+                } else if kind == 4 {
+                    first
+                } else if kind == 5 {
+                    std.num.min(first + (noise[c].to_u64() & 1), 255)
+                } else {
+                    std.num.min((if i % 4 < 2 { first } else { last }) + (noise[c].to_u64() & 7), 255)
+                }
+                let opaque = c == 3 && (kind == 0 || kind == 2 || (kind >= 4 && index / 7 % 2 == 0))
+                out.push(if opaque { 255 } else { value.to_u8() })
+            }
+        }
+    }
+    out
+}
+
+test "BC7 encodes the same bytes as the reference encoder at every quality" {
+    provide { std.tasks.PoolTasks } {
+        // 224 blocks that the C++ bc7enc stored in modes 1, 5, 6 and 7.
+        let pixels = mixed_pixels(224)
+        let expected: [u64; 3] = [0x7c54c89c7a495aa5, 0xb6a74965dc45ec99, 0x60047827bf4a1574]
+        for quality in 0u64..3 {
+            let .Some(blocks) = encode_bc7(quality, pixels) else { assert false; return }
+            let sum = std.hash.Xxh64.new(0)
+            sum.update(blocks)
+            assert sum.finish() == expected[quality]
+        }
+    }
+}
+
+test "the vector loops take the same shares as the tables" {
+    for i in 0u64..16 {
+        let at = std.simd.i32x8.splat(i.to_i32())
+        assert std.simd.i32x8.lane(shares(16, at), 0) == SHARES4[i]
+        if i < 8 { assert std.simd.i32x8.lane(shares(8, at), 0) == SHARES3[i] }
+        if i < 4 { assert std.simd.i32x8.lane(shares(4, at), 0) == SHARES2[i] }
+    }
+}
+
+test "BC7 keeps blocks of one colour within a step or two" {
+    provide { std.tasks.PoolTasks } {
+        for colour in [[0u8, 0, 0, 0], [255, 255, 255, 255], [1, 128, 254, 255], [200, 7, 99, 100]] {
+            let pixels = Vec.with_capacity<u8>(64)
+            for i in 0..64 { pixels.push(colour[i % 4]) }
+            for quality in 0u64..3 {
+                let .Some(blocks) = encode_bc7(quality, pixels) else { assert false; return }
+                let .Some(shown) = decode_bc7(blocks) else { assert false; return }
+                for i in 0..64 {
+                    let wanted = colour[i % 4].to_i64()
+                    assert std.num.max(shown[i].to_i64() - wanted, wanted - shown[i].to_i64()) <= 2
+                }
+            }
+        }
+    }
+}

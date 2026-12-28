@@ -1,0 +1,430 @@
+namespace compress
+
+// The BC7 encoder for modes 1, 5, 6 and 7: which mode and partition each block takes, and
+// its 128 bits. Ported to Blood from bc7enc in bc7enc_rdo by Richard Geldreich, Jr., MIT
+// license or public domain: see bc7enc/LICENSE. It weighs the four channels alike, since
+// only a shader knows what each one means. Opaque blocks use mode 1 or 6, others 5, 6 or 7.
+
+/// Blocks that one task encodes before it takes more.
+priv const BATCH: u64 = 64
+
+/// How long one quality searches.
+@derive(Copy)
+priv struct Effort {
+    uber: u64
+    /// Two-subset partitions to consider.
+    partitions: u64
+}
+
+priv fn effort(quality: u64) -> Effort {
+    if quality == 0 {
+        Effort { uber: 0, partitions: 16 }
+    } else if quality == 1 {
+        Effort { uber: 1, partitions: 64 }
+    } else {
+        Effort { uber: 4, partitions: 64 }
+    }
+}
+
+/// The mode that a block takes and what it stores. Modes 1 and 7 have two subsets.
+priv struct Choice {
+    mode: u64
+    partition: u64
+    low: [[i32; 4]; 2]
+    high: [[i32; 4]; 2]
+    parity: [[i32; 2]; 2]
+    selectors: [u8; 16]
+    /// Mode 5 has a second index for alpha.
+    alpha: [u8; 16]
+}
+
+/// A choice with one subset.
+priv fn whole(mode: u64, solution: Solution) -> Choice {
+    let choice = Choice {
+        mode, partition: 0,
+        low: [[0; 4]; 2], high: [[0; 4]; 2], parity: [[0; 2]; 2],
+        selectors: solution.selectors, alpha: [0; 16],
+    }
+    choice.low[0] = solution.low
+    choice.high[0] = solution.high
+    choice.parity[0] = solution.parity
+    choice
+}
+
+priv fn empty_cell() -> Cell { Cell { pixels: [[0; 4]; 16], planes: [[0; 16]; 4], count: 0 } }
+
+@inline(always)
+priv fn add(mut cell: Cell, pixel: [i32; 4]) {
+    cell.pixels[cell.count] = pixel
+    for c in 0..4 { cell.planes[c][cell.count] = pixel[c] }
+    cell.count += 1
+}
+
+/// The two subsets of one partition.
+priv struct Halves {
+    first: Cell
+    second: Cell
+}
+
+priv fn split(cell: Cell, partition: u64) -> Halves {
+    let halves = Halves { first: empty_cell(), second: empty_cell() }
+    for i in 0..16 {
+        if PARTITIONS2[16 * partition + i] == 0 {
+            add(mut halves.first, cell.pixels[i])
+        } else {
+            add(mut halves.second, cell.pixels[i])
+        }
+    }
+    halves
+}
+
+/// A quick error of one partition, with levels colours across each subset's bounding box, to
+/// rank partitions. mask is 1 to count alpha.
+priv fn estimate(tables: Tables, cell: Cell, partition: u64, levels: u64, mask: i32) -> u64 {
+    let first = std.simd.i32x4.splat(255)
+    let second = std.simd.i32x4.splat(255)
+    let first_high = std.simd.i32x4.splat(0)
+    let second_high = std.simd.i32x4.splat(0)
+    for i in 0..16 {
+        let pixel = std.simd.i32x4.from_array(cell.pixels[i])
+        if tables.rows[16 * partition + i] == 0 {
+            first = std.simd.i32x4.min(first, pixel)
+            first_high = std.simd.i32x4.max(first_high, pixel)
+        } else {
+            second = std.simd.i32x4.min(second, pixel)
+            second_high = std.simd.i32x4.max(second_high, pixel)
+        }
+    }
+    let low: [[i32; 4]; 2] = [std.simd.i32x4.to_array(first), std.simd.i32x4.to_array(second)]
+    let high: [[i32; 4]; 2] = [std.simd.i32x4.to_array(first_high), std.simd.i32x4.to_array(second_high)]
+    // The index of a pixel is the number of these that its projection reaches. One lane
+    // per colour of the palette, of which mode 7 reads the first four.
+    let steps = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let across = shares(levels, steps)
+    let direction: [[i32; 4]; 2] = [[0; 4]; 2]
+    let thresholds: [[i32; 7]; 2] = [[0; 7]; 2]
+    for subset in 0..2 {
+        for c in 0..4 { direction[subset][c] = high[subset][c] - low[subset][c] }
+        direction[subset][3] *= mask
+        let along = std.simd.i32x8.splat(0)
+        for c in 0..4 {
+            let colour = between(std.simd.i32x8.splat(low[subset][c]), std.simd.i32x8.splat(high[subset][c]), across)
+            along = along + colour * std.simd.i32x8.splat(direction[subset][c])
+        }
+        let dots = std.simd.i32x8.to_array(along)
+        for i in 0..levels - 1 { thresholds[subset][i] = (dots[i] + dots[i + 1] + 1) >> 1 }
+    }
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(1)
+    let total: u64 = 0
+    for half in 0u64..2 {
+        let own = std.simd.i32x8.load_slice(tables.rows, 16 * partition + 8 * half) < one
+        let r = std.simd.i32x8.load_slice(cell.planes[0], 8 * half)
+        let g = std.simd.i32x8.load_slice(cell.planes[1], 8 * half)
+        let b = std.simd.i32x8.load_slice(cell.planes[2], 8 * half)
+        let a = std.simd.i32x8.load_slice(cell.planes[3], 8 * half)
+        let along = r * pick(own, direction[0][0], direction[1][0]) + g * pick(own, direction[0][1], direction[1][1]) +
+            b * pick(own, direction[0][2], direction[1][2]) + a * pick(own, direction[0][3], direction[1][3])
+        let at = zero
+        for t in 0..levels - 1 {
+            at = at + std.simd.i32x8.select(along >= pick(own, thresholds[0][t], thresholds[1][t]), one, zero)
+        }
+        let share = shares(levels, at)
+        let dr = between(pick(own, low[0][0], low[1][0]), pick(own, high[0][0], high[1][0]), share) - r
+        let dg = between(pick(own, low[0][1], low[1][1]), pick(own, high[0][1], high[1][1]), share) - g
+        let db = between(pick(own, low[0][2], low[1][2]), pick(own, high[0][2], high[1][2]), share) - b
+        let da = (between(pick(own, low[0][3], low[1][3]), pick(own, high[0][3], high[1][3]), share) - a) *
+            std.simd.i32x8.splat(mask)
+        total += std.simd.i32x8.reduce_add(dr * dr + dg * dg + db * db + da * da).to_u64()
+    }
+    total
+}
+
+@inline(always)
+priv fn pick(own: simd<bool, 8>, first: i32, second: i32) -> simd<i32, 8> {
+    std.simd.i32x8.select(own, std.simd.i32x8.splat(first), std.simd.i32x8.splat(second))
+}
+
+/// The two-subset partition whose estimate is lowest, for mode 1 or 7.
+priv fn best_partition(tables: Tables, cell: Cell, partitions: u64, mode: u64) -> u64 {
+    let levels: u64 = if mode == 1 { 8 } else { 4 }
+    let mask: i32 = if mode == 1 { 0 } else { 1 }
+    let least = std.u64.MAX
+    let best: u64 = 0
+    let key: u64 = 0
+    for at in 0..partitions {
+        if least == 0 { break }
+        let partition = SEARCH_ORDER[at].to_u64()
+        // Partition 34, the checkerboard, is last in this stretch.
+        if at >= 14 && at <= 34 && PREDICTORS[partition] & (1 << (key + 1)) == 0 {
+            if at == 34 { break }
+            continue
+        }
+        let total = estimate(tables, cell, partition, levels, mask)
+        if total < least {
+            least = total
+            best = partition
+        }
+        // Past the checkerboard, finer patterns rarely win unless it did.
+        if partition == 34 && best != 34 { break }
+        if at == 13 { key = best }
+    }
+    best
+}
+
+/// Both subsets of the best partition in mode 1 or 7, if their error is below most.
+priv struct Pair {
+    error: u64
+    choice: Choice
+}
+
+priv fn two_subsets(tables: Tables, kind: Kind, cell: Cell, how: Effort, most: u64) -> Option<Pair> {
+    let partition = best_partition(tables, cell, how.partitions, kind.mode)
+    let halves = split(cell, partition)
+    let first = fit_cell(tables, kind, halves.first, how.uber)
+    if first.error > most { return .None }
+    let second = fit_cell(tables, kind, halves.second, how.uber)
+    let error = first.error + second.error
+    if error >= most { return .None }
+    let choice = Choice {
+        mode: kind.mode, partition,
+        low: [first.low, second.low], high: [first.high, second.high], parity: [first.parity, second.parity],
+        selectors: [0; 16], alpha: [0; 16],
+    }
+    let next: [u64; 2] = [0, 0]
+    for i in 0..16 {
+        let subset = PARTITIONS2[16 * partition + i].to_u64()
+        choice.selectors[i] = if subset == 0 { first.selectors[next[0]] } else { second.selectors[next[1]] }
+        next[subset] += 1
+    }
+    .Some(Pair { error, choice })
+}
+
+/// Alpha endpoints and indices of mode 5, which stores alpha apart from colour.
+@derive(Copy)
+priv struct Alpha {
+    error: u64
+    low: i32
+    high: i32
+    selectors: [u8; 16]
+}
+
+priv fn fit_alpha(cell: Cell, uber: u64) -> Alpha {
+    let low: i32 = 255
+    let high: i32 = 0
+    for i in 0..16 {
+        low = std.num.min(low, cell.pixels[i][3])
+        high = std.num.max(high, cell.pixels[i][3])
+    }
+    if low == high { return Alpha { error: 0, low, high, selectors: [0; 16] } }
+    let best = Alpha { error: std.u64.MAX, low, high, selectors: [0; 16] }
+    let passes: u64 = if uber >= 1 { 3 } else { 2 }
+    for pass in 0..passes {
+        let values: [i32; 4] = [low, (low * 43 + high * 21 + 32) >> 6, (low * 21 + high * 43 + 32) >> 6, high]
+        let selectors: [u8; 16] = [0; 16]
+        let error: u64 = 0
+        for i in 0..16 {
+            let a = cell.pixels[i][3]
+            let chosen: u8 = 0
+            let least = std.num.max(a - values[0], values[0] - a)
+            for s in 1..4 {
+                let off = std.num.max(a - values[s], values[s] - a)
+                if off < least {
+                    least = off
+                    chosen = s.to_u8()
+                }
+            }
+            selectors[i] = chosen
+            error += (least * least).to_u64()
+        }
+        if error < best.error { best = Alpha { error, low, high, selectors } }
+        if pass + 1 == passes { break }
+        // Refit both ends to these indices, and stop when they stay.
+        let z00: f32 = 0.0
+        let z10: f32 = 0.0
+        let z11: f32 = 0.0
+        let q: f32 = 0.0
+        let total: f32 = 0.0
+        for i in 0..16 {
+            let at = 4 * selectors[i].to_u64()
+            let value = cell.pixels[i][3].to_f32()
+            z00 += FITS2[at]
+            z10 += FITS2[at + 1]
+            z11 += FITS2[at + 2]
+            q += FITS2[at + 3] * value
+            total += value
+        }
+        let det = z00 * z11 - z10 * z10
+        if det != 0.0 { det = 1.0 / det }
+        let i01 = -z10 * det
+        let other = total - q
+        // Sixteen equal indices leave at most 512 here, so both fit an i32.
+        let next_low = std.num.clamp(std.f32.floor(z11 * det * q + i01 * other + 0.5).to_i32(), 0, 255)
+        let next_high = std.num.clamp(std.f32.floor(i01 * q + z00 * det * other + 0.5).to_i32(), 0, 255)
+        if next_low > next_high {
+            let swapped = next_low
+            next_low = next_high
+            next_high = swapped
+        }
+        if next_low == low && next_high == high { break }
+        low = next_low
+        high = next_high
+    }
+    best
+}
+
+priv fn opaque_choice(tables: Tables, cell: Cell, how: Effort) -> Choice {
+    let six = fit_cell(tables, Kind { mode: 6, levels: 16, bits: 7, parity: .Each, alpha: false }, cell, how.uber)
+    if six.error > 0 {
+        let one = Kind { mode: 1, levels: 8, bits: 6, parity: .Shared, alpha: false }
+        if two_subsets(tables, one, cell, how, six.error) is .Some(pair) { return pair.choice.clone() }
+    }
+    whole(6, six)
+}
+
+priv fn alpha_choice(tables: Tables, cell: Cell, how: Effort) -> Choice {
+    let six = fit_cell(tables, Kind { mode: 6, levels: 16, bits: 7, parity: .Each, alpha: true }, cell, how.uber)
+    let least = six.error
+    let choice = whole(6, six)
+    if least > 0 {
+        let color = fit_cell(tables, Kind { mode: 5, levels: 4, bits: 7, parity: .Absent, alpha: false }, cell, how.uber)
+        let alpha = fit_alpha(cell, how.uber)
+        if color.error + alpha.error < least {
+            least = color.error + alpha.error
+            choice = whole(5, color)
+            choice.low[0][3] = alpha.low
+            choice.high[0][3] = alpha.high
+            choice.alpha = alpha.selectors
+        }
+    }
+    if least > 0 {
+        let seven = Kind { mode: 7, levels: 4, bits: 5, parity: .Each, alpha: true }
+        if two_subsets(tables, seven, cell, how, least) is .Some(pair) { return pair.choice.clone() }
+    }
+    choice
+}
+
+/// A block's bits, filled from the low end.
+@derive(Copy)
+priv struct Writer {
+    low: u64 = 0
+    high: u64 = 0
+    at: u64 = 0
+}
+
+priv fn put(mut out: Writer, value: u64, bits: u64) {
+    if out.at < 64 {
+        out.low |= value << out.at
+        if out.at + bits > 64 { out.high |= value >> (64 - out.at) }
+    } else {
+        out.high |= value << (out.at - 64)
+    }
+    out.at += bits
+}
+
+priv fn pack(move choice: Choice) -> [u8; 16] {
+    let mode = choice.mode
+    let subsets: u64 = if mode == 1 || mode == 7 { 2 } else { 1 }
+    let index_bits: u64 = if mode == 6 { 4 } else if mode == 1 { 3 } else { 2 }
+    let color_bits: u64 = if mode == 1 { 6 } else if mode == 7 { 5 } else { 7 }
+    let alpha_bits: u64 = if mode == 5 { 8 } else if mode == 7 { 5 } else { 7 }
+    let second: u64 = if subsets == 2 { ANCHORS2[choice.partition].to_u64() } else { 0 }
+
+    // Each subset's first pixel must have the high index bit clear. Swap its ends if not.
+    for k in 0..subsets {
+        let anchor = if k == 0 { 0 } else { second }
+        let top = ((1u64 << index_bits) - 1).to_u8()
+        if choice.selectors[anchor] > top >> 1 {
+            for i in 0..16 {
+                if subsets == 1 || PARTITIONS2[16 * choice.partition + i].to_u64() == k {
+                    choice.selectors[i] = top - choice.selectors[i]
+                }
+            }
+            // Mode 5 swaps colour alone, since its alpha has its own index.
+            let channels: u64 = if mode == 5 { 3 } else { 4 }
+            for c in 0..channels {
+                let swapped = choice.low[k][c]
+                choice.low[k][c] = choice.high[k][c]
+                choice.high[k][c] = swapped
+            }
+            if mode != 1 {
+                let swapped = choice.parity[k][0]
+                choice.parity[k][0] = choice.parity[k][1]
+                choice.parity[k][1] = swapped
+            }
+        }
+    }
+    if mode == 5 && choice.alpha[0] > 1 {
+        for i in 0..16 { choice.alpha[i] = 3 - choice.alpha[i] }
+        let swapped = choice.low[0][3]
+        choice.low[0][3] = choice.high[0][3]
+        choice.high[0][3] = swapped
+    }
+
+    let out = Writer {}
+    put(mut out, 1 << mode, mode + 1)
+    // No rotation.
+    if mode == 5 { put(mut out, 0, 2) }
+    if subsets == 2 { put(mut out, choice.partition, 6) }
+    let channels: u64 = if mode >= 4 { 4 } else { 3 }
+    for c in 0..channels {
+        let width = if c == 3 { alpha_bits } else { color_bits }
+        for k in 0..subsets {
+            put(mut out, choice.low[k][c].to_u64(), width)
+            put(mut out, choice.high[k][c].to_u64(), width)
+        }
+    }
+    if mode != 5 {
+        for k in 0..subsets {
+            put(mut out, choice.parity[k][0].to_u64(), 1)
+            if mode != 1 { put(mut out, choice.parity[k][1].to_u64(), 1) }
+        }
+    }
+    for i in 0..16 {
+        let short: u64 = if i == 0 || (subsets == 2 && i == second) { 1 } else { 0 }
+        put(mut out, choice.selectors[i].to_u64(), index_bits - short)
+    }
+    if mode == 5 {
+        for i in 0..16 {
+            let short: u64 = if i == 0 { 1 } else { 0 }
+            put(mut out, choice.alpha[i].to_u64(), 2 - short)
+        }
+    }
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        bytes[i] = (out.low >> (8 * i) & 255).to_u8()
+        bytes[8 + i] = (out.high >> (8 * i) & 255).to_u8()
+    }
+    bytes
+}
+
+/// Encode one 4x4 block of RGBA pixels, 64 bytes.
+priv fn encode_block(tables: Tables, how: Effort, pixels: [u8]) -> [u8; 16] {
+    let cell = empty_cell()
+    let opaque = true
+    for i in 0..16 {
+        let pixel: [i32; 4] = [pixels[4 * i].to_i32(), pixels[4 * i + 1].to_i32(), pixels[4 * i + 2].to_i32(), pixels[4 * i + 3].to_i32()]
+        add(mut cell, pixel)
+        if pixel[3] < 255 { opaque = false }
+    }
+    pack(if opaque { opaque_choice(tables, cell, how) } else { alpha_choice(tables, cell, how) })
+}
+
+/// Encode whole 4x4 blocks of RGBA pixels to BC7, 16 bytes for each 64, on every core.
+/// Quality 0 (fast) to 2 (best). The same input gives the same bytes on every machine.
+/// .None for another quality or for a length that is not whole blocks.
+pub fn encode_bc7(quality: u64, pixels: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if quality > 2 || pixels.len() % 64 != 0 { return .None }
+    let how = effort(quality)
+    let tables = build_tables()
+    let len = pixels.len() / 4
+    let out = Vec.filled<u8>(len, 0)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, len), 16 * BATCH) { chunk, mut blocks =>
+        for i in 0..blocks.len() / 16 {
+            let at = 64 * (chunk * BATCH + i)
+            let block = encode_block(tables, how, pixels[at..at + 64])
+            for j in 0..16 { blocks[16 * i + j] = block[j] }
+        }
+    }
+    .Some(out)
+}

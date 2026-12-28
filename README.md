@@ -55,7 +55,7 @@ Run `blood --json map --sig 'engine.*'` for the current API. See [the agent work
 
 ## License
 
-[MIT](LICENSE). The optional [texture tool](host/README.md#compress-a-layer) includes the
-BC7 encoder bc7enc under its own [MIT or public domain license](host/compress/bc7enc/LICENSE).
+[MIT](LICENSE). The optional [texture tool](host/README.md#compress-a-layer) includes a Blood
+port of the BC7 encoder bc7enc under its own [MIT or public domain license](host/compress/bc7enc/LICENSE).
 The optional upscaler adapts AMD's FidelityFX Super Resolution 1 under
 [its MIT license](host/gpu/fsr1.glsl).

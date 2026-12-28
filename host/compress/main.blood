@@ -137,7 +137,7 @@ priv fn decode_file(bytes: [u8]) -> Option<Image> {
 }
 
 // Run one job and return the exit status.
-priv fn run(job: Job) -> u8 needs { Blocks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run(job: Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let input = std.sys.Fs.read(job.paths[0])?
     if job.decode {
         let .Some(image) = decode_file(input) else {
@@ -164,7 +164,7 @@ priv fn run(job: Job) -> u8 needs { Blocks, std.sys.Fs, std.sys.Stdio } fails { 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Blocks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "--help" {
             std.sys.Stdio.eprintln(USAGE)

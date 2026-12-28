@@ -72,7 +72,7 @@ test "higher quality never adds BC5 error" {
 }
 
 test "BC7 files repeat exactly and stay close to the source" {
-    provide { Blocks } {
+    provide { std.tasks.PoolTasks } {
         let last: f64 = 0.0
         for quality in 0..3 {
             let first = encode(picture(64, 32), .Bc7, 7, quality)
@@ -87,7 +87,7 @@ test "BC7 files repeat exactly and stay close to the source" {
 }
 
 test "encoded bytes decode to their source size only" {
-    provide { Blocks } {
+    provide { std.tasks.PoolTasks } {
         assert decode_level([0, 0, 0], .Bc7, 4, 4) is .None
         // Sixteen zero bytes name no BC7 mode.
         assert decode_level(Vec.filled<u8>(16, 0), .Bc7, 4, 4) is .None
@@ -95,10 +95,9 @@ test "encoded bytes decode to their source size only" {
         assert exact.psnr[0] is .None
         assert std.bytes.eq(exact.file.view_of()[148..], picture(5, 3).rgba)
         let one = [1u8; 64]
-        let short = Vec.filled<u8>(15, 0)
-        assert !Blocks.encode(0, one, mut short.items.slice_mut(0, 15))
-        let block = Vec.filled<u8>(16, 0)
-        assert !Blocks.encode(3, one, mut block.items.slice_mut(0, 16))
+        assert encode_bc7(0, one[0..63]) is .None
+        assert encode_bc7(3, one) is .None
+        assert encode_bc7(2, []) is .Some(_)
     }
 }
 

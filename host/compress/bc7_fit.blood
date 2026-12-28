@@ -1,0 +1,646 @@
+namespace compress
+
+// The endpoint search of the BC7 encoder: the best two colours of one subset of a block's
+// pixels in one mode. Ported to Blood from bc7enc in bc7enc_rdo by Richard Geldreich, Jr.,
+// MIT license or public domain: see bc7enc/LICENSE.
+//
+// The same input must give the same bytes on every machine, and users keep caches of
+// compressed textures. Every f32 operation below is therefore in the order of the original,
+// each with its own rounding, and channels stay in loops over all four even where only red,
+// green and blue change the result.
+
+/// The parity bits of a mode's endpoints: one more low bit that all four channels share.
+@derive(Copy, Eq)
+priv enum Parity {
+    /// No parity bit.
+    Absent
+    /// One parity bit for each endpoint.
+    Each
+    /// One parity bit for both endpoints.
+    Shared
+}
+
+/// How one mode stores a subset. The encoder writes modes 1, 5, 6 and 7.
+@derive(Copy)
+priv struct Kind {
+    mode: u64
+    /// Colours between and including the two endpoints: 4, 8 or 16.
+    levels: u64
+    /// Bits of a stored endpoint channel, without its parity bit.
+    bits: u64
+    parity: Parity
+    alpha: bool
+}
+
+/// Up to 16 RGBA pixels, each also split by channel for the loops that take eight at once.
+/// The lanes past count are zero.
+priv struct Cell {
+    pixels: [[i32; 4]; 16]
+    planes: [[i32; 16]; 4]
+    count: u64
+}
+
+/// The share of the second endpoint, in 64ths, at each of eight indices of 4, 8 or 16
+/// levels. The same values as the SHARES tables, without a table lookup per lane.
+@inline(always)
+priv fn shares(levels: u64, at: simd<i32, 8>) -> simd<i32, 8> {
+    let one = std.simd.i32x8.splat(1)
+    if levels == 16 {
+        (at * std.simd.i32x8.splat(273) + std.simd.i32x8.splat(32)) >> std.simd.i32x8.splat(6)
+    } else if levels == 8 {
+        at * std.simd.i32x8.splat(9) + (at >> std.simd.i32x8.splat(2))
+    } else {
+        (at * std.simd.i32x8.splat(85) + one + one) >> std.simd.i32x8.splat(2)
+    }
+}
+
+/// One channel of the colour at each share between two endpoint values.
+@inline(always)
+priv fn between(low: simd<i32, 8>, high: simd<i32, 8>, share: simd<i32, 8>) -> simd<i32, 8> {
+    (low * std.simd.i32x8.splat(64) + (high - low) * share + std.simd.i32x8.splat(32)) >> std.simd.i32x8.splat(6)
+}
+
+/// The best endpoints and indices found so far.
+@derive(Copy)
+priv struct Solution {
+    error: u64
+    low: [i32; 4]
+    high: [i32; 4]
+    parity: [i32; 2]
+    selectors: [u8; 16]
+}
+
+/// Tables that the search reads and one call builds once.
+priv struct Tables {
+    /// The best mode 1 endpoints and their error for each value and parity bit.
+    single1: Vec<[i32; 3]>
+    /// The same for mode 7, for each value and pair of parity bits.
+    single7: Vec<[i32; 3]>
+    /// PARTITIONS2 widened, to load eight at once.
+    rows: Vec<i32>
+    /// Where rounding goes up between two stored values, for modes 1, 5 and 7.
+    mid1: Vec<f32>
+    mid5: Vec<f32>
+    mid7: Vec<f32>
+}
+
+/// Widen a stored value of n bits, 4 to 8, to eight.
+@inline(always)
+priv fn widen8(value: i32, n: u64) -> i32 {
+    let high = value << (8 - n.to_i32())
+    (high | (high >> n.to_i32())) & 255
+}
+
+/// The best (error, low, high) of one value: low and high of count steps with these parity
+/// bits, seen at the index whose share of high is given.
+priv fn single(value: i32, n: u64, share: i32, low_parity: i32, high_parity: i32) -> [i32; 3] {
+    let best: [i32; 3] = [65535, 0, 0]
+    let steps = 1i32 << (n - 1).to_i32()
+    for low in 0..steps {
+        let a = widen8(low << 1 | low_parity, n)
+        for high in 0..steps {
+            let b = widen8(high << 1 | high_parity, n)
+            let shown = (a * (64 - share) + b * share + 32) >> 6
+            let error = (shown - value) * (shown - value)
+            if error < best[0] { best = [error, low, high] }
+        }
+    }
+    best
+}
+
+/// The midpoints between neighbouring stored values of n bits with one parity bit, or with
+/// none when parity is negative.
+priv fn midpoints(mut out: Vec<f32>, stored: i32, n: u64, parity: i32) {
+    for i in 0..stored {
+        let next = std.num.min(stored - 1, i + 1)
+        let low = if parity < 0 { widen8(i, n) } else { widen8(i << 1 | parity, n) }
+        let high = if parity < 0 { widen8(next, n) } else { widen8(next << 1 | parity, n) }
+        let middle = (low.to_f32() / 255.0 + high.to_f32() / 255.0) / 2.0
+        out.push(if i == stored - 1 { 1.0 } else { middle })
+    }
+}
+
+priv fn build_tables() -> Tables {
+    let tables = Tables {
+        single1: Vec.with_capacity<[i32; 3]>(512),
+        single7: Vec.with_capacity<[i32; 3]>(1024),
+        rows: Vec.with_capacity<i32>(1024),
+        mid1: Vec.with_capacity<f32>(128),
+        mid5: Vec.with_capacity<f32>(128),
+        mid7: Vec.with_capacity<f32>(64),
+    }
+    for at in 0..1024 { tables.rows.push(PARTITIONS2[at].to_i32()) }
+    for value in 0i32..256 {
+        for parity in 0i32..2 { tables.single1.push(single(value, 7, SHARES3[2], parity, parity)) }
+        for high in 0i32..2 {
+            for low in 0i32..2 { tables.single7.push(single(value, 6, SHARES2[1], low, high)) }
+        }
+    }
+    for parity in 0i32..2 {
+        midpoints(mut tables.mid1, 64, 7, parity)
+        midpoints(mut tables.mid7, 32, 6, parity)
+    }
+    // Mode 5 stores seven bits without a parity bit.
+    midpoints(mut tables.mid5, 128, 7, -1)
+    tables
+}
+
+priv fn square(x: f32) -> f32 { x * x }
+
+priv fn clamp_unit(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn saturate(v: [f32; 4]) -> [f32; 4] { [clamp_unit(v[0]), clamp_unit(v[1]), clamp_unit(v[2]), clamp_unit(v[3])] }
+
+priv fn dot(a: [f32; 4], b: [f32; 4]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] }
+
+priv fn times(v: [f32; 4], s: f32) -> [f32; 4] { [v[0] * s, v[1] * s, v[2] * s, v[3] * s] }
+
+priv fn minus(a: [f32; 4], b: [f32; 4]) -> [f32; 4] { [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]] }
+
+priv fn plus(a: [f32; 4], b: [f32; 4]) -> [f32; 4] { [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]] }
+
+priv fn normalize(v: [f32; 4]) -> [f32; 4] {
+    let length = dot(v, v)
+    if length == 0.0 { return v }
+    times(v, 1.0 / std.f32.sqrt(length))
+}
+
+@inline(always)
+priv fn floats(pixel: [i32; 4]) -> [f32; 4] { [pixel[0].to_f32(), pixel[1].to_f32(), pixel[2].to_f32(), pixel[3].to_f32()] }
+
+/// The squared distance of two colours. mask is 1 to count alpha and 0 to leave it out.
+@inline(always)
+priv fn distance(a: [i32; 4], b: [i32; 4], mask: i32) -> u64 {
+    let red = a[0] - b[0]
+    let green = a[1] - b[1]
+    let blue = a[2] - b[2]
+    let alpha = (a[3] - b[3]) * mask
+    (red * red + green * green + blue * blue + alpha * alpha).to_u64()
+}
+
+/// Choose the nearest index for every pixel between these endpoints, and keep them in best
+/// if the error is lower than its own.
+priv fn evaluate(kind: Kind, cell: Cell, low: [i32; 4], high: [i32; 4], parity: [i32; 2], mut best: Solution) {
+    let n = kind.bits + (if kind.parity == .Absent { 0u64 } else { 1 })
+    let first: [i32; 4] = [0; 4]
+    let last: [i32; 4] = [0; 4]
+    for c in 0..4 {
+        let a = low[c]
+        let b = high[c]
+        if kind.parity != .Absent {
+            a = a << 1 | parity[0]
+            b = b << 1 | (if kind.parity == .Shared { parity[0] } else { parity[1] })
+        }
+        first[c] = widen8(a, n)
+        last[c] = widen8(b, n)
+    }
+    let mask: i32 = if kind.alpha { 1 } else { 0 }
+    let red = last[0] - first[0]
+    let green = last[1] - first[1]
+    let blue = last[2] - first[2]
+    let alpha = (last[3] - first[3]) * mask
+    let levels = kind.levels
+    let scale = levels.to_f32() / ((red * red + green * green + blue * blue + alpha * alpha).to_f32() + 0.00000125)
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(1)
+    let top = std.simd.i32x8.splat(levels.to_i32() - 1)
+    let lanes = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let selectors: [i32; 16] = [0; 16]
+    let error: u64 = 0
+    for half in 0u64..2 {
+        if 8 * half >= cell.count { break }
+        let r = std.simd.i32x8.load_slice(cell.planes[0], 8 * half)
+        let g = std.simd.i32x8.load_slice(cell.planes[1], 8 * half)
+        let b = std.simd.i32x8.load_slice(cell.planes[2], 8 * half)
+        let a = std.simd.i32x8.load_slice(cell.planes[3], 8 * half)
+        let r0 = std.simd.i32x8.splat(first[0])
+        let g0 = std.simd.i32x8.splat(first[1])
+        let b0 = std.simd.i32x8.splat(first[2])
+        let a0 = std.simd.i32x8.splat(first[3])
+        let along = (r - r0) * std.simd.i32x8.splat(red) + (g - g0) * std.simd.i32x8.splat(green) +
+            (b - b0) * std.simd.i32x8.splat(blue) + (a - a0) * std.simd.i32x8.splat(alpha)
+        // Separate multiply and add, so that every machine rounds the same way.
+        let product = std.simd.i32x8.to_f32(along) * std.simd.f32x8.splat(scale)
+        let nearest = std.simd.f32x8.to_i32(product + std.simd.f32x8.splat(0.5))
+        let above = std.simd.i32x8.min(std.simd.i32x8.max(nearest, one), top)
+        let below = above - one
+        let share_above = shares(levels, above)
+        let share_below = shares(levels, below)
+        let r1 = std.simd.i32x8.splat(last[0])
+        let g1 = std.simd.i32x8.splat(last[1])
+        let b1 = std.simd.i32x8.splat(last[2])
+        let a1 = std.simd.i32x8.splat(last[3])
+        let counted = std.simd.i32x8.splat(mask)
+        let dr = between(r0, r1, share_below) - r
+        let dg = between(g0, g1, share_below) - g
+        let db = between(b0, b1, share_below) - b
+        let da = (between(a0, a1, share_below) - a) * counted
+        let error_below = dr * dr + dg * dg + db * db + da * da
+        let er = between(r0, r1, share_above) - r
+        let eg = between(g0, g1, share_above) - g
+        let eb = between(b0, b1, share_above) - b
+        let ea = (between(a0, a1, share_above) - a) * counted
+        let error_above = er * er + eg * eg + eb * eb + ea * ea
+        let lower = error_below < error_above
+        let chosen = std.simd.i32x8.to_array(std.simd.i32x8.select(lower, below, above))
+        for i in 0..8 { selectors[8 * half + i] = chosen[i] }
+        let live = lanes < std.simd.i32x8.splat((cell.count - 8 * half).to_i32())
+        let least = std.simd.i32x8.select(lower, error_below, error_above)
+        error += std.simd.i32x8.reduce_add(std.simd.i32x8.select(live, least, zero)).to_u64()
+    }
+    if error < best.error {
+        best.error = error
+        best.low = low
+        best.high = high
+        best.parity = parity
+        for i in 0..cell.count { best.selectors[i] = selectors[i].to_u8() }
+    }
+}
+
+/// The stored value with its parity bit that is nearest to x, which is 0 to 1.
+@inline(always)
+priv fn quantize_parity(tables: Tables, bits: u64, x: f32, parity: i32) -> i32 {
+    if bits == 7 {
+        let at = ((x * 255.0 - parity.to_f32()) / 2.0 + 0.5).to_i32() * 2 + parity
+        return std.num.clamp(at, parity, 254 + parity)
+    }
+    let steps: i32 = if bits == 6 { 63 } else { 31 }
+    let at = (x * steps.to_f32()).to_i32()
+    let middle = if bits == 6 {
+        tables.mid1[(parity * 64 + at).to_u64()]
+    } else {
+        tables.mid7[(parity * 32 + at).to_u64()]
+    }
+    let rounded = if x > middle { at + 1 } else { at }
+    std.num.clamp(rounded * 2 + parity, parity, steps * 2 + parity)
+}
+
+priv fn halve(colour: [i32; 4]) -> [i32; 4] { [colour[0] >> 1, colour[1] >> 1, colour[2] >> 1, colour[3] >> 1] }
+
+/// Store these endpoints, 0 to 1 per channel, in the mode's format and evaluate them.
+priv fn try_ends(tables: Tables, kind: Kind, cell: Cell, wanted_low: [f32; 4], wanted_high: [f32; 4], mut best: Solution) {
+    let xl = saturate(wanted_low)
+    let xh = saturate(wanted_high)
+    let low: [i32; 4] = [0; 4]
+    let high: [i32; 4] = [0; 4]
+    let parity = best.parity
+    if kind.parity == .Absent {
+        // Mode 5: seven bits and no parity bit.
+        for c in 0..4 {
+            let a = (xl[c] * 127.0).to_i32()
+            let b = (xh[c] * 127.0).to_i32()
+            low[c] = std.num.clamp(if xl[c] > tables.mid5[a.to_u64()] { a + 1 } else { a }, 0, 127)
+            high[c] = std.num.clamp(if xh[c] > tables.mid5[b.to_u64()] { b + 1 } else { b }, 0, 127)
+        }
+        if best.error == std.u64.MAX || low != best.low || high != best.high {
+            evaluate(kind, cell, low, high, parity, mut best)
+        }
+        return
+    }
+    let channels: u64 = if kind.alpha { 4 } else { 3 }
+    let least_low: f32 = 1000000000.0
+    let least_high: f32 = 1000000000.0
+    let least: f32 = 1000000000.0
+    let n = kind.bits + 1
+    for p in 0i32..2 {
+        let a: [i32; 4] = [0; 4]
+        let b: [i32; 4] = [0; 4]
+        for c in 0..4 {
+            a[c] = quantize_parity(tables, kind.bits, xl[c], p)
+            b[c] = quantize_parity(tables, kind.bits, xh[c], p)
+        }
+        if kind.parity == .Each {
+            // Each endpoint takes its own parity bit.
+            let error_low: f32 = 0.0
+            let error_high: f32 = 0.0
+            for c in 0..channels {
+                error_low += square(widen8(a[c], n).to_f32() - xl[c] * 255.0)
+                error_high += square(widen8(b[c], n).to_f32() - xh[c] * 255.0)
+            }
+            if error_low < least_low {
+                least_low = error_low
+                parity[0] = p
+                low = halve(a)
+            }
+            if error_high < least_high {
+                least_high = error_high
+                parity[1] = p
+                high = halve(b)
+            }
+        } else {
+            let error: f32 = 0.0
+            for c in 0..channels {
+                error += square(widen8(a[c], n).to_f32() / 255.0 - xl[c]) + square(widen8(b[c], n).to_f32() / 255.0 - xh[c])
+            }
+            if error < least {
+                least = error
+                parity = [p, p]
+                low = halve(a)
+                high = halve(b)
+            }
+        }
+    }
+    if kind.mode == 1 { widen_degenerate(mut low, mut high, xl, xh) }
+    if best.error == std.u64.MAX || low != best.low || high != best.high || parity != best.parity {
+        evaluate(kind, cell, low, high, parity, mut best)
+    }
+}
+
+/// Endpoints of mode 1 that round to one value although the colours differ lose all freedom.
+/// Move one of them by a step.
+priv fn widen_degenerate(mut low: [i32; 4], mut high: [i32; 4], xl: [f32; 4], xh: [f32; 4]) {
+    for c in 0..3 {
+        if low[c] != high[c] || xl[c] == xh[c] { continue }
+        if low[c] > 31 {
+            low[c] -= 1
+        } else {
+            high[c] += 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Ends {
+    low: [f32; 4]
+    high: [f32; 4]
+}
+
+/// The endpoints, 0 to 1, that fit these indices with the least squared error.
+priv fn least_squares(kind: Kind, cell: Cell, selectors: [u8; 16]) -> Ends {
+    let z00: f32 = 0.0
+    let z10: f32 = 0.0
+    let z11: f32 = 0.0
+    let weighted = std.simd.f32x4.splat(0.0)
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..cell.count {
+        let at = 4 * selectors[i].to_u64()
+        let fit: [f32; 4] = if kind.levels == 16 {
+            [FITS4[at], FITS4[at + 1], FITS4[at + 2], FITS4[at + 3]]
+        } else if kind.levels == 8 {
+            [FITS3[at], FITS3[at + 1], FITS3[at + 2], FITS3[at + 3]]
+        } else {
+            [FITS2[at], FITS2[at + 1], FITS2[at + 2], FITS2[at + 3]]
+        }
+        z00 += fit[0]
+        z10 += fit[1]
+        z11 += fit[2]
+        let colour = std.simd.f32x4.from_array(floats(cell.pixels[i]))
+        weighted = weighted + std.simd.f32x4.splat(fit[3]) * colour
+        sum = sum + colour
+    }
+    let q = std.simd.f32x4.to_array(weighted)
+    let total = std.simd.f32x4.to_array(sum)
+    let det = z00 * z11 - z10 * z10
+    if det != 0.0 { det = 1.0 / det }
+    let i00 = z11 * det
+    let i01 = -z10 * det
+    let i11 = z00 * det
+    let out = Ends { low: [255.0; 4], high: [255.0; 4] }
+    let channels: u64 = if kind.alpha { 4 } else { 3 }
+    for c in 0..channels {
+        let other = total[c] - q[c]
+        out.low[c] = i00 * q[c] + i01 * other
+        out.high[c] = i01 * q[c] + i11 * other
+        if out.low[c] < 0.0 || out.high[c] > 255.0 {
+            // A channel with one value keeps it exactly.
+            let least: i32 = 255
+            let most: i32 = 0
+            for i in 0..cell.count {
+                least = std.num.min(least, cell.pixels[i][c])
+                most = std.num.max(most, cell.pixels[i][c])
+            }
+            if least == most {
+                out.low[c] = least.to_f32()
+                out.high[c] = most.to_f32()
+            }
+        }
+    }
+    Ends { low: times(out.low, 1.0 / 255.0), high: times(out.high, 1.0 / 255.0) }
+}
+
+/// Fit endpoints to these indices and evaluate them. False once best is exact.
+priv fn refine(tables: Tables, kind: Kind, cell: Cell, selectors: [u8; 16], mut best: Solution) -> bool {
+    let ends = least_squares(kind, cell, selectors)
+    try_ends(tables, kind, cell, ends.low, ends.high, mut best)
+    best.error != 0
+}
+
+/// One colour for the whole subset in mode 1, from the table of best endpoint pairs.
+priv fn single_colour1(tables: Tables, cell: Cell, red: i32, green: i32, blue: i32) -> Solution {
+    let parity: u64 = 0
+    let least = std.u64.MAX
+    for p in 0u64..2 {
+        let error = (tables.single1[2 * red.to_u64() + p][0] + tables.single1[2 * green.to_u64() + p][0] +
+            tables.single1[2 * blue.to_u64() + p][0]).to_u64()
+        if error < least {
+            least = error
+            parity = p
+            if least == 0 { break }
+        }
+    }
+    let r = tables.single1[2 * red.to_u64() + parity]
+    let g = tables.single1[2 * green.to_u64() + parity]
+    let b = tables.single1[2 * blue.to_u64() + parity]
+    let out = Solution { error: 0, low: [r[1], g[1], b[1], 0], high: [r[2], g[2], b[2], 0], parity: [parity.to_i32(), 0], selectors: [0; 16] }
+    let colour: [i32; 4] = [0, 0, 0, 255]
+    for c in 0..3 {
+        let low = widen8(out.low[c] << 1 | out.parity[0], 7)
+        let high = widen8(out.high[c] << 1 | out.parity[0], 7)
+        colour[c] = (low * (64 - SHARES3[2]) + high * SHARES3[2] + 32) >> 6
+    }
+    for i in 0..cell.count {
+        out.selectors[i] = 2
+        out.error += distance(colour, cell.pixels[i], 0)
+    }
+    out
+}
+
+/// One colour for the whole subset in mode 7.
+priv fn single_colour7(tables: Tables, cell: Cell, wanted: [i32; 4]) -> Solution {
+    let chosen: u64 = 0
+    let least = std.u64.MAX
+    for p in 0u64..4 {
+        let error: u64 = 0
+        for c in 0..4 { error += tables.single7[4 * wanted[c].to_u64() + p][0].to_u64() }
+        if error < least {
+            least = error
+            chosen = p
+            if least == 0 { break }
+        }
+    }
+    let out = Solution { error: 0, low: [0; 4], high: [0; 4], parity: [(chosen & 1).to_i32(), (chosen >> 1).to_i32()], selectors: [0; 16] }
+    let colour: [i32; 4] = [0; 4]
+    for c in 0..4 {
+        let entry = tables.single7[4 * wanted[c].to_u64() + chosen]
+        out.low[c] = entry[1]
+        out.high[c] = entry[2]
+        // The reference rates this colour without repeating the high bits below, unlike a
+        // decoder. The rating picks the block's mode, so it has to stay.
+        let low = (entry[1] << 1 | out.parity[0]) << 2
+        let high = (entry[2] << 1 | out.parity[1]) << 2
+        colour[c] = (low * (64 - SHARES2[1]) + high * SHARES2[1] + 32) >> 6
+    }
+    for i in 0..cell.count {
+        out.selectors[i] = 1
+        out.error += distance(colour, cell.pixels[i], 1)
+    }
+    out
+}
+
+/// Whether every pixel has the first one's colour in the first channels channels.
+priv fn one_colour(cell: Cell, channels: u64) -> bool {
+    for i in 1..cell.count {
+        for c in 0..channels {
+            if cell.pixels[i][c] != cell.pixels[0][c] { return false }
+        }
+    }
+    true
+}
+
+/// The direction in which the colours spread most.
+priv fn principal_axis(kind: Kind, cell: Cell, mean: [f32; 4]) -> [f32; 4] {
+    if kind.alpha {
+        // Incremental PCA, which is simple for four channels.
+        let axis: [f32; 4] = [0.0; 4]
+        for i in 0..cell.count {
+            let colour = minus(floats(cell.pixels[i]), mean)
+            let along = normalize(if i == 0 { colour } else { axis })
+            for c in 0..4 { axis[c] += dot(times(colour, colour[c]), along) }
+        }
+        return normalize(axis)
+    }
+    // Power iteration on the covariance of red, green and blue.
+    let cov: [f32; 6] = [0.0; 6]
+    for i in 0..cell.count {
+        let r = cell.pixels[i][0].to_f32() - mean[0]
+        let g = cell.pixels[i][1].to_f32() - mean[1]
+        let b = cell.pixels[i][2].to_f32() - mean[2]
+        cov[0] += r * r
+        cov[1] += r * g
+        cov[2] += r * b
+        cov[3] += g * g
+        cov[4] += g * b
+        cov[5] += b * b
+    }
+    let x: f32 = 0.9
+    let y: f32 = 1.0
+    let z: f32 = 0.7
+    for _ in 0..3 {
+        let r = x * cov[0] + y * cov[1] + z * cov[2]
+        let g = x * cov[1] + y * cov[3] + z * cov[4]
+        let b = x * cov[2] + y * cov[4] + z * cov[5]
+        let most = larger(larger(std.f32.abs(r), std.f32.abs(g)), std.f32.abs(b))
+        if most > 0.0000000001 {
+            let inverse = 1.0 / most
+            r *= inverse
+            g *= inverse
+            b *= inverse
+        }
+        x = r
+        y = g
+        z = b
+    }
+    let length = x * x + y * y + z * z
+    if length < 0.0000000001 { return [0.0; 4] }
+    let inverse = 1.0 / std.f32.sqrt(length)
+    [x * inverse, y * inverse, z * inverse, 0.0]
+}
+
+priv fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Search the endpoints of one subset. uber 0, 1 or 4 is how long to keep trying.
+priv fn fit_cell(tables: Tables, kind: Kind, cell: Cell, uber: u64) -> Solution {
+    let start = cell.pixels[0]
+    if kind.mode == 1 && one_colour(cell, 3) { return single_colour1(tables, cell, start[0], start[1], start[2]) }
+    if kind.mode == 7 && one_colour(cell, 4) { return single_colour7(tables, cell, start) }
+    let best = Solution { error: std.u64.MAX, low: [0; 4], high: [0; 4], parity: [0; 2], selectors: [0; 16] }
+
+    // The mean colour and the principal axis through it.
+    let sum: [f32; 4] = [0.0; 4]
+    for i in 0..cell.count { sum = plus(sum, floats(cell.pixels[i])) }
+    let count = cell.count.to_f32()
+    let mean_scaled = times(sum, 1.0 / count)
+    let mean = saturate(times(sum, 1.0 / (count * 255.0)))
+    let axis = principal_axis(kind, cell, mean_scaled)
+    if dot(axis, axis) < 0.5 { axis = normalize([1.0, 1.0, 1.0, if kind.alpha { 1.0 } else { 0.0 }]) }
+
+    // The first endpoints are the farthest pixels along the axis.
+    let near: f32 = 1000000000.0
+    let far: f32 = -1000000000.0
+    for i in 0..cell.count {
+        let along = dot(minus(floats(cell.pixels[i]), mean_scaled), axis)
+        if !(near < along) { near = along }
+        if !(far > along) { far = along }
+    }
+    near *= 1.0 / 255.0
+    far *= 1.0 / 255.0
+    let low = saturate(plus(mean, times(axis, near)))
+    let high = saturate(plus(mean, times(axis, far)))
+    let white: [f32; 4] = [1.0; 4]
+    if dot(low, white) > dot(high, white) {
+        let swapped = low
+        low = high
+        high = swapped
+    }
+    try_ends(tables, kind, cell, low, high, mut best)
+    if best.error == 0 { return best }
+    // Refit the endpoints to the indices they chose.
+    let chosen = best.selectors
+    if !refine(tables, kind, cell, chosen, mut best) { return best }
+
+    let top = (kind.levels - 1).to_u8()
+    if uber > 0 {
+        // Try the lowest indices one higher, the highest one lower, and both.
+        let saved = best.selectors
+        let least: u8 = 16
+        let most: u8 = 0
+        for i in 0..cell.count {
+            least = std.num.min(least, saved[i])
+            most = std.num.max(most, saved[i])
+        }
+        for variant in 0..3 {
+            let trial = saved
+            for i in 0..cell.count {
+                let s = saved[i]
+                if variant != 1 && s == least && s < top {
+                    trial[i] = s + 1
+                } else if variant != 0 && s == most && s > 0 {
+                    trial[i] = s - 1
+                }
+            }
+            if !refine(tables, kind, cell, trial, mut best) { return best }
+        }
+        if uber >= 2 && best.error > (cell.count * 56) >> 4 {
+            // Stretch or shrink the indices about one end or the other.
+            let reach: i64 = if uber >= 4 { uber.to_i64() - 2 } else { 1 }
+            let last = top.to_i64()
+            for ly in -reach..=1 {
+                for hy in last - 1..=last + reach {
+                    if ly == 0 && hy == last { continue }
+                    let trial = saved
+                    let height = last.to_f32()
+                    for i in 0..cell.count {
+                        let at = std.f32.floor(height * (saved[i].to_f32() - ly.to_f32()) / (hy.to_f32() - ly.to_f32()) + 0.5)
+                        trial[i] = (if at < 0.0 { 0.0 } else if at > height { height } else { at }).to_u8()
+                    }
+                    if !refine(tables, kind, cell, trial, mut best) { return best }
+                }
+            }
+        }
+    }
+
+    // A single colour at the mean can beat the fitted pair.
+    if kind.mode == 1 || kind.mode == 7 {
+        let rounded: [i32; 4] = [0; 4]
+        for c in 0..4 { rounded[c] = (0.5 + mean[c] * 255.0).to_i32() }
+        let flat = if kind.mode == 1 {
+            single_colour1(tables, cell, rounded[0], rounded[1], rounded[2])
+        } else {
+            single_colour7(tables, cell, rounded)
+        }
+        if flat.error < best.error { best = flat }
+    }
+    best
+}
