@@ -392,6 +392,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             provide { Events, Desk } { reload_window(false) }
             return
         }
+        if args.len() == 1 && args[0] == "--unseen-window" {
+            provide { Desk } { unseen_window() }
+            return
+        }
+        if args.len() == 2 && args[0] == "--pace" {
+            window_pace(args[1] == "keep")?
+            return
+        }
         if args.len() == 1 && args[0] == "--input" {
             provide { Events } {
                 input_events()

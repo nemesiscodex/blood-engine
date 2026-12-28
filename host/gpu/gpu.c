@@ -110,6 +110,7 @@ static struct Session {
     float params[MAX_UNIFORM_VEC4S * 4];
     // What the last frame needs to be finished again, into color, when it went straight to the window.
     bool only_in_window;
+    bool keep_pace; // Never wait for the desktop to show a frame.
     float shown_params[MAX_UNIFORM_VEC4S * 4];
     Uint32 shown_overlay;
 } gpu;
@@ -1522,9 +1523,33 @@ static bool readback(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *image, SDL_GPUTr
     return true;
 }
 
-// Acquire this frame's window texture. NULL without a window or while it is minimized.
+// The desktop says that nobody can see the window. Not every desktop says so.
+static bool out_of_sight(void) {
+    const SDL_WindowFlags unseen = SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED;
+    return gpu.window && (SDL_GetWindowFlags(gpu.window) & unseen) != 0;
+}
+
+bool gpu_in_sight(void) { return !out_of_sight(); }
+
+// With vsync a desktop holds a frame until it can show it, which for a covered window is never. Vulkan on Wayland
+// then waits inside the submission, so acquiring without waiting does not help. A mailbox takes every frame at once.
+bool gpu_keep_pace(bool enabled) {
+    if (!gpu.window) return SDL_SetError("keep_pace requires a window");
+    if (gpu.keep_pace == enabled) return true;
+    SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
+    if (enabled && SDL_WindowSupportsGPUPresentMode(gpu.device, gpu.window, SDL_GPU_PRESENTMODE_MAILBOX))
+        mode = SDL_GPU_PRESENTMODE_MAILBOX;
+    if (!SDL_SetGPUSwapchainParameters(gpu.device, gpu.window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
+        return error("present mode");
+    gpu.keep_pace = enabled;
+    return true;
+}
+
+// Acquire this frame's window texture. NULL without a window, while it is minimized, or with
+// keep_pace while it is out of sight.
 static bool acquire_swapchain(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture **swap, Uint32 *w, Uint32 *h) {
     *swap = NULL;
+    if (gpu.keep_pace && out_of_sight()) return true;
     if (!gpu.window || SDL_WaitAndAcquireGPUSwapchainTexture(cmd, gpu.window, swap, w, h)) return true;
     error("swapchain");
     SDL_CancelGPUCommandBuffer(cmd);
@@ -1939,6 +1964,16 @@ static void frame_submitted(bool only_in_window) {
     gpu.drawn = true;
 }
 
+// Take over what waits, so that it cannot pile up while nobody looks, and draw nothing.
+static bool skip_frame(SDL_GPUCommandBuffer *cmd) {
+    copy_waiting(cmd);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) return error("submit");
+    instances_submitted(&gpu.instances);
+    uploads_clear(&gpu.patches);
+    gpu.overlay.waiting = false;
+    return true;
+}
+
 // Draw one frame. With a fence, neither show nor capture it.
 static bool draw_frame(bool depth, Uint8 *rgb, size_t len, SDL_GPUFence **fence) {
     Target t = gpu.target;
@@ -1957,6 +1992,7 @@ static bool draw_frame(bool depth, Uint8 *rgb, size_t len, SDL_GPUFence **fence)
     if (!fence && !acquire_swapchain(cmd, &swap, &w, &h)) return false;
     // A minimized window can still render a fresh frame for capture.
     if (gpu.window && !swap && !capture && !fence) {
+        if (gpu.keep_pace) return skip_frame(cmd);
         SDL_Delay(16);
         return SDL_SubmitGPUCommandBuffer(cmd);
     }

@@ -1,0 +1,58 @@
+namespace probe
+
+const SHOT: u64 = 4 * 3 * 3
+
+/// How long 30 frames take, in milliseconds.
+priv fn thirty_frames() -> u64 needs { gpu.Gpu, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let none = Vec.filled<u8>(0, 0)
+    for _ in 0..30 { assert gpu.Gpu.frame(true, mut none.items.slice_mut(0, 0)) }
+    (std.sys.Clock.now() - from) / 1_000_000
+}
+
+// A window out of sight must not hold up its program, lose an upload or stop a capture.
+// Headless on Linux: SDL_VIDEO_DRIVER=offscreen ./host/target/probe --unseen-window
+priv fn unseen_window() needs { gpu.Gpu, Desk, std.sys.Clock } {
+    assert gpu.Gpu.in_sight() && !gpu.Gpu.keep_pace(true)
+    assert gpu.Gpu.open(red_triangle(), gpu.Target { width: 4, height: 3, r: 0.0, g: 0.0, b: 0.0 }, true)
+    defer gpu.Gpu.close()
+    solid(shot(SHOT), 255, 0, 0)
+    assert gpu.Gpu.in_sight()
+
+    // Without the option a frame out of sight still waits, as it always did.
+    assert Desk.show(false) && gpu.Gpu.poll_input() == 0 && !gpu.Gpu.in_sight()
+    assert thirty_frames() >= 30 * 16
+
+    assert gpu.Gpu.keep_pace(true) && gpu.Gpu.keep_pace(true)
+    assert thirty_frames() < 30 * 8
+    let green = [vertex(-1.0, -1.0, 0.0, 1.0), vertex(3.0, -1.0, 0.0, 1.0), vertex(-1.0, 3.0, 0.0, 1.0)]
+    assert gpu.Gpu.update(green)
+    assert thirty_frames() < 30 * 8
+    solid(shot(SHOT), 0, 255, 0)
+
+    assert Desk.show(true) && gpu.Gpu.poll_input() == 0 && gpu.Gpu.in_sight()
+    let _ = thirty_frames()
+    solid(shot(SHOT), 0, 255, 0)
+    assert gpu.Gpu.keep_pace(false)
+}
+
+/// Draw 60 frames a second for six seconds and print how many each second had. `../pace-check` hides the window.
+priv fn window_pace(keep: bool) needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    assert gpu.Gpu.open(red_triangle(), gpu.Target { width: 320, height: 180, r: 0.0, g: 0.0, b: 0.0 }, true)
+    defer gpu.Gpu.close()
+    if keep { assert gpu.Gpu.keep_pace(true) }
+    let none = Vec.filled<u8>(0, 0)
+    let start = std.sys.Clock.now()
+    for second in 1u64..=6 {
+        let frames: u64 = 0
+        while std.sys.Clock.now() < start + second * 1_000_000_000 {
+            let _ = gpu.Gpu.poll_input()
+            assert gpu.Gpu.frame(true, mut none.items.slice_mut(0, 0))
+            frames += 1
+            let due = start + (second - 1) * 1_000_000_000 + frames * 16_666_667
+            let now = std.sys.Clock.now()
+            if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        }
+        std.sys.Stdio.write_out("$frames\n")?
+    }
+}

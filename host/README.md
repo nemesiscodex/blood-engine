@@ -253,6 +253,36 @@ to exercise mode changes and closing a window with relative mode enabled.
 Run `./host/target/probe --input` there to check digit, Tab, wheel, text and
 code events from SDL's queue, and every control of a virtual gamepad. On Linux, `./host/check` runs it without a desktop.
 
+## Keep going while nobody can see the window
+
+`frame` waits until the desktop has shown an earlier frame. A window that is covered,
+minimized or on another workspace can wait until somebody looks at it again, and the
+program stands still with it. A program that keeps time, plays sound or answers a network
+calls `keep_pace` once after opening the window:
+
+```blood
+if !gpu.Gpu.keep_pace(true) { std.sys.Stdio.eprintln(gpu.error_text()) }
+loop {
+    if gpu.Gpu.poll_input() == 1 { break }
+    step_once() // Everything but the picture.
+    if gpu.Gpu.in_sight() { draw_and_call_frame() }
+    sleep_until_the_next_step()
+}
+```
+
+- It asks for the mailbox present mode, where a newer frame replaces one that was not
+  shown. Frames stay whole, but nothing holds the program back any more, so it needs a
+  clock of its own.
+- `in_sight()` is false when the desktop says that nobody can see the window. `frame` then
+  takes over the uploads and returns without drawing. Sway does not say so. There the
+  frames are drawn unseen, and the program keeps its pace all the same.
+- Metal has no mailbox. Frames keep the display's pace there, and `in_sight()` alone
+  prevents the wait. One frame can still wait up to a second when the window disappears
+  between a poll and a frame. This was not measured on a Mac.
+
+A window without the option behaves as before. `./host/pace-check` moves both kinds to
+another workspace of a private sway on Linux and prints the frames of each second.
+
 ## Smooth edges
 
 Set `samples: 4` in `gpu.Target` for four coverage samples per pixel, or 2 for

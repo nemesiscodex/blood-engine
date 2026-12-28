@@ -10,7 +10,7 @@ Package {
             "gpu_upload", "gpu_upload_shared", "gpu_patch", "gpu_spans", "gpu_casters", "gpu_keep_faces", "gpu_params", "gpu_shade",
             "gpu_meshes", "gpu_instances", "gpu_patch_instances", "gpu_joints", "gpu_visible", "gpu_visible_casters", "gpu_error",
             "gpu_atlas", "gpu_overlay_sheets", "gpu_overlay_sheet", "gpu_overlay", "gpu_frame", "gpu_frame_hidden", "gpu_finish", "gpu_time_frames", "gpu_poll", "gpu_poll_input", "gpu_keys", "gpu_pressed",
-            "gpu_relative", "gpu_mouse_dx", "gpu_mouse_dy", "gpu_pressed_codes", "gpu_code_held", "gpu_pointer_x", "gpu_pointer_y",
+            "gpu_relative", "gpu_keep_pace", "gpu_in_sight", "gpu_mouse_dx", "gpu_mouse_dy", "gpu_pressed_codes", "gpu_code_held", "gpu_pointer_x", "gpu_pointer_y",
             "gpu_typing", "gpu_typed", "gpu_paste", "gpu_copy", "gpu_pads", "gpu_pad_axes", "gpu_pad_held", "gpu_pad_pressed",
             "gpu_title", "gpu_window", "gpu_window_size", "gpu_display_size", "gpu_unload", "gpu_loading_paint", "gpu_loading_frame",
             "gpu_close"

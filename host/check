@@ -30,6 +30,9 @@ target/probe
 if [ "$(uname -s)" = Linux ]; then
     SDL_VIDEO_DRIVER=offscreen target/probe --input
     SDL_VIDEO_DRIVER=offscreen target/probe --reload-window
+    SDL_VIDEO_DRIVER=offscreen target/probe --unseen-window
+    # A window on another workspace of a real compositor, which stays off the desktop too.
+    if command -v sway >/dev/null; then ./pace-check; fi
 fi
 # Repeat both optional passes with the default, an odd and the largest uniform block.
 for vec4s in 8 9 16; do

@@ -32,6 +32,12 @@ bool probe_fullscreen(bool enabled) {
     return window && SDL_SetWindowFullscreen(window, enabled) && SDL_SyncWindow(window);
 }
 
+// Take the window out of sight or bring it back.
+bool probe_show(bool shown) {
+    SDL_Window *window = only_window();
+    return window && (shown ? SDL_ShowWindow(window) : SDL_HideWindow(window)) && SDL_SyncWindow(window);
+}
+
 bool probe_push_close(void) {
     SDL_Window *window = only_window();
     if (!window) return false;

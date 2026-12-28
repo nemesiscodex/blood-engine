@@ -577,6 +577,20 @@ pub extern service Gpu {
     /// Return false without a window or if SDL rejects the change.
     /// Mode changes clear both deltas. Repeating the current mode preserves them.
     fn relative(enabled: bool) -> bool = "gpu_relative"
+    /// Let frame return at once when nobody can see the window, for a program that has a clock of
+    /// its own and must not stop. Initially off: a window waits for the desktop to show each frame,
+    /// and one that is covered, minimized or on another workspace can wait until it is seen again.
+    /// On: a newer frame replaces one that was not shown yet, so nothing limits how many are drawn.
+    /// While in_sight is false, frame takes over the uploads and draws nothing. A capture still
+    /// draws. Where the device has no such mode, such as Metal, frames keep the display's pace and
+    /// only in_sight prevents the wait, so one frame may wait up to a second.
+    /// It lasts until the window closes, through every scene. Return false without a window or on
+    /// device error, and change nothing.
+    fn keep_pace(enabled: bool) -> bool = "gpu_keep_pace"
+    /// False when the desktop said, up to the last poll, that nobody can see the window: hidden,
+    /// minimized or entirely covered. Skip the work of a frame then. Some desktops never say so.
+    /// True without a window.
+    fn in_sight() -> bool = "gpu_in_sight"
     /// Sum of SDL relative motion units to the right in the last poll.
     /// Zero outside relative mode, without focus or on a poll that changes focus.
     fn mouse_dx() -> f32 = "gpu_mouse_dx"

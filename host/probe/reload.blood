@@ -6,6 +6,7 @@ priv extern service Desk {
     fn window(mut state: [i32]) -> bool = "probe_window"
     fn fullscreen(enabled: bool) -> bool = "probe_fullscreen"
     fn close_request() -> bool = "probe_push_close"
+    fn show(shown: bool) -> bool = "probe_show"
 }
 
 priv fn red_triangle() -> [gpu.Vertex; 3] {

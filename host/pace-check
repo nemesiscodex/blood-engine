@@ -1,0 +1,39 @@
+#!/bin/sh
+# Move a window to another workspace and count its frames. A plain window may stop there. One with
+# keep_pace must not. Runs its own sway without a screen, so no window reaches the desktop.
+# Linux only. ./check builds the probe first.
+set -eu
+cd "$(dirname "$0")"
+dir=$(mktemp -d)
+chmod 700 "$dir"
+printf 'output HEADLESS-1 resolution 640x360\ndefault_border none\n' >"$dir/config"
+unset DISPLAY WAYLAND_DISPLAY
+export XDG_RUNTIME_DIR="$dir" SWAYSOCK="$dir/ipc" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
+sway -c "$dir/config" >"$dir/log" 2>&1 &
+sway=$!
+finish() {
+    kill "$sway" 2>/dev/null || true
+    wait "$sway" 2>/dev/null || true
+    rm -rf "$dir"
+}
+trap finish EXIT
+tries=0
+until swaymsg -t get_version >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 100 ]; then cat "$dir/log" >&2; exit 1; fi
+    sleep 0.1
+done
+export WAYLAND_DISPLAY=wayland-1 SDL_VIDEO_DRIVER=wayland
+for mode in plain keep; do
+    swaymsg workspace 1 >/dev/null
+    target/probe --pace "$mode" >"$dir/$mode" &
+    probe=$!
+    # Seconds one and two in sight, about three to five on the other workspace.
+    sleep 2
+    swaymsg workspace 2 >/dev/null
+    sleep 2.5
+    swaymsg workspace 1 >/dev/null
+    wait "$probe"
+    echo "$mode: $(tr '\n' ' ' <"$dir/$mode")frames in each second"
+done
+awk '$1 < 50 { print "keep_pace drew only " $1 " frames in second " NR; bad = 1 } END { exit bad || NR != 6 }' "$dir/keep"
