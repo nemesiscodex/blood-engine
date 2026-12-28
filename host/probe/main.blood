@@ -393,7 +393,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             return
         }
         if args.len() == 1 && args[0] == "--input" {
-            provide { Events } { input_events() }
+            provide { Events } {
+                input_events()
+                code_events()
+                pad_events()
+            }
             return
         }
         if args.len() == 2 && args[0] == "--shadow" {

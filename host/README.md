@@ -230,10 +230,28 @@ Changing modes, losing or regaining focus, and closing the window clear both
 axes. A poll containing a focus change discards all motion. Repeating the
 current mode preserves the sums.
 
+**Any key.** The masks name a fixed set of keys. A game that lets players choose
+their own reads `gpu.Gpu.pressed_codes(mut codes)` for everything that went down in
+the last poll and `gpu.Gpu.code_held(code)` for what is held. Codes are USB usage
+numbers for keys, and `gpu.CODE_MOUSE + 1` and up for mouse buttons.
+
+**Menus.** `gpu.Gpu.pointer_x()` and `pointer_y()` give the pointer in target pixels.
+After `gpu.Gpu.typing(true)`, `gpu.Gpu.typed(mut text)` returns the UTF-8 text of the
+last poll in the player's layout, with a byte 8 for each Backspace. `copy` and
+`paste` reach the clipboard. `title` names the window, `window(size, fullscreen)`
+sizes it or covers the display, and `window_size` and `display_size` return
+`width * 65536 + height`.
+
+**Gamepads.** Call `gpu.Gpu.pads(true)` once a window is open. Then
+`gpu.Gpu.pad_held()` and `pad_pressed()` work like `keys` and `pressed` with the
+`gpu.PAD_*` masks, and `gpu.Gpu.pad_axes(mut axes)` fills six axes. The triggers
+also press like buttons. Sticks have no dead zone. That is for the game to choose.
+Pads can be plugged in and pulled out at any time.
+
 Run `./host/target/probe --window` from the repository root after `./host/check`
 to exercise mode changes and closing a window with relative mode enabled.
-Run `./host/target/probe --input` there to check digit, Tab and wheel events
-from SDL's queue. On Linux, `./host/check` runs it without a desktop.
+Run `./host/target/probe --input` there to check digit, Tab, wheel, text and
+code events from SDL's queue, and every control of a virtual gamepad. On Linux, `./host/check` runs it without a desktop.
 
 ## Smooth edges
 

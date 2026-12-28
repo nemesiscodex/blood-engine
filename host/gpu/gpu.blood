@@ -288,6 +288,31 @@ pub const MOUSE_SECONDARY: u32 = 262144
 pub const MOUSE_WHEEL_UP: u32 = 134217728
 pub const MOUSE_WHEEL_DOWN: u32 = 268435456
 
+/// Gpu.pressed_codes and Gpu.code_held name a mouse button as CODE_MOUSE + 1 for left, 2 for the
+/// wheel, 3 for right, then the side buttons. Smaller codes are keys by their USB usage number:
+/// 4 to 29 are A to Z and 30 to 39 are 1 to 0 on a US keyboard.
+pub const CODE_MOUSE: u32 = 512
+
+/// Gamepad masks for Gpu.pad_held and Gpu.pad_pressed. The four face buttons go by their place, so
+/// PAD_SOUTH is A on one make and the cross on another.
+pub const PAD_SOUTH: u32 = 1
+pub const PAD_EAST: u32 = 2
+pub const PAD_WEST: u32 = 4
+pub const PAD_NORTH: u32 = 8
+pub const PAD_BACK: u32 = 16
+pub const PAD_START: u32 = 64
+pub const PAD_LEFT_STICK: u32 = 128
+pub const PAD_RIGHT_STICK: u32 = 256
+pub const PAD_LEFT_SHOULDER: u32 = 512
+pub const PAD_RIGHT_SHOULDER: u32 = 1024
+pub const PAD_UP: u32 = 2048
+pub const PAD_DOWN: u32 = 4096
+pub const PAD_LEFT: u32 = 8192
+pub const PAD_RIGHT: u32 = 16384
+/// A trigger presses from an eighth of its travel.
+pub const PAD_LEFT_TRIGGER: u32 = 1073741824
+pub const PAD_RIGHT_TRIGGER: u32 = 2147483648
+
 /// One main-thread session. No call retains borrowed slices.
 ///
 /// A session holds a device, an optional window and one scene: the target, shaders, textures,
@@ -557,6 +582,49 @@ pub extern service Gpu {
     fn mouse_dx() -> f32 = "gpu_mouse_dx"
     /// Sum of SDL relative motion units down in the last poll. Same resets as mouse_dx.
     fn mouse_dy() -> f32 = "gpu_mouse_dy"
+    /// Every key and mouse button that went down in the last poll, by code and in order, so that a
+    /// player can choose keys the masks do not name. Fills codes from the start and returns how many.
+    /// At most 32 a poll. Repeats are left out.
+    fn pressed_codes(mut codes: [u32]) -> u32 = "gpu_pressed_codes"
+    /// Whether that key or mouse button was held after the last poll. False without focus.
+    fn code_held(code: u32) -> bool = "gpu_code_held"
+    /// Where the pointer was after the last poll, in target pixels from the left, whatever size the
+    /// window has. It means nothing in relative mode.
+    fn pointer_x() -> f32 = "gpu_pointer_x"
+    /// The same from the top.
+    fn pointer_y() -> f32 = "gpu_pointer_y"
+    /// Turn text input on or off for this window. Off at first. Return false without a window.
+    fn typing(enabled: bool) -> bool = "gpu_typing"
+    /// The UTF-8 text entered in the last poll, by the player's layout and input method. Each
+    /// Backspace, repeats included, is a byte 8. Returns its length, or 0 when text is too short
+    /// for it. 256 bytes are always enough.
+    fn typed(mut text: [u8]) -> u64 = "gpu_typed"
+    /// Copy the clipboard's text here. Returns its length, or 0 when it is empty or longer than text.
+    fn paste(mut text: [u8]) -> u64 = "gpu_paste"
+    /// Put text on the clipboard. Reject text with a zero byte.
+    fn copy(text: [u8]) -> bool = "gpu_copy"
+    /// Start or stop reading gamepads. Off at first. Pads can come and go while it is on, and
+    /// polls keep them current. Return false when the system has no gamepad support.
+    fn pads(enabled: bool) -> bool = "gpu_pads"
+    /// Six axes after the last poll: left stick right and down, right stick right and down, left and
+    /// right trigger. Sticks go from -1 to 1 without a dead zone, triggers from 0 to 1. Of several pads
+    /// each axis follows the one pushed furthest. Return false, with zeros, when no pad is attached.
+    /// Pass exactly six.
+    fn pad_axes(mut axes: [f32]) -> bool = "gpu_pad_axes"
+    /// Buttons of any pad held after the last poll.
+    fn pad_held() -> u32 = "gpu_pad_held"
+    /// Buttons that went down in the last poll, including taps released before it returned.
+    fn pad_pressed() -> u32 = "gpu_pad_pressed"
+    /// Name the window, in at most 255 bytes of UTF-8.
+    fn title(name: [u8]) -> bool = "gpu_title"
+    /// Cover the display, or leave it for a window of size pixels. The desktop has the last word on
+    /// both, so read window_size afterwards. The target keeps its size and frames are stretched over
+    /// the window. For a sharp picture load the next scene with a target of that size.
+    fn window(size: ImageSize, fullscreen: bool) -> bool = "gpu_window"
+    /// The window's size now, width * 65536 + height in pixels. 0 without a window.
+    fn window_size() -> u32 = "gpu_window_size"
+    /// The size of the display the window is on, packed like window_size.
+    fn display_size() -> u32 = "gpu_display_size"
     /// Free the scene's GPU memory and keep the device and window. Waits for the GPU, so the
     /// memory is free before the next load allocates. With a window it also presents the
     /// loading picture. While minimized, Vulkan may hold the freed blocks until the next

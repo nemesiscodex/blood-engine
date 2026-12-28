@@ -1,6 +1,7 @@
 #include "facts.h"
 #include "instances.h"
 #include "code.h"
+#include "controls.h"
 #include "corners.h"
 #include "half.h"
 #include "passes.h"
@@ -232,6 +233,7 @@ void gpu_close(void) {
     release_scene();
     release_overlay(&gpu.overlay);
     release_picture();
+    controls_close();
     SDL_DestroyGPUDevice(gpu.device);
     SDL_zero(gpu);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -1402,9 +1404,11 @@ static Uint8 poll_events(bool escape_closes) {
     gpu.pressed = 0;
     SDL_Event e;
     bool close = false, toggle = false;
+    controls_begin();
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_QUIT) close = true;
-        if (SDL_GetWindowFromEvent(&e) != gpu.window) continue;
+        if (controls_pad_event(&e) || SDL_GetWindowFromEvent(&e) != gpu.window) continue;
+        controls_event(&e);
         if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) close = true;
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
             // Discard the whole poll across a focus boundary, including any cursor warp.
@@ -1433,6 +1437,7 @@ static Uint8 poll_events(bool escape_closes) {
         if (escape_closes && e.key.key == SDLK_ESCAPE) close = true;
         if (e.key.key == SDLK_SPACE) toggle = !toggle;
     }
+    controls_end(gpu.window, gpu.target.width ? gpu.target.width : 1, gpu.target.height ? gpu.target.height : 1);
     gpu.keys = gpu_held_keys(SDL_GetKeyboardState(NULL));
     if (SDL_GetKeyboardFocus() != gpu.window) {
         gpu.dx = gpu.dy = 0;
@@ -1442,6 +1447,51 @@ static Uint8 poll_events(bool escape_closes) {
         if (buttons & SDL_BUTTON_RMASK) gpu.keys |= MOUSE_SECONDARY;
     }
     return close ? 1 : toggle ? 2 : 0;
+}
+
+// The window itself. Each call asks the desktop, which may refuse, and waits for its answer.
+bool gpu_title(const Uint8 *utf8, size_t len) {
+    char name[256];
+    if (!gpu.window || len >= sizeof(name)) return SDL_SetError("a title needs a window and at most 255 bytes");
+    if (len) SDL_memcpy(name, utf8, len);
+    name[len] = 0;
+    return SDL_SetWindowTitle(gpu.window, name);
+}
+
+bool gpu_typing(bool enabled) {
+    if (!gpu.window) return SDL_SetError("typing requires a window");
+    return enabled ? SDL_StartTextInput(gpu.window) : SDL_StopTextInput(gpu.window);
+}
+
+bool gpu_window(const ImageSize *size, bool fullscreen) {
+    if (!gpu.window) return SDL_SetError("there is no window");
+    if (!size || !size->width || !size->height || size->width > 16384 || size->height > 16384)
+        return SDL_SetError("invalid window size");
+    if (!SDL_SetWindowFullscreen(gpu.window, fullscreen)) return false;
+    SDL_SyncWindow(gpu.window);
+    if (!fullscreen) {
+        // The size is in frame pixels. A desktop with scaling counts windows in larger units.
+        float density = SDL_max(SDL_GetWindowPixelDensity(gpu.window), 0.1f);
+        if (!SDL_SetWindowSize(gpu.window, (int)(size->width / density + 0.5f), (int)(size->height / density + 0.5f))) return false;
+        SDL_SyncWindow(gpu.window);
+    }
+    return true;
+}
+
+static Uint32 pack_size(int w, int h) {
+    return w > 0 && h > 0 && w < 65536 && h < 65536 ? (Uint32)w << 16 | (Uint32)h : 0;
+}
+
+Uint32 gpu_window_size(void) {
+    int w = 0, h = 0;
+    return gpu.window && SDL_GetWindowSizeInPixels(gpu.window, &w, &h) ? pack_size(w, h) : 0;
+}
+
+Uint32 gpu_display_size(void) {
+    const SDL_DisplayMode *mode = gpu.window ? SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(gpu.window)) : NULL;
+    if (!mode) return 0;
+    float density = mode->pixel_density > 0 ? mode->pixel_density : 1;
+    return pack_size((int)(mode->w * density + 0.5f), (int)(mode->h * density + 0.5f));
 }
 
 Uint8 gpu_poll(void) { return poll_events(true); }

@@ -7,6 +7,15 @@ priv extern service Events {
     /// The Gpu.keys mask for a keyboard with only Tab down, or nothing down.
     fn held_tab(down: bool) -> u32 = "probe_held_tab"
     fn wheel(x: f32, y: f32, flipped: bool) -> bool = "probe_push_wheel"
+    fn key(code: u32, repeat: bool) -> bool = "probe_push_key"
+    fn button(button: u32) -> bool = "probe_push_button"
+    /// 0 is one ASCII letter, 1 one letter of two bytes and 2 is 64 bytes long.
+    fn text(which: u32) -> bool = "probe_push_text"
+    fn attach_pad() -> bool = "probe_attach_pad"
+    fn pad_button(button: u32, down: bool) -> bool = "probe_pad_button"
+    fn pad_axis(axis: u32, value: f32) -> bool = "probe_pad_axis"
+    fn pad_settle() = "probe_pad_settle"
+    fn detach_pad() -> bool = "probe_detach_pad"
 }
 
 // Drain the queue once and expect exactly these presses. Nothing here is ever held.
@@ -111,4 +120,133 @@ priv fn input_events() needs { gpu.Gpu, Events } {
     let _ = gpu.Gpu.poll_input()
     wheel(0.5, false)
     once(0)
+}
+
+priv fn codes_down() -> Vec<u32> needs { gpu.Gpu } {
+    let codes = Vec.filled<u32>(32, 0)
+    let count = gpu.Gpu.pressed_codes(mut codes.items.slice_mut(0, 32))
+    codes.slice(0, count.to_u64())
+}
+
+priv fn typed_text() -> Vec<u8> needs { gpu.Gpu } {
+    let text = Vec.filled<u8>(256, 0)
+    let len = gpu.Gpu.typed(mut text.items.slice_mut(0, 256))
+    text.slice(0, len)
+}
+
+// Any key and mouse button by its code, typed text, and the window's own calls.
+priv fn code_events() needs { gpu.Gpu, Events } {
+    let target = gpu.Target { width: 64, height: 32, r: 0.0, g: 0.0, b: 0.0 }
+    assert !gpu.Gpu.typing(true) && !gpu.Gpu.window(gpu.ImageSize { width: 64, height: 32 }, false)
+    assert !gpu.Gpu.title("closed") && gpu.Gpu.window_size() == 0 && gpu.Gpu.display_size() == 0
+    assert gpu.Gpu.reserve(3, target, true)
+    defer gpu.Gpu.close()
+    let _ = gpu.Gpu.poll_input()
+    assert codes_down().is_empty() && typed_text().is_empty()
+
+    // K is usage 14 and has no mask. The order is that of the presses.
+    assert Events.key(14, false) && Events.button(2) && Events.key(4, false) && Events.key(4, true)
+    assert gpu.Gpu.poll_input() == 0
+    assert gpu.Gpu.pressed() == gpu.KEY_A
+    let codes = codes_down()
+    assert codes.len() == 3 && codes[0] == 14 && codes[1] == gpu.CODE_MOUSE + 2 && codes[2] == 4
+    // A short list keeps the first ones, and reading changes nothing.
+    let one = Vec.filled<u32>(1, 0)
+    assert gpu.Gpu.pressed_codes(mut one.items.slice_mut(0, 1)) == 1 && one[0] == 14
+    assert codes_down().len() == 3
+    assert !gpu.Gpu.code_held(14) && !gpu.Gpu.code_held(gpu.CODE_MOUSE) && !gpu.Gpu.code_held(std.u32.MAX)
+    assert gpu.Gpu.poll_input() == 0 && codes_down().is_empty()
+    for _ in 0..40 { assert Events.key(14, false) }
+    assert gpu.Gpu.poll_input() == 0 && codes_down().len() == 32
+
+    // Text and Backspace arrive as bytes in order. Too much of it drops whole events.
+    assert Events.text(1) && Events.key(42, false) && Events.key(42, true) && Events.text(0)
+    assert gpu.Gpu.poll_input() == 0
+    let expected: [u8; 5] = [195, 169, 8, 8, 97]
+    assert std.bytes.eq(typed_text(), expected)
+    let short = Vec.filled<u8>(4, 0)
+    assert gpu.Gpu.typed(mut short.items.slice_mut(0, 4)) == 0
+    for _ in 0..5 { assert Events.text(2) }
+    assert gpu.Gpu.poll_input() == 0 && typed_text().len() == 256
+    assert gpu.Gpu.poll_input() == 0 && typed_text().is_empty()
+
+    assert gpu.Gpu.title("Probe") && !gpu.Gpu.title(Vec.filled<u8>(256, 97))
+    assert gpu.Gpu.window_size() == 64 * 65536 + 32
+    assert !gpu.Gpu.window(gpu.ImageSize { width: 0, height: 32 }, false)
+    assert gpu.Gpu.window(gpu.ImageSize { width: 128, height: 96 }, false)
+    assert gpu.Gpu.window_size() == 128 * 65536 + 96
+    assert gpu.Gpu.display_size() != 0
+}
+
+priv fn axes(attached: bool) -> Vec<f32> needs { gpu.Gpu } {
+    let values = Vec.filled<f32>(6, 7.0)
+    assert gpu.Gpu.pad_axes(mut values.items.slice_mut(0, 6)) == attached
+    values
+}
+
+priv fn pad_poll(held: u32, pressed: u32) needs { gpu.Gpu, Events } {
+    Events.pad_settle()
+    assert gpu.Gpu.poll_input() == 0
+    assert gpu.Gpu.pad_held() == held && gpu.Gpu.pad_pressed() == pressed
+}
+
+// Every button, axis and trigger of a virtual pad, with taps, plugging in and pulling out.
+priv fn pad_events() needs { gpu.Gpu, Events } {
+    let target = gpu.Target { width: 64, height: 32, r: 0.0, g: 0.0, b: 0.0 }
+    assert gpu.Gpu.reserve(3, target, true)
+    assert gpu.Gpu.pads(true) && gpu.Gpu.pads(true)
+    pad_poll(0, 0)
+    for value in axes(false) { assert value == 0.0 }
+    let five = Vec.filled<f32>(5, 0.0)
+    assert !gpu.Gpu.pad_axes(mut five.items.slice_mut(0, 5))
+
+    assert Events.attach_pad()
+    pad_poll(0, 0)
+    for value in axes(true) { assert value.abs() < 0.001 }
+    for button in [(0u32, gpu.PAD_SOUTH), (1, gpu.PAD_EAST), (2, gpu.PAD_WEST), (3, gpu.PAD_NORTH), (4, gpu.PAD_BACK),
+        (6, gpu.PAD_START), (7, gpu.PAD_LEFT_STICK), (8, gpu.PAD_RIGHT_STICK), (9, gpu.PAD_LEFT_SHOULDER),
+        (10, gpu.PAD_RIGHT_SHOULDER), (11, gpu.PAD_UP), (12, gpu.PAD_DOWN), (13, gpu.PAD_LEFT), (14, gpu.PAD_RIGHT)] {
+        let (index, mask) = button
+        assert Events.pad_button(index, true)
+        pad_poll(mask, mask)
+        pad_poll(mask, 0)
+        assert Events.pad_button(index, false)
+        pad_poll(0, 0)
+        // A tap between two polls.
+        assert Events.pad_button(index, true)
+        Events.pad_settle()
+        assert Events.pad_button(index, false)
+        pad_poll(0, mask)
+    }
+    assert Events.pad_axis(0, -1.0) && Events.pad_axis(3, 0.5)
+    pad_poll(0, 0)
+    let sticks = axes(true)
+    assert (sticks[0] + 1.0).abs() < 0.001 && (sticks[3] - 0.5).abs() < 0.001 && sticks[1] == 0.0
+    assert Events.pad_axis(0, 0.0) && Events.pad_axis(3, 0.0)
+    for trigger in [(4u32, gpu.PAD_LEFT_TRIGGER), (5, gpu.PAD_RIGHT_TRIGGER)] {
+        let (axis, mask) = trigger
+        assert Events.pad_axis(axis, 0.05)
+        pad_poll(0, 0)
+        assert Events.pad_axis(axis, 0.6)
+        pad_poll(mask, mask)
+        // Hovering just under the point where it pressed neither lets go nor presses again.
+        assert Events.pad_axis(axis, 0.1)
+        pad_poll(mask, 0)
+        assert Events.pad_axis(axis, 0.2)
+        pad_poll(mask, 0)
+        assert Events.pad_axis(axis, 0.0)
+        pad_poll(0, 0)
+        assert Events.pad_axis(axis, 1.0)
+        Events.pad_settle()
+        assert Events.pad_axis(axis, 0.0)
+        pad_poll(0, mask)
+    }
+    // Pulled out while a button is down.
+    assert Events.pad_button(0, true)
+    pad_poll(gpu.PAD_SOUTH, gpu.PAD_SOUTH)
+    assert Events.detach_pad()
+    pad_poll(0, 0)
+    for value in axes(false) { assert value == 0.0 }
+    assert gpu.Gpu.pads(false)
+    gpu.Gpu.close()
 }
