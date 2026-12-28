@@ -255,7 +255,7 @@ pub struct OverlayVertex {
 
 /// Physical key masks for Gpu.keys and Gpu.pressed, named by US layout.
 /// surface.frag and the numbered ones that Span.shader, Mesh.shader and Gpu.shade can name.
-pub const FRAGMENT_SHADERS: u32 = 64
+pub const FRAGMENT_SHADERS: u32 = 96
 
 /// Vertices from upload, for Pipeline.input.
 pub const INPUT_LIST: u32 = 0
@@ -563,7 +563,7 @@ pub extern service Gpu {
     /// Initially zero. Pass exactly 4 * uniform_vec4s floats (32 by default).
     /// Reject other sessions or lengths without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"
-    /// Choose the fragment shader of every span and mesh whose shader is 0: N from 1 to 63 is
+    /// Choose the fragment shader of every span and mesh whose shader is 0: N from 1 to 95 is
     /// `surface_N.frag` beside the executable, 0 is `surface.frag`. All share the inputs, textures
     /// and uniform block of `surface.frag`. It stays until the next call or the next scene.
     /// A numbered shader loads and compiles with the first frame that draws with it, which can take
