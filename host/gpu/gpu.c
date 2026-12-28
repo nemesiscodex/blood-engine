@@ -142,7 +142,8 @@ static void release_picture(void) {
 static struct {
     SDL_Thread *threads[MAX_BUILDERS];
     int count;
-    SDL_AtomicInt next;
+    SDL_AtomicInt next, done; // The next shader to take, and the ways that are over, built or not.
+    SDL_AtomicInt stop;       // Take no further way.
     Way *ways;
     size_t way_count;
     Uint32 order[FRAGMENTS];
@@ -157,10 +158,17 @@ static void builders_join(void) {
     builders.ways = NULL;
 }
 
+// The same for a scene that goes away. It waits only for what a driver has in its hands.
+static void builders_drop(void) {
+    SDL_SetAtomicInt(&builders.stop, 1);
+    builders_join();
+    SDL_SetAtomicInt(&builders.stop, 0);
+}
+
 // Release every fragment shader and pipeline whose inputs Gpu.textures or Gpu.tables changes.
 // The next frame loads them again.
 static void release_fragments(void) {
-    builders_join();
+    builders_drop();
     SDL_GPUGraphicsPipeline **pipelines = &gpu.pipeline[0][0][0][0][0];
     for (size_t i = 0; i < sizeof(gpu.pipeline) / sizeof(*pipelines); ++i) {
         if (pipelines[i]) SDL_ReleaseGPUGraphicsPipeline(gpu.device, pipelines[i]);
@@ -187,7 +195,7 @@ static bool settle(SDL_GPUFence **fence) {
 
 // Release the scene. Keep the device, the window, input state, the loading picture and overlay sheets.
 static void release_scene(void) {
-    builders_join();
+    builders_drop();
     SDL_GPUDevice *dev = gpu.device;
     for (int i = 0; i < HIDDEN_FRAMES; ++i) settle(&gpu.hidden[i]);
     Overlay overlay = { 0 };
@@ -922,14 +930,19 @@ static int SDLCALL build_ways(void *unused) {
     (void)unused;
     for (int i; (i = SDL_AddAtomicInt(&builders.next, 1)) < builders.shaders;) {
         Uint32 fragment = builders.order[i];
-        if (!open_fragment(fragment)) continue;
+        if (SDL_GetAtomicInt(&builders.stop)) break;
+        bool opened = open_fragment(fragment);
         for (size_t w = 0; w < builders.way_count; ++w) {
             Way way = builders.ways[w];
             if (way.shader != fragment) continue;
-            bool cull = gpu.cull_back || way.cull_back;
-            int mode = gpu.target.prepass && !way.premultiplied && gpu.whole[fragment] ? DEPTH_EQUAL : DEPTH_LESS;
-            SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[way.input][fragment][way.premultiplied][cull][mode];
-            if (!*slot) *slot = main_pipeline((int)way.input, fragment, way.premultiplied, cull, mode);
+            if (SDL_GetAtomicInt(&builders.stop)) return 0;
+            if (opened) {
+                bool cull = gpu.cull_back || way.cull_back;
+                int mode = gpu.target.prepass && !way.premultiplied && gpu.whole[fragment] ? DEPTH_EQUAL : DEPTH_LESS;
+                SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[way.input][fragment][way.premultiplied][cull][mode];
+                if (!*slot) *slot = main_pipeline((int)way.input, fragment, way.premultiplied, cull, mode);
+            }
+            SDL_AddAtomicInt(&builders.done, 1);
         }
     }
     return 0;
@@ -953,6 +966,7 @@ bool gpu_prepare(const Way *ways, size_t count) {
     builders.way_count = count;
     builders.shaders = 0;
     SDL_SetAtomicInt(&builders.next, 0);
+    SDL_SetAtomicInt(&builders.done, 0);
     bool listed[FRAGMENTS] = { false };
     for (size_t i = 0; i < count; ++i)
         if (!listed[ways[i].shader]) {
@@ -967,6 +981,12 @@ bool gpu_prepare(const Way *ways, size_t count) {
     }
     // Without a thread the first frame builds what it needs, as if nobody had asked.
     return true;
+}
+
+float gpu_prepared(void) {
+    size_t done = (size_t)SDL_GetAtomicInt(&builders.done);
+    if (!builders.count || done >= builders.way_count) return 1.0f;
+    return (float)done / (float)builders.way_count;
 }
 
 bool gpu_shade(Uint32 fragment) {
