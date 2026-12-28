@@ -51,6 +51,11 @@ for vec4s in 8 9 32; do
         spirv-cross "$out/post_1.frag.spv" --msl --msl-decoration-binding --output "$out/post_1.frag.metal"
     fi
     sh gpu/instance.sh gpu surface probe/placed.vert "$out" "-DVEC4S=$vec4s"
+    probe_shader polish.frag "$out/polish.frag" "$vec4s"
+    glslc -DSWAPPED "-DVEC4S=$vec4s" probe/polish.frag -o "$out/polish_1.frag.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$out/polish_1.frag.spv" --msl --msl-decoration-binding --output "$out/polish_1.frag.metal"
+    fi
     "$out/probe" --post "$vec4s"
     "$out/probe" --post-instances "$vec4s"
     # The composite reads a third sampler, the half-size prefilter and its mip levels.

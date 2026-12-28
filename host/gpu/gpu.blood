@@ -109,6 +109,14 @@ pub struct Target {
     pub scale: f32 = 1.0
     /// Strength of the sharpening after UPSCALE_SHARP, 0 for none to 1.
     pub sharpness: f32 = 0.87
+    /// 1 adds a pass over the picture that post finished, before the overlay: grain, soft edges, motion
+    /// blur or anything else that reads neighbors of the final colors. Default 0. Needs post = 1.
+    ///
+    /// Post then draws into an image of ten bits per color, width by height, and polish.frag draws from
+    /// there into the frame, with post.vert. It reads the picture at sampler slot 0 (linear, clamp to
+    /// edge), output 1 of the scene at slot 1 (nearest, clamp to edge), Gpu.params from uniform slot 0
+    /// and 32 values of its own from slot 1, see Gpu.polish_with. The overlay stays untouched on top.
+    pub polish: u32 = 0
 }
 
 /// Nonzero pixel dimensions of one layer at mip level zero.
@@ -256,7 +264,9 @@ pub const INPUT_RIGID: u32 = 1
 pub const INPUT_SKINNED: u32 = 2
 /// No vertices: Pipeline.shader is one that Gpu.finish_with can name. Leave the rest of Pipeline at 0.
 pub const INPUT_POST: u32 = 3
-/// post.frag and the numbered ones that Gpu.finish_with can name.
+/// The same for one that Gpu.polish_with can name.
+pub const INPUT_POLISH: u32 = 4
+/// post.frag and the numbered ones that Gpu.finish_with can name. As many of polish.frag.
 pub const POST_SHADERS: u32 = 8
 
 /// One way that a span or an instance draws, for Gpu.prepare. shader is the numbered fragment
@@ -574,6 +584,11 @@ pub extern service Gpu {
     /// before. A missing file fails that frame and changes nothing.
     /// Rejects sessions without post and numbers from POST_SHADERS on.
     fn finish_with(shader: u32) -> bool = "gpu_finish_with"
+    /// The same for the pass that Target.polish adds: 0 is `polish.frag` and N from 1 to 7 is
+    /// `polish_N.frag`. `values` are up to 32 floats for its uniform slot 1, and the rest of them are 0.
+    /// Both stay until the next call or the next scene.
+    /// Rejects sessions without polish, numbers from POST_SHADERS on and more values.
+    fn polish_with(shader: u32, values: [f32]) -> bool = "gpu_polish_with"
     /// Start compiling these fragment shaders on several threads and return at once, the first ones
     /// first. Loading can go on meanwhile, and so can frames: one that draws waits only for the
     /// shaders it draws with, so name those first that the next frame needs. Another call waits for

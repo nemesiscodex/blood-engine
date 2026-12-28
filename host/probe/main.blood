@@ -421,6 +421,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 post_rows(1, noCull, vec4s)
                 post_rows(4, noCull, vec4s)
             }
+            polish_rows(vec4s)
             return
         }
         if args.len() == 2 && args[0] == "--prefilter" {

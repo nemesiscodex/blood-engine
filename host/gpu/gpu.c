@@ -23,8 +23,11 @@ enum { MAX_TIMED_FRAMES = 1000 };
 enum { MAX_BUILDERS = 8 };
 // Vertex inputs: the uploaded triangle list, then indexed instances without and with joints.
 enum { LIST, INSTANCED, SKINNED, INPUTS };
-// Way.input of a post shader, which draws no vertices of the scene.
-enum { POST_INPUT = INPUTS, POSTS = 8, SHADERS = FRAGMENTS + POSTS };
+// The passes over the finished scene: post, and polish over what post wrote.
+enum { POST, POLISH, ENDS };
+// Way.input of a post or polish shader, which draw no vertices of the scene.
+enum { POST_INPUT = INPUTS, POSTS = 8, SHADERS = FRAGMENTS + ENDS * POSTS };
+enum { POLISH_FLOATS = 32 };
 enum { HIDDEN_FRAMES = 3 };
 // Depth states of a main pipeline: no test, test and write, or shade what the pre-pass left visible.
 enum { DEPTH_OFF, DEPTH_LESS, DEPTH_EQUAL, DEPTH_MODES };
@@ -46,6 +49,14 @@ typedef struct {
 } Overlay;
 
 enum { MAX_SHEETS = 16 };
+
+// What the passes after the scene draw with, so that the last frame can be finished again.
+typedef struct {
+    Uint32 shader[ENDS];
+    float params[MAX_UNIFORM_VEC4S * 4]; // Only the first target.uniform_vec4s float4 values are in use.
+    float own[POLISH_FLOATS];            // Of the polish shader alone.
+    Uint32 overlay;
+} Ending;
 
 // One session on the main thread. No borrowed Blood storage survives a call.
 // release_scene lists the fields that outlive a scene. Everything else belongs to it.
@@ -100,13 +111,14 @@ static struct Session {
     SDL_GPUTextureSamplerBinding scene[3];
     ImageSize prefilter_size;
     SDL_GPUGraphicsPipeline *prefilter;
-    // By post shader, into color and into the window's image format.
-    SDL_GPUGraphicsPipeline *post[POSTS][2];
+    // By pass and shader, into color and into the window's image format.
+    SDL_GPUGraphicsPipeline *post[ENDS][POSTS][2];
+    // With target.polish, what post wrote. Polish reads it with linear filtering.
+    SDL_GPUTextureSamplerBinding posted;
     // Upscaled to the target size, then sharpened. Post reads the second one instead of scene[0].
     SDL_GPUTexture *upscaled[2];
     SDL_GPUGraphicsPipeline *upscale[2];
-    SDL_GPUShader *post_vs, *post_fs[POSTS]; // Numbered ones load on first use.
-    Uint32 last;                             // The one that finishes frames.
+    SDL_GPUShader *post_vs, *post_fs[ENDS][POSTS]; // Numbered ones load on first use.
     // Six point light faces, drawn before the surface pass that samples them. With SHADOW_D16
     // the atlas is its own depth buffer and shadow_depth stays empty.
     SDL_GPUTexture *shadow, *shadow_depth;
@@ -114,13 +126,12 @@ static struct Session {
     SDL_GPUSampler *compare;                  // Hardware depth comparison, with SHADOW_D16.
     SDL_GPUGraphicsPipeline *clear_face;      // Resets one cell of an atlas that keeps others.
     Uint32 keep_faces, drawn_faces;           // Masks: requested to stay, and holding a drawn face.
-    // Only the first target.uniform_vec4s float4 values are in use.
-    float params[MAX_UNIFORM_VEC4S * 4];
+    // Its params go to every shader. overlay counts the vertices when a frame begins.
+    Ending ending;
     // What the last frame needs to be finished again, into color, when it went straight to the window.
     bool only_in_window;
     bool keep_pace; // Never wait for the desktop to show a frame.
-    float shown_params[MAX_UNIFORM_VEC4S * 4];
-    Uint32 shown_overlay, shown_last;
+    Ending shown;
 } gpu;
 
 static void release_vertices(VertexBuffer *buffer) {
@@ -158,8 +169,11 @@ static struct {
     SDL_GPUTextureFormat window;    // What post draws into when a frame goes straight to it, or 0.
 } builders;
 
-// The place of its shader in opening and left. Post shaders come after the others.
-static Uint32 shader_of(Way way) { return way.input == POST_INPUT ? FRAGMENTS + way.shader : way.shader; }
+// The place of its shader in opening and left. Post and polish shaders come after the others.
+static Uint32 end_place(int end, Uint32 number) { return FRAGMENTS + (Uint32)end * POSTS + number; }
+static Uint32 shader_of(Way way) {
+    return way.input >= POST_INPUT ? end_place((int)(way.input - POST_INPUT), way.shader) : way.shader;
+}
 
 // Wait until no thread builds. Call it before releasing any shader or pipeline.
 static void builders_join(void) {
@@ -199,13 +213,15 @@ static void release_fragments(void) {
         if (gpu.fs[i]) SDL_ReleaseGPUShader(gpu.device, gpu.fs[i]);
         gpu.fs[i] = NULL;
     }
-    for (int i = 0; i < POSTS; ++i) {
+    for (int i = 0; i < ENDS * POSTS; ++i) {
+        int end = i / POSTS, number = i % POSTS;
         for (int k = 0; k < 2; ++k) {
-            if (gpu.post[i][k]) SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.post[i][k]);
-            gpu.post[i][k] = NULL;
+            SDL_GPUGraphicsPipeline **slot = &gpu.post[end][number][k];
+            if (*slot) SDL_ReleaseGPUGraphicsPipeline(gpu.device, *slot);
+            *slot = NULL;
         }
-        if (gpu.post_fs[i]) SDL_ReleaseGPUShader(gpu.device, gpu.post_fs[i]);
-        gpu.post_fs[i] = NULL;
+        if (gpu.post_fs[end][number]) SDL_ReleaseGPUShader(gpu.device, gpu.post_fs[end][number]);
+        gpu.post_fs[end][number] = NULL;
     }
 }
 
@@ -257,6 +273,8 @@ static void release_scene(void) {
     if (gpu.scene[2].texture) SDL_ReleaseGPUTexture(dev, gpu.scene[2].texture);
     if (gpu.prefilter) SDL_ReleaseGPUGraphicsPipeline(dev, gpu.prefilter);
     if (gpu.post_vs) SDL_ReleaseGPUShader(dev, gpu.post_vs);
+    if (gpu.posted.texture) SDL_ReleaseGPUTexture(dev, gpu.posted.texture);
+    if (gpu.posted.sampler) SDL_ReleaseGPUSampler(dev, gpu.posted.sampler);
     for (int i = 0; i < MAX_ARRAYS; ++i)
         if (gpu.images[i].texture) SDL_ReleaseGPUTexture(dev, gpu.images[i].texture);
     for (int i = 0; i < 2; ++i) {
@@ -508,21 +526,30 @@ static SDL_GPUGraphicsPipeline *image_pipeline(SDL_GPUShader *vs, const char *na
     return pipeline;
 }
 
-// Load post.frag or a numbered one for the current sampler slots.
-static bool post_shader(Uint32 number) {
-    if (!gpu.post_fs[number]) {
-        char name[32] = "post";
-        if (number) SDL_snprintf(name, sizeof(name), "post_%u", number);
+// Load post.frag or a numbered one for the current sampler slots, or a polish shader for its two.
+static bool post_shader(int end, Uint32 number) {
+    SDL_GPUShader **slot = &gpu.post_fs[end][number];
+    if (!*slot) {
+        const char *base = end == POLISH ? "polish" : "post";
+        char name[32];
+        if (number) SDL_snprintf(name, sizeof(name), "%s_%u", base, number);
+        else SDL_strlcpy(name, base, sizeof(name));
         Uint32 samplers = gpu.samplers == FRAGMENT_SLOTS ? FRAGMENT_SLOTS : 2 + gpu.target.prefilter;
-        gpu.post_fs[number] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, gpu.tables.count);
+        *slot = end == POLISH ? shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 2, 0)
+                              : shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, samplers, gpu.tables.count);
     }
-    return gpu.post_fs[number] != NULL;
+    return *slot != NULL;
 }
 
-// Build one pipeline of a post shader unless it is there.
-static bool open_post_pipeline(Uint32 number, bool window, SDL_GPUTextureFormat format) {
-    SDL_GPUGraphicsPipeline **slot = &gpu.post[number][window];
-    if (!*slot && post_shader(number)) *slot = post_pipeline(gpu.post_vs, gpu.post_fs[number], format);
+// Build one pipeline of a post or polish shader unless it is there. With polish, post never draws into color or
+// the window.
+static bool open_post_pipeline(int end, Uint32 number, bool window, SDL_GPUTextureFormat format) {
+    if (end == POST && gpu.target.polish) {
+        window = false;
+        format = POSTED;
+    }
+    SDL_GPUGraphicsPipeline **slot = &gpu.post[end][number][window];
+    if (!*slot && post_shader(end, number)) *slot = post_pipeline(gpu.post_vs, gpu.post_fs[end][number], format);
     return *slot != NULL;
 }
 
@@ -553,8 +580,19 @@ static bool open_upscale(void) {
     return done;
 }
 
+// Make the image between post and polish, at the target's size, and load the first polish shader.
+static bool open_polish(void) {
+    gpu.posted.texture = SDL_CreateGPUTexture(gpu.device, &(SDL_GPUTextureCreateInfo){
+        .width = gpu.target.width, .height = gpu.target.height, .layer_count_or_depth = 1, .num_levels = 1,
+        .format = POSTED, .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+    });
+    gpu.posted.sampler = trilinear(1, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, 0);
+    return gpu.posted.texture && gpu.posted.sampler && post_shader(POLISH, 0);
+}
+
 static bool open_post(SDL_GPUTextureCreateInfo texture) {
     if (upscales(&gpu.target) && !open_upscale()) return false;
+    if (gpu.target.polish && !open_polish()) return false;
     for (int i = 0; i < 2; ++i) {
         gpu.scene[i].sampler = gpu.nearest;
         texture.format = output_format(&gpu.target, (Uint32)i);
@@ -572,7 +610,7 @@ static bool open_post(SDL_GPUTextureCreateInfo texture) {
     }
     if (!(gpu.post_vs = shader("post", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0))) return false;
     if (gpu.target.prefilter && !(gpu.prefilter = image_pipeline(gpu.post_vs, "prefilter", SCENE, 2))) return false;
-    return post_shader(0);
+    return post_shader(POST, 0);
 }
 
 static SDL_GPUGraphicsPipeline *overlay_pipeline(SDL_GPUTextureFormat format) {
@@ -968,13 +1006,14 @@ static bool take_way(const Uint32 *only, Way *way) {
 // tries again and reports why.
 static void build_way(Way way) {
     Uint32 fragment = way.shader, place = shader_of(way);
-    bool post = way.input == POST_INPUT;
+    bool post = way.input >= POST_INPUT;
+    int end = (int)way.input - POST_INPUT;
     SDL_LockMutex(builders.opening[place]);
     // Nobody else has a post shader, for it is listed once.
-    bool opened = post ? open_post_pipeline(fragment, false, COLOR) : open_fragment(fragment);
+    bool opened = post ? open_post_pipeline(end, fragment, false, COLOR) : open_fragment(fragment);
     SDL_UnlockMutex(builders.opening[place]);
     if (opened && post && builders.window) {
-        open_post_pipeline(fragment, true, builders.window);
+        open_post_pipeline(end, fragment, true, builders.window);
     } else if (opened && !post) {
         int mode = gpu.target.prepass && !way.premultiplied && gpu.whole[fragment] ? DEPTH_EQUAL : DEPTH_LESS;
         SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[way.input][fragment][way.premultiplied][way.cull_back][mode];
@@ -1005,8 +1044,9 @@ bool gpu_prepare(const Way *ways, size_t count) {
     if (!gpu.loaded || !gpu.surface || (count && !ways)) return SDL_SetError("prepare requires a surface session");
     for (size_t i = 0; i < count; ++i) {
         Way w = ways[i];
-        if (w.input == POST_INPUT) {
-            if (gpu.target.post && w.shader < POSTS && !w.cull_back && !w.premultiplied) continue;
+        if (w.input == POST_INPUT + POST || w.input == POST_INPUT + POLISH) {
+            bool there = w.input == POST_INPUT + POST ? gpu.target.post : gpu.target.polish;
+            if (there && w.shader < POSTS && !w.cull_back && !w.premultiplied) continue;
             return SDL_SetError("no post pipeline is like the one at index %zu", i);
         }
         if (w.shader >= FRAGMENTS || w.input >= INPUTS || w.cull_back > 1 || w.premultiplied >= BLENDS)
@@ -1025,7 +1065,7 @@ bool gpu_prepare(const Way *ways, size_t count) {
     for (size_t i = 0; made && i < count; ++i) {
         Way way = ways[i];
         // Two threads never build the same pipeline.
-        if (way.input != POST_INPUT) way.cull_back = gpu.cull_back || way.cull_back;
+        if (way.input < POST_INPUT) way.cull_back = gpu.cull_back || way.cull_back;
         bool listed = false;
         for (size_t k = 0; k < builders.way_count && !listed; ++k)
             listed = SDL_memcmp(&builders.ways[k], &way, sizeof(way)) == 0;
@@ -1076,14 +1116,25 @@ bool gpu_stand_in(Uint32 fragment, Uint32 other) {
 bool gpu_finish_with(Uint32 number) {
     if (!gpu.target.post || number >= POSTS)
         return SDL_SetError("finish_with needs a session with post and a shader from 0 to %d", POSTS - 1);
-    gpu.last = number;
+    gpu.ending.shader[POST] = number;
+    return true;
+}
+
+bool gpu_polish_with(Uint32 number, const float *values, size_t count) {
+    if (!gpu.target.polish || number >= POSTS)
+        return SDL_SetError("polish_with needs a session with polish and a shader from 0 to %d", POSTS - 1);
+    if ((count && !values) || count > POLISH_FLOATS)
+        return SDL_SetError("polish_with takes at most %d values", POLISH_FLOATS);
+    gpu.ending.shader[POLISH] = number;
+    SDL_zeroa(gpu.ending.own);
+    if (count) SDL_memcpy(gpu.ending.own, values, count * sizeof(float));
     return true;
 }
 
 bool gpu_params(const float *values, size_t count) {
     if (!gpu.surface || !values || count != gpu.target.uniform_vec4s * 4)
         return SDL_SetError("invalid surface session or parameter count");
-    SDL_memcpy(gpu.params, values, params_bytes());
+    SDL_memcpy(gpu.ending.params, values, params_bytes());
     return true;
 }
 
@@ -1112,6 +1163,8 @@ static bool reserve(Uint64 capacity, const Target *target, bool window, SDL_GPUC
         return SDL_SetError("GPU target samples must be 1, 2 or 4");
     if (target->post > 1 || (target->post && !surface))
         return SDL_SetError("GPU target post must be 0, or 1 for a surface session");
+    if (target->polish > 1 || (target->polish && !target->post))
+        return SDL_SetError("GPU target polish must be 0, or 1 with post enabled");
     if (target->prefilter > 1 || (target->prefilter && !target->post))
         return SDL_SetError("GPU target prefilter must be 0, or 1 with post enabled");
     if (target->shadow_size > 2048 || (target->shadow_size && !surface))
@@ -1403,7 +1456,7 @@ static PassInputs pass_inputs(void) {
     return (PassInputs){
         .scene = { post ? gpu.scene[0].texture : gpu.color, post ? gpu.scene[1].texture : NULL,
                    gpu.depth_read ? scene_depth() : NULL, gpu.shadow },
-        .textures = &gpu.textures, .tables = &gpu.tables, .params = gpu.params, .params_bytes = params_bytes(),
+        .textures = &gpu.textures, .tables = &gpu.tables, .params = gpu.ending.params, .params_bytes = params_bytes(),
     };
 }
 
@@ -1856,7 +1909,7 @@ static void draw_shadow(SDL_GPUCommandBuffer *cmd) {
     if (kept || gpu.casters.count || gpu.instances.caster_count) {
         // The face float4 follows the configured block, not its maximum size.
         float uniforms[(MAX_UNIFORM_VEC4S + 1) * 4] = { 0 };
-        SDL_memcpy(uniforms, gpu.params, params_bytes());
+        SDL_memcpy(uniforms, gpu.ending.params, params_bytes());
         float *face_index = uniforms + gpu.target.uniform_vec4s * 4;
         int size = (int)gpu.target.shadow_size;
         for (int face = 0; face < SHADOW_FACES; ++face) {
@@ -1911,7 +1964,7 @@ static SDL_GPURenderPass *begin_post(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsP
 
 static void draw_prefilter(SDL_GPUCommandBuffer *cmd) {
     SDL_GPUTexture *pyramid = gpu.scene[2].texture;
-    SDL_EndGPURenderPass(begin_post(cmd, gpu.prefilter, pyramid, gpu.scene, 2, gpu.params, params_bytes()));
+    SDL_EndGPURenderPass(begin_post(cmd, gpu.prefilter, pyramid, gpu.scene, 2, gpu.ending.params, params_bytes()));
     ImageSize size = gpu.prefilter_size;
 #ifdef SDL_PLATFORM_MACOS
     if (size.width > 1 || size.height > 1) SDL_GenerateMipmapsForGPUTexture(cmd, pyramid);
@@ -1979,8 +2032,8 @@ static void bind_surface(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass) {
         if (gpu.compare)
             SDL_BindGPUFragmentSamplers(pass, COMPARE_SLOT,
                 &(SDL_GPUTextureSamplerBinding){ .texture = gpu.shadow, .sampler = gpu.compare }, 1);
-        SDL_PushGPUVertexUniformData(cmd, 0, gpu.params, params_bytes());
-        SDL_PushGPUFragmentUniformData(cmd, 0, gpu.params, params_bytes());
+        SDL_PushGPUVertexUniformData(cmd, 0, gpu.ending.params, params_bytes());
+        SDL_PushGPUFragmentUniformData(cmd, 0, gpu.ending.params, params_bytes());
     }
 }
 
@@ -2023,11 +2076,13 @@ static void draw_half(SDL_GPUCommandBuffer *cmd, bool depth) {
     half_over(&gpu.half, cmd, gpu.target.post ? gpu.scene[0].texture : gpu.color, scene_depth(), averaged_depth());
 }
 
-// Have the pipeline of this post shader before a frame ends with it.
-static bool ensure_post(Uint32 number, bool window, SDL_GPUTextureFormat format) {
-    if (!gpu.target.post) return true;
-    await_shader(FRAGMENTS + number);
-    return open_post_pipeline(number, window, format);
+// Have the pipelines of the passes after the scene before a frame ends with them.
+static bool ensure_post(const Ending *ending, bool window, SDL_GPUTextureFormat format) {
+    for (int end = 0; end < (int)(gpu.target.post + gpu.target.polish); ++end) {
+        await_shader(end_place(end, ending->shader[end]));
+        if (!open_post_pipeline(end, ending->shader[end], window, format)) return false;
+    }
+    return true;
 }
 
 // Whether the scene is loaded and has something to draw. Otherwise SDL_GetError names what is missing.
@@ -2038,6 +2093,7 @@ static bool drawable(void) {
 
 // Create the pipelines that this frame draws with and stage its uploads.
 static bool prepare_frame(bool depth) {
+    gpu.ending.overlay = gpu.overlay.mesh.count;
     layers_trim(&gpu.layers, gpu.device);
     textures_trim(&gpu.textures, gpu.device);
     // Keep completed pipelines on failure so a retry builds only missing modes.
@@ -2046,7 +2102,7 @@ static bool prepare_frame(bool depth) {
     for (size_t i = 0, count = gpu.use_spans ? gpu.spans.count : gpu.mesh.count != 0; i < count; ++i)
         if (!ensure_pipeline(LIST, spans[i].shader, spans[i].premultiplied, spans[i].cull_back, depth))
             return error("main pipeline");
-    if (!ensure_post(gpu.last, false, COLOR)) return error("post pipeline");
+    if (!ensure_post(&gpu.ending, false, COLOR)) return error("post pipeline");
     if (!instances_stage(&gpu.instances, gpu.device)) return error("map instances");
     for (Uint32 i = 0; i < gpu.instances.batch_end[DRAW_HALF]; ++i) {
         Mesh m = gpu.instances.meshes[gpu.instances.batches[i].mesh];
@@ -2060,7 +2116,7 @@ static bool prepare_frame(bool depth) {
 // Create the pipelines that draw straight into the window's image format.
 static bool prepare_window(void) {
     SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(gpu.device, gpu.window);
-    if (!ensure_post(gpu.last, true, format)) return error("window pipeline");
+    if (!ensure_post(&gpu.ending, true, format)) return error("window pipeline");
     if (gpu.overlay.pipeline && !gpu.overlay.window_pipeline &&
         !(gpu.overlay.window_pipeline = overlay_pipeline(format))) return error("window pipeline");
     return true;
@@ -2129,15 +2185,24 @@ static void draw_overlay(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, SDL
     SDL_DrawGPUPrimitives(pass, vertices, 1, 0, 0);
 }
 
-// Record post and overlay in one pass, into the window's image or into color.
-static void record_finish(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *window, Uint32 last, const float *params,
-                          Uint32 overlay) {
+// Record post, or polish after it, and overlay in one pass, into the window's image or into color.
+static void record_finish(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *window, const Ending *ending) {
     SDL_GPURenderPass *pass = NULL;
+    SDL_GPUTexture *output = window ? window : gpu.color;
+    Uint32 overlay = ending->overlay;
     if (gpu.target.post) {
         SDL_GPUTextureSamplerBinding images[3] = { gpu.scene[0], gpu.scene[1], gpu.scene[2] };
         if (gpu.upscaled[1]) images[0].texture = gpu.upscaled[1];
-        pass = begin_post(cmd, gpu.post[last][window != NULL], window ? window : gpu.color, images,
-                          2 + gpu.target.prefilter, params, params_bytes());
+        bool polish = gpu.target.polish;
+        pass = begin_post(cmd, gpu.post[POST][ending->shader[POST]][window && !polish], polish ? gpu.posted.texture : output,
+                          images, 2 + gpu.target.prefilter, ending->params, params_bytes());
+        if (polish) {
+            SDL_EndGPURenderPass(pass);
+            SDL_GPUTextureSamplerBinding read[2] = { gpu.posted, gpu.scene[1] };
+            SDL_PushGPUFragmentUniformData(cmd, 1, ending->own, sizeof(ending->own));
+            pass = begin_post(cmd, gpu.post[POLISH][ending->shader[POLISH]][window != NULL], output, read, 2,
+                              ending->params, params_bytes());
+        }
     } else if (overlay) {
         pass = SDL_BeginGPURenderPass(cmd, &(SDL_GPUColorTargetInfo){
             .texture = gpu.color, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE,
@@ -2151,7 +2216,7 @@ static void record_finish(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *window, Uin
 // Record one frame into color.
 static void record_frame(SDL_GPUCommandBuffer *cmd, bool depth) {
     record_scene(cmd, depth);
-    record_finish(cmd, NULL, gpu.last, gpu.params, gpu.overlay.mesh.count);
+    record_finish(cmd, NULL, &gpu.ending);
 }
 
 // The GPU has the frame. Its uploads are done and its results can be kept.
@@ -2161,9 +2226,7 @@ static void frame_submitted(bool only_in_window) {
     uploads_clear(&gpu.patches);
     gpu.overlay.waiting = false;
     gpu.only_in_window = only_in_window;
-    SDL_memcpy(gpu.shown_params, gpu.params, params_bytes());
-    gpu.shown_overlay = gpu.overlay.mesh.count;
-    gpu.shown_last = gpu.last;
+    gpu.shown = gpu.ending;
     gpu.drawn_faces = (1u << SHADOW_FACES) - 1;
     gpu.drawn = true;
 }
@@ -2203,7 +2266,7 @@ static bool draw_frame(bool depth, Uint8 *rgb, size_t len, SDL_GPUFence **fence)
     // A window of another size still needs the scaled copy.
     direct = direct && swap && w == t.width && h == t.height;
     record_scene(cmd, depth);
-    record_finish(cmd, direct ? swap : NULL, gpu.last, gpu.params, gpu.overlay.mesh.count);
+    record_finish(cmd, direct ? swap : NULL, &gpu.ending);
     if (swap && !direct) present(cmd, gpu.color, t.width, t.height, swap, w, h);
     if (capture) {
         if (!readback(cmd, gpu.color, gpu.download, t.width, t.height, rgb)) return false;
@@ -2314,14 +2377,14 @@ static bool blank_picture(void) {
 static bool fetch_window_frame(void) {
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu.device);
     if (!cmd) return false;
-    record_finish(cmd, NULL, gpu.shown_last, gpu.shown_params, gpu.shown_overlay);
+    record_finish(cmd, NULL, &gpu.shown);
     return SDL_SubmitGPUCommandBuffer(cmd);
 }
 
 bool gpu_unload(void) {
     if (!gpu.device) return SDL_SetError("unload requires an open session");
     if (!gpu.loaded) return true;
-    if (gpu.only_in_window && !(ensure_post(gpu.shown_last, false, COLOR) && fetch_window_frame())) return error("loading picture");
+    if (gpu.only_in_window && !(ensure_post(&gpu.shown, false, COLOR) && fetch_window_frame())) return error("loading picture");
     if (gpu.drawn) {
         release_picture();
         gpu.picture = gpu.color;

@@ -1,6 +1,6 @@
 #include "targets.h"
 
-SDL_COMPILE_TIME_ASSERT(target_size, sizeof(Target) == 56);
+SDL_COMPILE_TIME_ASSERT(target_size, sizeof(Target) == 60);
 
 // Indexed by the TARGET constants in gpu.blood. Bit 0 of outputs allows the scene, bit 1 the second.
 static const struct { SDL_GPUTextureFormat format; const char *name; Uint32 outputs; } formats[] = {

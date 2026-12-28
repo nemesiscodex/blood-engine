@@ -1185,6 +1185,33 @@ Compile the post shaders beside the executable with the same suffixes and
 entry points as the surface shaders. Run `./host/check` from the repository
 root to build and run the [three-row pixel test](probe/post.blood).
 
+### Read the finished picture once more
+
+Soft edges, film grain and motion blur need the final colors of neighboring pixels, which post is
+still working out. Set `polish: 1` together with `post: 1`, and one more pass reads them.
+
+```text
+main pass -> prefilter -> post -> polish -> overlay
+```
+
+Put `polish.frag` beside the post shaders. It runs with `post.vert` at the size of the target.
+
+| In `polish.frag` | Holds |
+| --- | --- |
+| `set=2, binding=0` | The picture that post wrote, linear and clamped |
+| `set=2, binding=1` | Output 1 of the scene, nearest and clamped, at the scene's size |
+| `set=3, binding=0` | `Gpu.params` |
+| `set=3, binding=1` | `vec4 own[8]`, the values of `Gpu.polish_with` |
+
+```blood
+// polish_1.frag for frames that move, polish.frag for the others
+assert gpu.Gpu.polish_with(1, [blur_x, blur_y])
+```
+
+Post writes ten bits per color for it, so a slow gradient keeps its steps small. The image takes four bytes
+per pixel. Without `polish` nothing is loaded, allocated or drawn. Run `./host/check` for the
+[pixel test](probe/polish.blood).
+
 ### Sample a half-resolution HDR pyramid
 
 Set `prefilter: 1` together with `post: 1` on either surface session. Opening

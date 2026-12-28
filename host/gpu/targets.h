@@ -10,12 +10,15 @@ typedef struct {
     Uint32 samples, post, shadow_size, uniform_vec4s, prefilter;
     Uint8 scene_format, second_format, prepass, shadow_format, upscale, fewer_copies;
     float scale, sharpness;
+    Uint32 polish;
 } Target;
 
 // Matches the SHADOW constants in gpu.blood.
 enum { SHADOW_R32F, SHADOW_D16 };
 
 #define COLOR SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+// Between post and polish. The second pass would spread the steps of eight bits.
+#define POSTED SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM
 #define SCENE SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
 
 // Whether two passes bring the scene to the target size before post.
