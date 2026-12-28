@@ -1643,3 +1643,50 @@ At 60 Hz, one tick is 800 frames. That is 3,200 bytes for `render_stereo` and
 You can alternate the two methods. Each advances every voice by the time it
 renders. A false result leaves the output and all voices unchanged. The average
 of a mono block is taken after each side's gain.
+
+## What is written in what
+
+The engine is Blood where it can be. This command, run from the repository root, counts
+lines with their comments and blank lines.
+
+```sh
+count() { name=$1; shift; printf '%-15s %6d\n' "$name" "$(git ls-files -z -- "$@" | xargs -0 cat | wc -l)"; }
+count Blood '*.blood'
+count C '*.c' '*.h'
+count 'GLSL and Metal' '*.glsl' '*.vert' '*.frag' '*.comp' '*.metal'
+count Shell '*.sh' check host/check 'host/*-check' 'host/*-measure'
+count Python '*.py'
+```
+
+At the commit that wrote this section it printed:
+
+```text
+Blood            15489
+C                 4823
+GLSL and Metal    1655
+Shell              861
+Python             254
+```
+
+- **Blood** is the engine, the texture tool, sound (which calls SDL3 directly), the
+  recorder, the examples and their tests.
+- **C** is the GPU host in [gpu](gpu), and in [probe](probe) and [lean](lean) the
+  synthetic events and preloaded libraries of the checks.
+- **GLSL and Metal** run on the GPU.
+- **Shell** builds, runs checks and compares their results.
+- **Python** is `gpu/record.py`, which stays until apps use the
+  [Blood recorder](RECORD.md).
+
+The GPU host stays in C for three reasons:
+
+- It holds SDL's GPU handles and fills SDL's structures. A copy of those written by hand
+  in Blood would have nothing to check it against SDL's headers.
+- It also loads shaders on threads of its own. Calling Blood from them would make every
+  app grant callbacks.
+- Its checks of ranges and instance lists could be Blood, but `gpu.Gpu` is an extern
+  service. A Blood layer in front of it has to implement every operation, so each one
+  would be declared three times: in the public service, in a private extern service and
+  in a line that forwards it.
+
+One language feature would remove the third reason: a layer that forwards the operations
+it does not name.
