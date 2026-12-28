@@ -114,6 +114,14 @@ static void read_pads(void) {
     controls.pad_held = held | triggers;
 }
 
+SDL_Rect fit_frame(Uint32 width, Uint32 height, Uint32 w, Uint32 h) {
+    SDL_Rect at = { 0, 0, (int)w, (int)h };
+    Uint32 wide = (Uint32)(((Uint64)h * width + height / 2) / height), tall = (Uint32)(((Uint64)w * height + width / 2) / width);
+    if (wide < w && w - wide > 1) at.w = (int)SDL_max(wide, 1), at.x = ((int)w - at.w) / 2;
+    else if (tall < h && h - tall > 1) at.h = (int)SDL_max(tall, 1), at.y = ((int)h - at.h) / 2;
+    return at;
+}
+
 void controls_end(SDL_Window *window, Uint32 width, Uint32 height) {
     read_pads();
     if (SDL_GetKeyboardFocus() != window) {
@@ -125,10 +133,11 @@ void controls_end(SDL_Window *window, Uint32 width, Uint32 height) {
     float x, y;
     controls.buttons = SDL_GetMouseState(&x, &y);
     int w = 0, h = 0;
-    // The frame is stretched over the whole window, whatever their sizes.
+    // In the frame's own pixels. Over a black bar that is outside it.
     if (SDL_GetWindowSize(window, &w, &h) && w > 0 && h > 0) {
-        controls.x = x * width / w;
-        controls.y = y * height / h;
+        SDL_Rect at = fit_frame(width, height, (Uint32)w, (Uint32)h);
+        controls.x = (x - at.x) * width / at.w;
+        controls.y = (y - at.y) * height / at.h;
     }
 }
 

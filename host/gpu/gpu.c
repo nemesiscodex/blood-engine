@@ -1531,13 +1531,14 @@ static bool acquire_swapchain(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture **swap, 
     return false;
 }
 
-// Scale a whole RGBA8 image to fill the window.
+// Scale a whole RGBA8 image into the window. A window of another shape gets black bars.
 static void present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *image, Uint32 width, Uint32 height,
                     SDL_GPUTexture *swap, Uint32 w, Uint32 h) {
+    SDL_Rect at = fit_frame(width, height, w, h);
     SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
         .source = { .texture = image, .w = width, .h = height },
-        .destination = { .texture = swap, .w = w, .h = h },
-        .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR,
+        .destination = { .texture = swap, .x = (Uint32)at.x, .y = (Uint32)at.y, .w = (Uint32)at.w, .h = (Uint32)at.h },
+        .load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR,
     });
 }
 

@@ -16,6 +16,12 @@ priv extern service Events {
     fn pad_axis(axis: u32, value: f32) -> bool = "probe_pad_axis"
     fn pad_settle() = "probe_pad_settle"
     fn detach_pad() -> bool = "probe_detach_pad"
+    /// Where a frame lies in a window of w by h pixels, 16 bits each for its left, top, width and height.
+    fn fit(width: u32, height: u32, w: u32, h: u32) -> u64 = "probe_fit"
+}
+
+priv fn fits(frame: [u32; 2], window: [u32; 2], place: [u64; 4]) -> bool needs { Events } {
+    Events.fit(frame[0], frame[1], window[0], window[1]) == (place[0] << 48 | place[1] << 32 | place[2] << 16 | place[3])
 }
 
 // Drain the queue once and expect exactly these presses. Nothing here is ever held.
@@ -176,6 +182,12 @@ priv fn code_events() needs { gpu.Gpu, Events } {
     assert gpu.Gpu.window(gpu.ImageSize { width: 128, height: 96 }, false)
     assert gpu.Gpu.window_size() == 128 * 65536 + 96
     assert gpu.Gpu.display_size() != 0
+
+    // A frame fills a window of its shape, and keeps its shape in any other.
+    assert fits([1280, 720], [1280, 720], [0, 0, 1280, 720]) && fits([1280, 720], [3840, 2160], [0, 0, 3840, 2160])
+    assert fits([1280, 720], [1366, 768], [0, 0, 1366, 768])
+    assert fits([1280, 720], [1920, 1200], [0, 60, 1920, 1080]) && fits([1280, 720], [3440, 1440], [440, 0, 2560, 1440])
+    assert fits([64, 32], [128, 96], [0, 16, 128, 64]) && fits([1280, 720], [1, 1000], [0, 499, 1, 1])
 }
 
 priv fn axes(attached: bool) -> Vec<f32> needs { gpu.Gpu } {

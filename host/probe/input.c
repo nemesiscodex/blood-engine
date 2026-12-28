@@ -95,3 +95,11 @@ bool probe_detach_pad(void) {
     virtual_pad = NULL;
     return SDL_DetachVirtualJoystick(virtual_id);
 }
+
+// The place the host gives a frame in a window of another size.
+SDL_Rect fit_frame(Uint32 width, Uint32 height, Uint32 w, Uint32 h);
+
+Uint64 probe_fit(Uint32 width, Uint32 height, Uint32 w, Uint32 h) {
+    SDL_Rect at = fit_frame(width, height, w, h);
+    return (Uint64)at.x << 48 | (Uint64)at.y << 32 | (Uint64)at.w << 16 | (Uint64)at.h;
+}

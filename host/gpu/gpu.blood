@@ -618,8 +618,8 @@ pub extern service Gpu {
     /// Name the window, in at most 255 bytes of UTF-8.
     fn title(name: [u8]) -> bool = "gpu_title"
     /// Cover the display, or leave it for a window of size pixels. The desktop has the last word on
-    /// both, so read window_size afterwards. The target keeps its size and frames are stretched over
-    /// the window. For a sharp picture load the next scene with a target of that size.
+    /// both, so read window_size afterwards. The target keeps its size. Frames are scaled into
+    /// the window in their own shape, with black bars where it has another. For a sharp picture load the next scene with a target of that size.
     fn window(size: ImageSize, fullscreen: bool) -> bool = "gpu_window"
     /// The window's size now, width * 65536 + height in pixels. 0 without a window.
     fn window_size() -> u32 = "gpu_window_size"

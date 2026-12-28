@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "probe_push_digit", "probe_push_tab", "probe_held_tab", "probe_push_wheel", "probe_push_key", "probe_push_button", "probe_push_text", "probe_attach_pad", "probe_pad_button",
-            "probe_pad_axis", "probe_pad_settle", "probe_detach_pad",
+            "probe_pad_axis", "probe_pad_settle", "probe_detach_pad", "probe_fit",
             "probe_window", "probe_fullscreen", "probe_push_close",
         ]
         macos: Link {

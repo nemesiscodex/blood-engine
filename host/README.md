@@ -239,7 +239,7 @@ numbers for keys, and `gpu.CODE_MOUSE + 1` and up for mouse buttons.
 After `gpu.Gpu.typing(true)`, `gpu.Gpu.typed(mut text)` returns the UTF-8 text of the
 last poll in the player's layout, with a byte 8 for each Backspace. `copy` and
 `paste` reach the clipboard. `title` names the window, `window(size, fullscreen)`
-sizes it or covers the display, and `window_size` and `display_size` return
+sizes it or covers the display, where frames keep their shape between black bars, and `window_size` and `display_size` return
 `width * 65536 + height`.
 
 **Gamepads.** Call `gpu.Gpu.pads(true)` once a window is open. Then
