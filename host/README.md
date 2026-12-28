@@ -390,7 +390,18 @@ with `#ifdef` can build them all.
   discard. One rare effect with a `discard` in the main shader makes every hidden layer of the scene pay. Give
   surfaces with holes their own shader. A blended effect can write zeros instead.
 - **Leave out what a scene cannot show.** Constants let the compiler drop whole branches.
-- **Draw each shader once while loading.** The first frame with a new one compiles it, which can take a second.
+- **Compile them while loading.** The first frame with a new shader compiles it, which can take a second. Name
+  all of them in `gpu.Gpu.prepare` once the textures, tables and meshes are in place. It compiles on several
+  threads while loading goes on, and the first frame waits for the rest.
+
+  ```blood
+  assert gpu.Gpu.prepare([
+      gpu.Pipeline { shader: 1 }, gpu.Pipeline { shader: 1, cull_back: 1 },
+      gpu.Pipeline { shader: 3, input: gpu.INPUT_SKINNED },
+  ])
+  ```
+- **Say what a copy never draws.** A copy for one kind of surface needs fewer registers, so the GPU runs more
+  pixels at once. This counts for more than the instructions it saves, most of all on a tile GPU.
 
 ## Size the uniform block
 

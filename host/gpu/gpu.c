@@ -16,9 +16,11 @@ typedef struct { Uint32 x, y, width, height; } Rect;
 typedef struct { Uint32 first, count, cull_back, premultiplied, shader; } Span;
 typedef struct { Uint32 first, count, faces; } Caster;
 typedef struct { void *items; size_t count, capacity; } RangeList;
+typedef struct { Uint32 shader, input, cull_back, premultiplied; } Way;
 enum { SHADOW_COLUMNS = 3, SHADOW_ROWS = 2 };
 enum { MIN_UNIFORM_VEC4S = 8, MAX_UNIFORM_VEC4S = 16 };
 enum { MAX_TIMED_FRAMES = 1000 };
+enum { MAX_BUILDERS = 8 };
 // Vertex inputs: the uploaded triangle list, then indexed instances without and with joints.
 enum { LIST, INSTANCED, SKINNED, INPUTS };
 enum { HIDDEN_FRAMES = 3 };
@@ -135,9 +137,30 @@ static void release_picture(void) {
     gpu.picture_download = NULL;
 }
 
+// Threads that compile fragment shaders, one shader each at a time. They write only the slots of
+// their own shader, and nothing else touches those until builders_join.
+static struct {
+    SDL_Thread *threads[MAX_BUILDERS];
+    int count;
+    SDL_AtomicInt next;
+    Way *ways;
+    size_t way_count;
+    Uint32 order[FRAGMENTS];
+    int shaders;
+} builders;
+
+// Wait until no thread builds. Call it before reading or releasing any shader or pipeline.
+static void builders_join(void) {
+    for (int i = 0; i < builders.count; ++i) SDL_WaitThread(builders.threads[i], NULL);
+    builders.count = 0;
+    SDL_free(builders.ways);
+    builders.ways = NULL;
+}
+
 // Release every fragment shader and pipeline whose inputs Gpu.textures or Gpu.tables changes.
 // The next frame loads them again.
 static void release_fragments(void) {
+    builders_join();
     SDL_GPUGraphicsPipeline **pipelines = &gpu.pipeline[0][0][0][0][0];
     for (size_t i = 0; i < sizeof(gpu.pipeline) / sizeof(*pipelines); ++i) {
         if (pipelines[i]) SDL_ReleaseGPUGraphicsPipeline(gpu.device, pipelines[i]);
@@ -164,6 +187,7 @@ static bool settle(SDL_GPUFence **fence) {
 
 // Release the scene. Keep the device, the window, input state, the loading picture and overlay sheets.
 static void release_scene(void) {
+    builders_join();
     SDL_GPUDevice *dev = gpu.device;
     for (int i = 0; i < HIDDEN_FRAMES; ++i) settle(&gpu.hidden[i]);
     Overlay overlay = { 0 };
@@ -309,10 +333,18 @@ static SDL_GPUVertexInputState vertex_input(VertexLayout *layout, int input) {
 // Load surface.frag at open and each numbered fragment shader before its first pipeline.
 static bool open_fragment(Uint32 fragment) {
     if (gpu.fs[fragment]) return true;
-    char name[16] = "solid";
-    if (gpu.surface) SDL_snprintf(name, sizeof(name), fragment ? "surface_%u" : "surface", fragment);
-    gpu.fs[fragment] = shader(name, SDL_GPU_SHADERSTAGE_FRAGMENT, gpu.surface, gpu.samplers, gpu.tables.count);
-    gpu.whole[fragment] = facts.whole;
+    if (!gpu.surface) {
+        gpu.fs[fragment] = shader("solid", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, gpu.samplers, gpu.tables.count);
+        gpu.whole[fragment] = facts.whole;
+        return gpu.fs[fragment] != NULL;
+    }
+    // Builders run this side by side, so it keeps its own facts.
+    char name[16];
+    ShaderFacts own;
+    SDL_snprintf(name, sizeof(name), fragment ? "surface_%u" : "surface", fragment);
+    gpu.fs[fragment] = load_shader(gpu.device, name, ".frag", "main0", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, gpu.samplers,
+                                   gpu.tables.count, &own);
+    gpu.whole[fragment] = gpu.fs[fragment] && own.whole;
     return gpu.fs[fragment] != NULL;
 }
 
@@ -882,6 +914,59 @@ size_t gpu_error(char *text, size_t len) {
 
 static Uint32 params_bytes(void) {
     return gpu.target.uniform_vec4s * 4 * sizeof(float);
+}
+
+// Build every way of one shader that is not there yet. A failure leaves its slot empty, and the
+// first frame that needs it tries again and reports why.
+static int SDLCALL build_ways(void *unused) {
+    (void)unused;
+    for (int i; (i = SDL_AddAtomicInt(&builders.next, 1)) < builders.shaders;) {
+        Uint32 fragment = builders.order[i];
+        if (!open_fragment(fragment)) continue;
+        for (size_t w = 0; w < builders.way_count; ++w) {
+            Way way = builders.ways[w];
+            if (way.shader != fragment) continue;
+            bool cull = gpu.cull_back || way.cull_back;
+            int mode = gpu.target.prepass && !way.premultiplied && gpu.whole[fragment] ? DEPTH_EQUAL : DEPTH_LESS;
+            SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[way.input][fragment][way.premultiplied][cull][mode];
+            if (!*slot) *slot = main_pipeline((int)way.input, fragment, way.premultiplied, cull, mode);
+        }
+    }
+    return 0;
+}
+
+bool gpu_prepare(const Way *ways, size_t count) {
+    if (!gpu.loaded || !gpu.surface || (count && !ways)) return SDL_SetError("prepare requires a surface session");
+    for (size_t i = 0; i < count; ++i) {
+        Way w = ways[i];
+        if (w.shader >= FRAGMENTS || w.input >= INPUTS || w.cull_back > 1 || w.premultiplied >= BLENDS)
+            return SDL_SetError("no pipeline is like the one at index %zu", i);
+        if (!gpu.vs[w.input]) return SDL_SetError("the pipeline at index %zu draws meshes, but the session has none", i);
+        if (w.premultiplied == BLEND_HALF && !gpu.half.over)
+            return SDL_SetError("the pipeline at index %zu blends at half size, which requires half_layer first", i);
+    }
+    builders_join();
+    if (!count) return true;
+    builders.ways = SDL_malloc(count * sizeof(*ways));
+    if (!builders.ways) return SDL_OutOfMemory();
+    SDL_memcpy(builders.ways, ways, count * sizeof(*ways));
+    builders.way_count = count;
+    builders.shaders = 0;
+    SDL_SetAtomicInt(&builders.next, 0);
+    bool listed[FRAGMENTS] = { false };
+    for (size_t i = 0; i < count; ++i)
+        if (!listed[ways[i].shader]) {
+            listed[ways[i].shader] = true;
+            builders.order[builders.shaders++] = ways[i].shader;
+        }
+    // Leave a core to whoever loads meanwhile.
+    int threads = SDL_clamp(SDL_GetNumLogicalCPUCores() - 1, 1, SDL_min(MAX_BUILDERS, builders.shaders));
+    for (int i = 0; i < threads; ++i) {
+        SDL_Thread *thread = SDL_CreateThread(build_ways, "shaders", NULL);
+        if (thread) builders.threads[builders.count++] = thread;
+    }
+    // Without a thread the first frame builds what it needs, as if nobody had asked.
+    return true;
 }
 
 bool gpu_shade(Uint32 fragment) {
@@ -1580,6 +1665,7 @@ static SDL_GPUGraphicsPipeline **pipeline_slot(int input, Uint32 fragment, Uint3
 }
 
 static bool ensure_pipeline(int input, Uint32 fragment, Uint32 blend, bool cull_back, bool depth) {
+    if (builders.count) builders_join();
     Uint32 used = fragment ? fragment : gpu.shade;
     if (!open_fragment(used)) return false;
     bool cull = gpu.cull_back || cull_back;

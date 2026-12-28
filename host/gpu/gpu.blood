@@ -247,7 +247,24 @@ pub struct OverlayVertex {
 
 /// Physical key masks for Gpu.keys and Gpu.pressed, named by US layout.
 /// surface.frag and the numbered ones that Span.shader, Mesh.shader and Gpu.shade can name.
-pub const FRAGMENT_SHADERS: u32 = 16
+pub const FRAGMENT_SHADERS: u32 = 64
+
+/// Vertices from upload, for Pipeline.input.
+pub const INPUT_LIST: u32 = 0
+/// Meshes without joints, and with.
+pub const INPUT_RIGID: u32 = 1
+pub const INPUT_SKINNED: u32 = 2
+
+/// One way that a span or an instance draws, for Gpu.prepare. shader is the numbered fragment
+/// shader itself, so 0 is surface.frag whatever Gpu.shade says. The rest means the same as in Span.
+@repr(C)
+@derive(Copy)
+pub struct Pipeline {
+    pub shader: u32
+    pub input: u32 = 0
+    pub cull_back: u32 = 0
+    pub premultiplied: u32 = 0
+}
 
 pub const KEY_LEFT: u32 = 1
 pub const KEY_RIGHT: u32 = 2
@@ -532,13 +549,20 @@ pub extern service Gpu {
     /// Initially zero. Pass exactly 4 * uniform_vec4s floats (32 by default).
     /// Reject other sessions or lengths without changing values.
     fn params(values: [f32]) -> bool = "gpu_params"
-    /// Choose the fragment shader of every span and mesh whose shader is 0: N from 1 to 15 is
+    /// Choose the fragment shader of every span and mesh whose shader is 0: N from 1 to 63 is
     /// `surface_N.frag` beside the executable, 0 is `surface.frag`. All share the inputs, textures
     /// and uniform block of `surface.frag`. It stays until the next call or the next scene.
     /// A numbered shader loads and compiles with the first frame that draws with it, which can take
     /// a second. Draw one frame with each while loading. A missing file fails that frame and
     /// changes nothing. Rejects other sessions and larger numbers.
     fn shade(shader: u32) -> bool = "gpu_shade"
+    /// Start compiling these fragment shaders on several threads and return at once. Loading can go
+    /// on meanwhile. The first frame that draws waits for all of them, so nothing compiles later in
+    /// the middle of play. Call it after textures, tables and meshes, because those load the
+    /// fragment shaders again. Ways that are ready already cost nothing.
+    /// Reject other sessions, unknown shaders and inputs, and skinned or rigid ways without meshes.
+    /// A shader that does not compile fails the frame that draws with it.
+    fn prepare(ways: [Pipeline]) -> bool = "gpu_prepare"
     /// Present to the window when available. Pass an empty slice to skip capture in a window.
     /// Otherwise supply exactly target.width * target.height * 3 bytes for top-to-bottom RGB24.
     /// Capture waits for the same resolved frame before window scaling, even when minimized.

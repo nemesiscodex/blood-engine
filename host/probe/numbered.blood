@@ -24,6 +24,7 @@ priv fn numbered_shaders() needs { gpu.Gpu } {
     let size = gpu.ImageSize { width: 1, height: 1 }
     let white = Vec.filled<u8>(8, 255)
     assert !gpu.Gpu.shade(0)
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0 }])
     assert gpu.Gpu.surface(6, target, false, size, white, size, white)
     defer gpu.Gpu.close()
     let data = Vec.with_capacity<f32>(6 * 16)
@@ -32,6 +33,18 @@ priv fn numbered_shaders() needs { gpu.Gpu } {
     let params = Vec.filled<f32>(32, 0.0)
     params[0] = 1.0
     assert gpu.Gpu.upload(data) && gpu.Gpu.params(params)
+    // Build all three on other threads. The frame waits for them and draws the same.
+    assert gpu.Gpu.prepare([])
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: gpu.FRAGMENT_SHADERS }])
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0, input: 3 }])
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0, premultiplied: 3 }])
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 1, input: gpu.INPUT_RIGID }])
+    assert gpu.error_text().contains("the session has none")
+    let ways: Vec<gpu.Pipeline> = []
+    for shader in 0u32..4 { for back in 0u32..2 { for blend in 0u32..2 { ways.push(gpu.Pipeline { shader, cull_back: back, premultiplied: blend }) } } }
+    // Shader 3 has no file. That fails only the frame that draws with it.
+    assert gpu.Gpu.prepare(ways)
+    assert gpu.Gpu.prepare(ways)
 
     let red: [u8; 6] = [255, 0, 0, 255, 0, 0]
     let green: [u8; 6] = [0, 255, 0, 0, 255, 0]
