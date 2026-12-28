@@ -42,6 +42,19 @@ priv fn post_rows(samples: u32, noCull: bool, vec4s: u32) needs { gpu.Gpu } {
         }
         assert std.bytes.eq(rgb[6..9], clear)
     }
+    // The numbered one swaps red and blue. It compiles on another thread, and shader 2 has no file.
+    let plain = [rgb[0], rgb[1], rgb[2]]
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: gpu.POST_SHADERS, input: gpu.INPUT_POST }])
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 1, input: gpu.INPUT_POST, cull_back: 1 }])
+    assert gpu.Gpu.prepare([gpu.Pipeline { shader: 1, input: gpu.INPUT_POST }, gpu.Pipeline { shader: 0, input: gpu.INPUT_POST }])
+    assert gpu.Gpu.finish_with(1)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 9))
+    assert rgb[0] == plain[2] && rgb[1] == plain[1] && rgb[2] == plain[0]
+    assert gpu.Gpu.finish_with(2)
+    assert !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 9)) && gpu.error_text().contains("post_2")
+    assert !gpu.Gpu.finish_with(gpu.POST_SHADERS) && gpu.Gpu.finish_with(0)
+    assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 9))
+    assert std.bytes.eq(rgb[..3], plain)
     assert gpu.Gpu.spans([])
     assert gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 9))
     assert std.bytes.eq(rgb[..3], clear) && std.bytes.eq(rgb[3..6], clear) && std.bytes.eq(rgb[6..9], clear)

@@ -254,6 +254,10 @@ pub const INPUT_LIST: u32 = 0
 /// Meshes without joints, and with.
 pub const INPUT_RIGID: u32 = 1
 pub const INPUT_SKINNED: u32 = 2
+/// No vertices: Pipeline.shader is one that Gpu.finish_with can name. Leave the rest of Pipeline at 0.
+pub const INPUT_POST: u32 = 3
+/// post.frag and the numbered ones that Gpu.finish_with can name.
+pub const POST_SHADERS: u32 = 8
 
 /// One way that a span or an instance draws, for Gpu.prepare. shader is the numbered fragment
 /// shader itself, so 0 is surface.frag whatever Gpu.shade says. The rest means the same as in Span.
@@ -556,6 +560,20 @@ pub extern service Gpu {
     /// a second. Draw one frame with each while loading. A missing file fails that frame and
     /// changes nothing. Rejects other sessions and larger numbers.
     fn shade(shader: u32) -> bool = "gpu_shade"
+    /// Draw with shader `other` wherever a span or a mesh names `shader`. It stays until the next call
+    /// for `shader` or the next scene, and it is not followed further: when 3 stands in for 2 and 4 for
+    /// 3, what names 2 is drawn with 3. Use it when a mesh needs another shader for a few frames, for
+    /// Mesh.shader is fixed. `shade(n)` is `stand_in(0, n)`. The new shader loads like that one.
+    /// Rejects other sessions and numbers from FRAGMENT_SHADERS on.
+    fn stand_in(shader: u32, other: u32) -> bool = "gpu_stand_in"
+    /// Choose the fragment shader of the pass after the scene in a session with post: N from 1 to 7 is
+    /// `post_N.frag` beside the executable, 0 is `post.frag`. All share the inputs and uniform block of
+    /// `post.frag`. It stays until the next call or the next scene. Give an effect that is seldom on a
+    /// shader of its own, because one that skips it still pays for its length on every pixel. A
+    /// numbered shader loads and compiles with the first frame that needs it, unless Gpu.prepare had it
+    /// before. A missing file fails that frame and changes nothing.
+    /// Rejects sessions without post and numbers from POST_SHADERS on.
+    fn finish_with(shader: u32) -> bool = "gpu_finish_with"
     /// Start compiling these fragment shaders on several threads and return at once, the first ones
     /// first. Loading can go on meanwhile, and so can frames: one that draws waits only for the
     /// shaders it draws with, so name those first that the next frame needs. Another call waits for

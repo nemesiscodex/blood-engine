@@ -46,6 +46,10 @@ for vec4s in 8 9 16; do
     probe_shader hdr.frag "$out/surface.frag" "$vec4s"
     probe_shader post.vert "$out/post.vert"
     probe_shader post.frag "$out/post.frag" "$vec4s"
+    glslc -DSWAPPED "-DVEC4S=$vec4s" probe/post.frag -o "$out/post_1.frag.spv"
+    if [ "$(uname -s)" = Darwin ]; then
+        spirv-cross "$out/post_1.frag.spv" --msl --msl-decoration-binding --output "$out/post_1.frag.metal"
+    fi
     sh gpu/instance.sh gpu surface probe/placed.vert "$out" "-DVEC4S=$vec4s"
     "$out/probe" --post "$vec4s"
     "$out/probe" --post-instances "$vec4s"

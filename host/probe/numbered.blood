@@ -23,7 +23,7 @@ priv fn numbered_shaders() needs { gpu.Gpu } {
     let target = gpu.Target { width: 2, height: 1, r: 0.0, g: 0.0, b: 0.0 }
     let size = gpu.ImageSize { width: 1, height: 1 }
     let white = Vec.filled<u8>(8, 255)
-    assert !gpu.Gpu.shade(0)
+    assert !gpu.Gpu.shade(0) && !gpu.Gpu.stand_in(1, 2) && !gpu.Gpu.finish_with(0)
     assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0 }])
     assert gpu.Gpu.surface(6, target, false, size, white, size, white)
     defer gpu.Gpu.close()
@@ -36,7 +36,9 @@ priv fn numbered_shaders() needs { gpu.Gpu } {
     // Build all three on other threads. The frame waits for them and draws the same.
     assert gpu.Gpu.prepare([])
     assert !gpu.Gpu.prepare([gpu.Pipeline { shader: gpu.FRAGMENT_SHADERS }])
-    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0, input: 3 }])
+    // This session has no pass after the scene.
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0, input: gpu.INPUT_POST }]) && !gpu.Gpu.finish_with(1)
+    assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0, input: 4 }])
     assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 0, premultiplied: 3 }])
     assert !gpu.Gpu.prepare([gpu.Pipeline { shader: 1, input: gpu.INPUT_RIGID }])
     assert gpu.error_text().contains("the session has none")
@@ -62,6 +64,12 @@ priv fn numbered_shaders() needs { gpu.Gpu } {
     let beyond = near
     beyond.shader = gpu.FRAGMENT_SHADERS
     assert !gpu.Gpu.spans([beyond])
+    two_pixels([255, 0, 0, 0, 0, 255])
+    // Shader 1 stands in for 2 and closes the hole, but nothing stands in for a stand-in.
+    assert gpu.Gpu.stand_in(2, 1) && gpu.Gpu.stand_in(1, 0)
+    two_pixels([0, 255, 0, 0, 255, 0])
+    assert !gpu.Gpu.stand_in(gpu.FRAGMENT_SHADERS, 0) && !gpu.Gpu.stand_in(0, gpu.FRAGMENT_SHADERS)
+    assert gpu.Gpu.stand_in(2, 2) && gpu.Gpu.stand_in(1, 1)
     two_pixels([255, 0, 0, 0, 0, 255])
     // A missing file fails the frame by name and leaves the scene usable.
     assert gpu.Gpu.shade(3)

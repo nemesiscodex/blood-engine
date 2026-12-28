@@ -15,4 +15,7 @@ void main() {
     vec4 b = texture(second, at);
     vec4 a = texture(first, at);
     color = vec4(a.r * 0.25 + b.r, a.g + b.g * 0.25, a.b + b.b + b.a * data[VEC4S - 1].w, 1) * a.a;
+#ifdef SWAPPED
+    color = color.bgra;
+#endif
 }
