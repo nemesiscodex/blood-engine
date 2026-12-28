@@ -1,0 +1,184 @@
+namespace compress
+
+// The BC7 decoder for all eight block modes. Ported to Blood from bc7decomp in
+// bc7enc_rdo by Richard Geldreich, Jr., MIT license or public domain: see bc7enc/LICENSE.
+//
+// A block is one 128-bit number read from its low end: the mode as that many zeros and a
+// one, then the partition, the rotation, the index selection, the endpoints one channel at
+// a time, the parity bits and one index per pixel. The first pixel of each subset, its
+// anchor, stores one index bit less.
+
+/// How one mode divides its 128 bits.
+priv struct Layout {
+    subsets: u64
+    partition_bits: u64
+    rotation_bits: u64
+    selection_bits: u64
+    color_bits: u64
+    alpha_bits: u64
+    /// Parity bits per endpoint, or one that both endpoints of a subset share.
+    endpoint_parity: u64
+    shared_parity: u64
+    index_bits: u64
+    /// Bits of the second index set, which modes 4 and 5 have.
+    second_bits: u64
+}
+
+priv fn layout_of(mode: u64) -> Layout {
+    match mode {
+        0 => Layout { subsets: 3, partition_bits: 4, rotation_bits: 0, selection_bits: 0, color_bits: 4, alpha_bits: 0, endpoint_parity: 1, shared_parity: 0, index_bits: 3, second_bits: 0 },
+        1 => Layout { subsets: 2, partition_bits: 6, rotation_bits: 0, selection_bits: 0, color_bits: 6, alpha_bits: 0, endpoint_parity: 0, shared_parity: 1, index_bits: 3, second_bits: 0 },
+        2 => Layout { subsets: 3, partition_bits: 6, rotation_bits: 0, selection_bits: 0, color_bits: 5, alpha_bits: 0, endpoint_parity: 0, shared_parity: 0, index_bits: 2, second_bits: 0 },
+        3 => Layout { subsets: 2, partition_bits: 6, rotation_bits: 0, selection_bits: 0, color_bits: 7, alpha_bits: 0, endpoint_parity: 1, shared_parity: 0, index_bits: 2, second_bits: 0 },
+        4 => Layout { subsets: 1, partition_bits: 0, rotation_bits: 2, selection_bits: 1, color_bits: 5, alpha_bits: 6, endpoint_parity: 0, shared_parity: 0, index_bits: 2, second_bits: 3 },
+        5 => Layout { subsets: 1, partition_bits: 0, rotation_bits: 2, selection_bits: 0, color_bits: 7, alpha_bits: 8, endpoint_parity: 0, shared_parity: 0, index_bits: 2, second_bits: 2 },
+        6 => Layout { subsets: 1, partition_bits: 0, rotation_bits: 0, selection_bits: 0, color_bits: 7, alpha_bits: 7, endpoint_parity: 1, shared_parity: 0, index_bits: 4, second_bits: 0 },
+        _ => Layout { subsets: 2, partition_bits: 6, rotation_bits: 0, selection_bits: 0, color_bits: 5, alpha_bits: 5, endpoint_parity: 1, shared_parity: 0, index_bits: 2, second_bits: 0 },
+    }
+}
+
+/// The unread bits of a block.
+@derive(Copy)
+priv struct Bits {
+    low: u64
+    high: u64
+}
+
+/// The next count bits, 0 to 63 of them.
+priv fn take(mut bits: Bits, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let value = bits.low & ((1 << count) - 1)
+    bits.low = (bits.low >> count) | (bits.high << (64 - count))
+    bits.high >>= count
+    value
+}
+
+/// The share of the second endpoint, in 64ths, that an index of 2, 3 or 4 bits selects.
+priv fn weight(bits: u64, index: u64) -> u64 {
+    if bits == 2 {
+        [0u64, 21, 43, 64][index]
+    } else if bits == 3 {
+        [0u64, 9, 18, 27, 37, 46, 55, 64][index]
+    } else {
+        [0u64, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64][index]
+    }
+}
+
+/// Widen an endpoint of 4 to 8 bits to eight by repeating its high bits.
+priv fn widen(value: u64, bits: u64) -> u64 {
+    let high = value << (8 - bits)
+    high | (high >> bits)
+}
+
+priv fn anchor(subsets: u64, partition: u64, subset: u64) -> u64 {
+    if subset == 0 { return 0 }
+    if subsets == 2 { return ANCHORS2[partition].to_u64() }
+    if subset == 1 { ANCHORS3_SECOND[partition].to_u64() } else { ANCHORS3_THIRD[partition].to_u64() }
+}
+
+/// Unpack 16 bytes into 16 RGBA pixels, 64 bytes. False, with the pixels unchanged, for a
+/// block that names no mode: its first byte is zero.
+priv fn decode_block(block: [u8], mut pixels: [u8]) -> bool {
+    let bits = Bits { low: 0, high: 0 }
+    for i in 0..8 {
+        bits.low |= block[i].to_u64() << (8 * i)
+        bits.high |= block[8 + i].to_u64() << (8 * i)
+    }
+    if bits.low & 255 == 0 { return false }
+    let mode: u64 = 0
+    while (bits.low >> mode) & 1 == 0 { mode += 1 }
+    let layout = layout_of(mode)
+    let _ = take(mut bits, mode + 1)
+    let partition = take(mut bits, layout.partition_bits)
+    let rotation = take(mut bits, layout.rotation_bits)
+    let selection = take(mut bits, layout.selection_bits)
+
+    // Two endpoints per subset, four channels each.
+    let ends = layout.subsets * 2
+    let endpoints: [u64; 24] = [0; 24]
+    for channel in 0u64..3 {
+        for e in 0..ends { endpoints[4 * e + channel] = take(mut bits, layout.color_bits) }
+    }
+    for e in 0..ends { endpoints[4 * e + 3] = take(mut bits, layout.alpha_bits) }
+    let parities = layout.endpoint_parity * ends + layout.shared_parity * layout.subsets
+    let parity = take(mut bits, parities)
+    let extra = layout.endpoint_parity + layout.shared_parity
+    for e in 0..ends {
+        let bit = if layout.shared_parity == 1 { parity >> (e / 2) & 1 } else { parity >> e & 1 }
+        for channel in 0u64..4 {
+            let stored = if channel == 3 { layout.alpha_bits } else { layout.color_bits }
+            let at = 4 * e + channel
+            endpoints[at] = if stored == 0 {
+                255
+            } else if extra == 1 {
+                widen(endpoints[at] << 1 | bit, stored + 1)
+            } else {
+                widen(endpoints[at], stored)
+            }
+        }
+    }
+
+    let first: [u64; 16] = [0; 16]
+    let second: [u64; 16] = [0; 16]
+    let subset_of: [u64; 16] = [0; 16]
+    for i in 0..16 {
+        let subset = if layout.subsets == 1 {
+            0
+        } else if layout.subsets == 2 {
+            PARTITIONS2[16 * partition + i].to_u64()
+        } else {
+            PARTITIONS3[16 * partition + i].to_u64()
+        }
+        subset_of[i] = subset
+        let short: u64 = if i == anchor(layout.subsets, partition, subset) { 1 } else { 0 }
+        first[i] = take(mut bits, layout.index_bits - short)
+    }
+    if layout.second_bits != 0 {
+        for i in 0..16 {
+            let short: u64 = if i == 0 { 1 } else { 0 }
+            second[i] = take(mut bits, layout.second_bits - short)
+        }
+    }
+
+    for i in 0..16 {
+        // Color and alpha share the first index set unless the block has a second one.
+        let color_index = first[i]
+        let color_width = layout.index_bits
+        let alpha_index = first[i]
+        let alpha_width = layout.index_bits
+        if layout.second_bits != 0 {
+            if selection == 0 {
+                alpha_index = second[i]
+                alpha_width = layout.second_bits
+            } else {
+                color_index = second[i]
+                color_width = layout.second_bits
+            }
+        }
+        let low = 8 * subset_of[i]
+        for channel in 0u64..4 {
+            let share = if channel == 3 { weight(alpha_width, alpha_index) } else { weight(color_width, color_index) }
+            let value = (endpoints[low + channel] * (64 - share) + endpoints[low + 4 + channel] * share + 32) >> 6
+            pixels[4 * i + channel] = value.to_u8()
+        }
+        if rotation != 0 {
+            let alpha = pixels[4 * i + 3]
+            pixels[4 * i + 3] = pixels[4 * i + rotation - 1]
+            pixels[4 * i + rotation - 1] = alpha
+        }
+    }
+    true
+}
+
+/// Decode BC7 blocks to RGBA, 64 bytes for each 16, as a shader reads them. .None for a
+/// length that is not whole blocks, or for a block that names no mode.
+pub fn decode_bc7(blocks: [u8]) -> Option<Vec<u8>> {
+    if blocks.len() % 16 != 0 { return .None }
+    let out = Vec.filled<u8>(blocks.len() * 4, 0)
+    for block in 0..blocks.len() / 16 {
+        if !decode_block(blocks[16 * block..16 * block + 16], mut out.items.slice_mut(64 * block, 64 * block + 64)) {
+            return .None
+        }
+    }
+    .Some(out)
+}

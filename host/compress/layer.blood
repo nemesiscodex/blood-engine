@@ -8,12 +8,11 @@ pub enum Format {
     Bc5
 }
 
-/// The BC7 encoder and decoder. Both take whole 4x4 blocks: 64 bytes of RGBA pixels against
-/// 16 encoded bytes. They return false for other lengths, and decode for an invalid block.
+/// The BC7 encoder. It takes whole 4x4 blocks: 64 bytes of RGBA pixels for every 16 encoded
+/// bytes. It returns false for other lengths.
 pub extern service Blocks {
     /// Quality 0 (fast) to 2 (best). The same input gives the same output.
     fn encode(quality: u32, pixels: [u8], mut blocks: [u8]) -> bool = "compress_encode"
-    fn decode(blocks: [u8], mut pixels: [u8]) -> bool = "compress_decode"
 }
 
 /// One encoded mip level.
@@ -32,15 +31,13 @@ priv fn encode_level(level: Image, format: Format, quality: u64) -> Vec<u8> need
 }
 
 /// What a shader reads from one encoded level, or .None for bytes that are no valid level.
-pub fn decode_level(bytes: [u8], format: Format, width: u64, height: u64) -> Option<Image> needs { Blocks } {
+pub fn decode_level(bytes: [u8], format: Format, width: u64, height: u64) -> Option<Image> {
     if bytes.len() != level_bytes(format, width, height) { return .None }
     match format {
         .Rgba8 => .Some(Image { width, height, rgba: bytes.to_vec() }),
         .Bc5 => .Some(from_blocks(decode_bc5(bytes), width, height)),
         .Bc7 => {
-            let len = bytes.len() * 4
-            let pixels = Vec.filled<u8>(len, 0)
-            if !Blocks.decode(bytes, mut pixels.items.slice_mut(0, len)) { return .None }
+            let .Some(pixels) = decode_bc7(bytes) else { return .None }
             .Some(from_blocks(pixels, width, height))
         },
     }

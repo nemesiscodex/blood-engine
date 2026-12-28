@@ -541,11 +541,12 @@ see whether another machine agrees. They come from Linux on x86-64.
 00602e338b12d5343b83dc96eb8c436892469570ae5a0209c46612e7dd4f9de7  host/target/layers3/bc5.dds
 ```
 
-BC7 encoding and decoding use four unmodified files from
-[bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) at commit
+BC7 comes from [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) at commit
 `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`, by Richard Geldreich, Jr., under the MIT
-license or public domain. [The license](compress/bc7enc/LICENSE) is stored beside them.
-It also names parts of that repository that are not included here.
+license or public domain. Encoding uses two unmodified files of it, and
+[the decoder](compress/bc7_decode.blood) is a Blood port of its `bc7decomp` that unpacks
+every block to the same bytes. [The license](compress/bc7enc/LICENSE) is stored beside
+them. It also names parts of that repository that are not included here.
 
 ### Move from two buffers to layers
 

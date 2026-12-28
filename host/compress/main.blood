@@ -120,7 +120,7 @@ priv fn u32_at(bytes: [u8], at: u64) -> u64 {
 }
 
 // The full-size level of a file that this tool wrote.
-priv fn decode_file(bytes: [u8]) -> Option<Image> needs { Blocks } {
+priv fn decode_file(bytes: [u8]) -> Option<Image> {
     if bytes.len() < 148 || u32_at(bytes, 0) != 0x20534444 || u32_at(bytes, 84) != 0x30315844 { return .None }
     let format: Format = match u32_at(bytes, 128) {
         28 => .Rgba8,

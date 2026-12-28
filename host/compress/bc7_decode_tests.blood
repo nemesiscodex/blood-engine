@@ -1,0 +1,36 @@
+namespace compress
+
+// Random blocks that cycle through the eight modes, the same on every machine.
+priv fn mixed_blocks(count: u64) -> Vec<u8> {
+    let state: u64 = 0x9E3779B97F4A7C15
+    let out = Vec.with_capacity<u8>(count * 16)
+    for index in 0..count {
+        for half in 0..2 {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            for i in 0..8 { out.push((state >> (8 * i) & 255).to_u8()) }
+        }
+        let mode = index % 8
+        let at = 16 * index
+        out[at] = ((out[at].to_u64() & (255 << (mode + 1) & 255)) | (1 << mode)).to_u8()
+    }
+    out
+}
+
+test "every BC7 mode decodes as the reference decoder does" {
+    let .Some(pixels) = decode_bc7(mixed_blocks(4096)) else { assert false; return }
+    let sum = std.hash.Xxh64.new(0)
+    sum.update(pixels)
+    // The C++ bc7decomp unpacked these blocks to the same bytes.
+    assert sum.finish() == 0xbf45b3177bd98528
+}
+
+test "BC7 rejects partial blocks and blocks without a mode" {
+    assert decode_bc7(Vec.filled<u8>(15, 1)) is .None
+    assert decode_bc7(Vec.filled<u8>(16, 0)) is .None
+    let second = mixed_blocks(2)
+    second[16] = 0
+    assert decode_bc7(second) is .None
+    assert decode_bc7([]) is .Some(_)
+}
