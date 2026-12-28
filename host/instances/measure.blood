@@ -2,6 +2,8 @@ namespace instances
 
 priv const ROUNDS: u64 = 150
 priv const WARMUP: u64 = 6
+// Frames for the host CPU alone, which is short.
+priv const CALL_ROUNDS: u64 = 600
 
 // Draw nothing, one expanded list, or instances. Every round draws one frame of each.
 priv const EMPTY: u64 = 0
@@ -187,6 +189,50 @@ priv fn measure_field(s: Shapes) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys
     true
 }
 
+// The host's own CPU for one frame of 2,000 copies: the calls and recording a frame that
+// is not shown. The GPU has finished before each, so nothing is waited for.
+priv fn measure_calls(s: Shapes) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let placed = field(10)
+    if !open_session(3, false) { return false }
+    defer gpu.Gpu.close()
+    let v = field_view()
+    if !gpu.Gpu.params(v.params) { return false }
+    if !gpu.Gpu.meshes(s.meshes, s.vertices, s.indices, s.skins, placed.len().to_u32(), EEL_JOINTS.to_u32()) { return false }
+    if !gpu.Gpu.instances(placed) { return false }
+    let chosen = Selection { visible: [], casters: [] }
+    choose(v, placed, mut chosen)
+    let moved = [placed[0]]
+    // With a new selection the host groups the draws again. Without one it only records.
+    for selects in [true, false] {
+        let times = Vec.with_capacity<f64>(CALL_ROUNDS)
+        let allocations: u64 = 0
+        for round in 0..WARMUP + CALL_ROUNDS {
+            if !gpu.Gpu.finish() { return false }
+            let before = std.perf.heap_allocs()
+            let start = std.sys.Clock.now()
+            if selects {
+                if !gpu.Gpu.patch_instances(0, moved) || !gpu.Gpu.visible(chosen.visible) ||
+                    !gpu.Gpu.visible_casters(chosen.casters) { return false }
+            }
+            if !gpu.Gpu.frame_hidden(true) { return false }
+            let done = std.sys.Clock.now()
+            if round >= WARMUP {
+                allocations += std.perf.heap_allocs() - before
+                times.push((done - start).to_f64() / 1_000_000.0)
+            }
+        }
+        let name = if selects { "new selection" } else { "same selection" }
+        std.sys.Stdio.write_out("  2,000 copies, $name, host CPU ms per frame: ${thousandths(percentile(times, 50))} (${thousandths(percentile(times, 10))} to ${thousandths(percentile(times, 90))}), $allocations allocations in $CALL_ROUNDS frames, ${chosen.visible.len()} in view, ${chosen.casters.len()} casting\n")?
+    }
+    true
+}
+
+priv fn thousandths(x: f64) -> str {
+    let value = std.f64.round(x * 1000.0).to_u64()
+    let zeros = if value % 1000 < 10 { "00" } else if value % 1000 < 100 { "0" } else { "" }
+    "${value / 1000}.$zeros${value % 1000}"
+}
+
 priv fn measure() -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let s = shapes()?
     std.sys.Stdio.write_out("$WIDTH x $HEIGHT, $ROUNDS rounds per pass, each value is median (10% to 90%)\n")?
@@ -195,7 +241,7 @@ priv fn measure() -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Stdio } fails 
     std.sys.Stdio.write_out("scenery: 7000 copies of $RING_MESHES meshes\n")?
     for pass in 1..4 {
         std.sys.Stdio.write_out("pass $pass\n")?
-        if !measure_eels(s)? || !measure_field(s)? { return false }
+        if !measure_eels(s)? || !measure_field(s)? || !measure_calls(s)? { return false }
     }
     true
 }

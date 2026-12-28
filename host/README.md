@@ -1153,6 +1153,11 @@ times include the picture readback, which the empty frame shows alone. When the
 empty frame's 90% value is far above its 10% value, another program used the GPU.
 Then compare the values marked quiet, or close that program and repeat.
 
+Each pass ends with the host's own CPU time for a frame of 2,000 copies that is not
+shown, with and without a new selection, and the heap allocations Blood made meanwhile.
+On one Linux desktop that was 0.050 ms with a new selection, 0.039 ms without one and
+no allocations.
+
 A few silhouette pixels can differ because the CPU and GPU round transforms
 differently. `./host/check` compares scenes whose transforms are exact and
 requires identical bytes.
