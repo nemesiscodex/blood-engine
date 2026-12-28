@@ -556,9 +556,10 @@ pub extern service Gpu {
     /// a second. Draw one frame with each while loading. A missing file fails that frame and
     /// changes nothing. Rejects other sessions and larger numbers.
     fn shade(shader: u32) -> bool = "gpu_shade"
-    /// Start compiling these fragment shaders on several threads and return at once. Loading can go
-    /// on meanwhile. The first frame that draws waits for all of them, so nothing compiles later in
-    /// the middle of play. Call it after textures, tables and meshes, because those load the
+    /// Start compiling these fragment shaders on several threads and return at once, the first ones
+    /// first. Loading can go on meanwhile, and so can frames: one that draws waits only for the
+    /// shaders it draws with, so name those first that the next frame needs. Another call waits for
+    /// all of the last one. Call it after textures, tables and meshes, because those load the
     /// fragment shaders again. Ways that are ready already cost nothing.
     /// Reject other sessions, unknown shaders and inputs, and skinned or rigid ways without meshes.
     /// A shader that does not compile fails the frame that draws with it.

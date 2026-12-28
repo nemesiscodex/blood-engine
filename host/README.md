@@ -392,8 +392,9 @@ with `#ifdef` can build them all.
 - **Leave out what a scene cannot show.** Constants let the compiler drop whole branches.
 - **Compile them while loading.** The first frame with a new shader compiles it, which can take a second. Name
   all of them in `gpu.Gpu.prepare` once the textures, tables and meshes are in place. It compiles on several
-  threads while loading goes on, and the first frame waits for the rest. To keep a loading picture moving
-  instead, draw it until `gpu.Gpu.prepared()` is 1:
+  threads, in that order, and a frame waits only for the shaders it draws with. To keep a loading picture
+  moving instead, draw it until `gpu.Gpu.prepared()` is 1. Then a second call can name what comes later, and
+  compile it behind the scene that is already drawn.
 
   ```blood
   assert gpu.Gpu.prepare([

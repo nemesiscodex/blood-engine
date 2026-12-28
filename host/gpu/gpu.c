@@ -137,25 +137,36 @@ static void release_picture(void) {
     gpu.picture_download = NULL;
 }
 
-// Threads that compile fragment shaders, one shader each at a time. They write only the slots of
-// their own shader, and nothing else touches those until builders_join.
+// Threads that compile fragment shaders, one way of one shader each at a time. Whatever belongs to a
+// shader with ways left is theirs. The frame loop reads the rest meanwhile.
 static struct {
     SDL_Thread *threads[MAX_BUILDERS];
     int count;
-    SDL_AtomicInt next, done; // The next shader to take, and the ways that are over, built or not.
-    SDL_AtomicInt stop;       // Take no further way.
+    SDL_Mutex *queue;               // Guards taken.
+    SDL_Mutex *opening[FRAGMENTS];  // Only one thread loads a shader, and the others with its ways wait.
+    SDL_AtomicInt left[FRAGMENTS];  // Ways of each shader that are not over, built or failed.
+    SDL_AtomicInt done, stop;       // Ways that are over, and whether to begin another.
     Way *ways;
+    bool *taken;
     size_t way_count;
-    Uint32 order[FRAGMENTS];
-    int shaders;
 } builders;
 
-// Wait until no thread builds. Call it before reading or releasing any shader or pipeline.
+// Wait until no thread builds. Call it before releasing any shader or pipeline.
 static void builders_join(void) {
     for (int i = 0; i < builders.count; ++i) SDL_WaitThread(builders.threads[i], NULL);
     builders.count = 0;
+    builders.way_count = 0;
     SDL_free(builders.ways);
+    SDL_free(builders.taken);
     builders.ways = NULL;
+    builders.taken = NULL;
+    for (int i = 0; i < FRAGMENTS; ++i) {
+        SDL_DestroyMutex(builders.opening[i]);
+        builders.opening[i] = NULL;
+        SDL_SetAtomicInt(&builders.left[i], 0);
+    }
+    SDL_DestroyMutex(builders.queue);
+    builders.queue = NULL;
 }
 
 // The same for a scene that goes away. It waits only for what a driver has in its hands.
@@ -924,28 +935,49 @@ static Uint32 params_bytes(void) {
     return gpu.target.uniform_vec4s * 4 * sizeof(float);
 }
 
-// Build every way of one shader that is not there yet. A failure leaves its slot empty, and the
-// first frame that needs it tries again and reports why.
+// Take the first way nobody has, of any shader or only of this one. False when there is none.
+static bool take_way(const Uint32 *only, Way *way) {
+    bool found = false;
+    SDL_LockMutex(builders.queue);
+    for (size_t i = 0; i < builders.way_count && !found && !SDL_GetAtomicInt(&builders.stop); ++i) {
+        if (builders.taken[i] || (only && builders.ways[i].shader != *only)) continue;
+        builders.taken[i] = found = true;
+        *way = builders.ways[i];
+    }
+    SDL_UnlockMutex(builders.queue);
+    return found;
+}
+
+// Build a way unless it is there. A failure leaves its slot empty, and the first frame that needs it
+// tries again and reports why.
+static void build_way(Way way) {
+    Uint32 fragment = way.shader;
+    SDL_LockMutex(builders.opening[fragment]);
+    bool opened = open_fragment(fragment);
+    SDL_UnlockMutex(builders.opening[fragment]);
+    if (opened) {
+        int mode = gpu.target.prepass && !way.premultiplied && gpu.whole[fragment] ? DEPTH_EQUAL : DEPTH_LESS;
+        SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[way.input][fragment][way.premultiplied][way.cull_back][mode];
+        if (!*slot) *slot = main_pipeline((int)way.input, fragment, way.premultiplied, way.cull_back, mode);
+    }
+    SDL_AddAtomicInt(&builders.left[fragment], -1);
+    SDL_AddAtomicInt(&builders.done, 1);
+}
+
 static int SDLCALL build_ways(void *unused) {
     (void)unused;
-    for (int i; (i = SDL_AddAtomicInt(&builders.next, 1)) < builders.shaders;) {
-        Uint32 fragment = builders.order[i];
-        if (SDL_GetAtomicInt(&builders.stop)) break;
-        bool opened = open_fragment(fragment);
-        for (size_t w = 0; w < builders.way_count; ++w) {
-            Way way = builders.ways[w];
-            if (way.shader != fragment) continue;
-            if (SDL_GetAtomicInt(&builders.stop)) return 0;
-            if (opened) {
-                bool cull = gpu.cull_back || way.cull_back;
-                int mode = gpu.target.prepass && !way.premultiplied && gpu.whole[fragment] ? DEPTH_EQUAL : DEPTH_LESS;
-                SDL_GPUGraphicsPipeline **slot = &gpu.pipeline[way.input][fragment][way.premultiplied][cull][mode];
-                if (!*slot) *slot = main_pipeline((int)way.input, fragment, way.premultiplied, cull, mode);
-            }
-            SDL_AddAtomicInt(&builders.done, 1);
-        }
-    }
+    Way way;
+    while (take_way(NULL, &way)) build_way(way);
     return 0;
+}
+
+// Wait until no thread has anything of this shader in its hands. This thread takes what nobody began.
+static void await_shader(Uint32 fragment) {
+    if (!builders.count) return;
+    Way way;
+    while (take_way(&fragment, &way)) build_way(way);
+    while (SDL_GetAtomicInt(&builders.left[fragment]) > 0) SDL_DelayNS(200000);
+    if ((size_t)SDL_GetAtomicInt(&builders.done) == builders.way_count) builders_join();
 }
 
 bool gpu_prepare(const Way *ways, size_t count) {
@@ -960,26 +992,35 @@ bool gpu_prepare(const Way *ways, size_t count) {
     }
     builders_join();
     if (!count) return true;
-    builders.ways = SDL_malloc(count * sizeof(*ways));
-    if (!builders.ways) return SDL_OutOfMemory();
-    SDL_memcpy(builders.ways, ways, count * sizeof(*ways));
-    builders.way_count = count;
-    builders.shaders = 0;
-    SDL_SetAtomicInt(&builders.next, 0);
     SDL_SetAtomicInt(&builders.done, 0);
-    bool listed[FRAGMENTS] = { false };
-    for (size_t i = 0; i < count; ++i)
-        if (!listed[ways[i].shader]) {
-            listed[ways[i].shader] = true;
-            builders.order[builders.shaders++] = ways[i].shader;
-        }
+    builders.ways = SDL_malloc(count * sizeof(*ways));
+    builders.taken = SDL_calloc(count, sizeof(bool));
+    builders.queue = SDL_CreateMutex();
+    bool made = builders.ways && builders.taken && builders.queue;
+    for (size_t i = 0; made && i < count; ++i) {
+        Way way = ways[i];
+        // Two threads never build the same pipeline.
+        way.cull_back = gpu.cull_back || way.cull_back;
+        bool listed = false;
+        for (size_t k = 0; k < builders.way_count && !listed; ++k)
+            listed = SDL_memcmp(&builders.ways[k], &way, sizeof(way)) == 0;
+        if (listed) continue;
+        builders.ways[builders.way_count++] = way;
+        SDL_AddAtomicInt(&builders.left[way.shader], 1);
+        if (!builders.opening[way.shader]) made = (builders.opening[way.shader] = SDL_CreateMutex()) != NULL;
+    }
+    if (!made) {
+        builders_join();
+        return error("shader threads");
+    }
     // Leave a core to whoever loads meanwhile.
-    int threads = SDL_clamp(SDL_GetNumLogicalCPUCores() - 1, 1, SDL_min(MAX_BUILDERS, builders.shaders));
+    int threads = SDL_clamp(SDL_GetNumLogicalCPUCores() - 1, 1, (int)SDL_min(MAX_BUILDERS, builders.way_count));
     for (int i = 0; i < threads; ++i) {
         SDL_Thread *thread = SDL_CreateThread(build_ways, "shaders", NULL);
         if (thread) builders.threads[builders.count++] = thread;
     }
     // Without a thread the first frame builds what it needs, as if nobody had asked.
+    if (!builders.count) builders_join();
     return true;
 }
 
@@ -1685,8 +1726,8 @@ static SDL_GPUGraphicsPipeline **pipeline_slot(int input, Uint32 fragment, Uint3
 }
 
 static bool ensure_pipeline(int input, Uint32 fragment, Uint32 blend, bool cull_back, bool depth) {
-    if (builders.count) builders_join();
     Uint32 used = fragment ? fragment : gpu.shade;
+    await_shader(used);
     if (!open_fragment(used)) return false;
     bool cull = gpu.cull_back || cull_back;
     int mode = depth_mode(used, blend, depth);

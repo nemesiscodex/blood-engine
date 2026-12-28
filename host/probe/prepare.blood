@@ -3,7 +3,8 @@ namespace probe
 /// What slow_pipelines.c adds to each pipeline.
 const SLOW_MS: u64 = 200
 
-/// Twelve ways of the three shaders beside this program, and four of one that has no file.
+/// Twelve ways of the three shaders beside this program, and four of one that has no file. With at most eight threads the
+/// twelve take two rounds.
 priv fn sixteen_ways() -> Vec<gpu.Pipeline> {
     let ways: Vec<gpu.Pipeline> = []
     for shader in 0u32..4 {
@@ -21,7 +22,7 @@ priv fn scene_to_prepare() needs { gpu.Gpu } {
     full_triangle(mut data, 0.25)
     let params = Vec.filled<f32>(32, 0.0)
     params[0] = 1.0
-    assert gpu.Gpu.surface(3, target, false, size, white, size, white)
+    assert gpu.Gpu.surface_no_cull(3, target, false, size, white, size, white)
     assert gpu.Gpu.upload(data) && gpu.Gpu.params(params)
 }
 
@@ -60,12 +61,12 @@ priv fn prepared_shaders(slow: bool) needs { gpu.Gpu, std.sys.Clock } {
         longest = std.num.max(longest, milliseconds(last))
         last = std.sys.Clock.now()
     }
-    // A slow shader holds up no frame. Each one has four ways here, one after the other, so waiting for it takes 800 ms.
-    if slow { assert frames > 20 && steps >= 4 && longest < 2 * SLOW_MS }
+    // A slow pipeline holds up no frame.
+    if slow { assert frames > 20 && steps >= 2 && longest < SLOW_MS }
     // Nothing is left to compile, so the first frame comes at once and is the same as ever.
     let began = std.sys.Clock.now()
     two_pixels([255, 0, 0, 255, 0, 0])
-    if slow { assert milliseconds(began) < 2 * SLOW_MS }
+    if slow { assert milliseconds(began) < SLOW_MS }
     assert gpu.Gpu.shade(1)
     two_pixels([0, 255, 0, 0, 255, 0])
     // The shader without a file fails the frame that draws with it, by name, as without prepare.
@@ -74,7 +75,25 @@ priv fn prepared_shaders(slow: bool) needs { gpu.Gpu, std.sys.Clock } {
     assert !gpu.Gpu.frame(true, mut rgb.items.slice_mut(0, 6))
     assert gpu.error_text().contains("surface_3")
 
-    // Leaving in the middle waits for one pipeline of each thread, not for the four of its shader.
+    // A frame waits for its own shader and not for the second round of the others.
+    assert gpu.Gpu.unload()
+    scene_to_prepare()
+    assert gpu.Gpu.prepare(sixteen_ways())
+    two_pixels([255, 0, 0, 255, 0, 0])
+    if slow { assert gpu.Gpu.prepared() < 1.0 }
+    two_pixels([255, 0, 0, 255, 0, 0])
+    // Nor for its turn: the shader at the end of the list comes before what nobody has begun.
+    let last_first = sixteen_ways()
+    last_first.reverse()
+    assert gpu.Gpu.unload()
+    scene_to_prepare()
+    assert gpu.Gpu.prepare(last_first)
+    two_pixels([255, 0, 0, 255, 0, 0])
+    while gpu.Gpu.prepared() < 1.0 { two_pixels([255, 0, 0, 255, 0, 0]) }
+    assert gpu.Gpu.shade(1)
+    two_pixels([0, 255, 0, 0, 255, 0])
+
+    // Leaving in the middle waits for one pipeline of each thread.
     for leave in 0..3 {
         assert gpu.Gpu.unload()
         scene_to_prepare()
@@ -85,8 +104,9 @@ priv fn prepared_shaders(slow: bool) needs { gpu.Gpu, std.sys.Clock } {
             // Without waiting for prepared, the first frame waits by itself.
             two_pixels([255, 0, 0, 255, 0, 0])
         }
-        if leave < 2 { assert milliseconds(left) < 2 * SLOW_MS }
-        assert gpu.Gpu.prepared() == 1.0
+        // Both rounds would take twice as long.
+        if slow && leave < 2 { assert milliseconds(left) < SLOW_MS + 3 * SLOW_MS / 4 }
+        if leave < 2 { assert gpu.Gpu.prepared() == 1.0 }
         if leave == 1 { blue_scene() }
     }
 }
