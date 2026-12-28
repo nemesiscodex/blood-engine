@@ -1,0 +1,437 @@
+namespace recordcheck
+
+// The tests of ./record-check. They drive a recorder as a program, the Blood one and then
+// gpu/record.py, so both answer to the same checks. The script sets RECORDER to the command
+// of each in turn, one word per line. This package is outside the workspace, because these
+// tests need FFmpeg.
+
+priv const WIDTH: u64 = 160
+priv const HEIGHT: u64 = 90
+priv const FLASH: u64 = 20
+priv const RIGHT: u64 = 30
+
+priv fn colour(index: u64) -> [u8; 3] {
+    if index == FLASH { return [255, 255, 255] }
+    let colours: [[u8; 3]; 4] = [[200, 40, 40], [40, 200, 40], [40, 40, 200], [200, 200, 40]]
+    colours[index % 4]
+}
+
+priv fn video_bytes() -> u64 { WIDTH * HEIGHT * 3 }
+
+priv fn packet_bytes(fps: u64, channels: u64) -> u64 { video_bytes() + SAMPLE_RATE / fps * channels * 2 }
+
+// A 1 kHz square wave for one frame. A level of 0 keeps that channel silent.
+priv fn push_square(mut out: Vec<u8>, samples: u64, levels: [i64]) {
+    for sample in 0..samples {
+        for level in levels {
+            let value = if sample % 48 < 24 { -level } else { level }
+            let bits = (value + 65536) % 65536
+            out.push((bits % 256).to_u8())
+            out.push((bits / 256).to_u8())
+        }
+    }
+}
+
+// The packets of a clip that flashes white with the first sound. Stereo sounds the right
+// channel later.
+priv fn packets(frames: u64, fps: u64, stereo: bool) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let samples = SAMPLE_RATE / fps
+    let channels: u64 = if stereo { 2 } else { 1 }
+    for index in 0..frames {
+        let rgb = colour(index)
+        for _ in 0..WIDTH * HEIGHT {
+            for c in 0..3 { out.push(rgb[c]) }
+        }
+        if index == FLASH {
+            if stereo { push_square(mut out, samples, [8000, 0]) } else { push_square(mut out, samples, [8000]) }
+        } else if stereo && index == RIGHT {
+            push_square(mut out, samples, [0, 8000])
+        } else {
+            for _ in 0..samples * channels * 2 { out.push(0) }
+        }
+    }
+    out
+}
+
+priv struct Ran {
+    status: u8
+    stdout: Vec<u8>
+    stderr: str
+}
+
+priv fn words(items: [str]) -> Vec<str> { [item.clone() for item in items] }
+
+// Run a program to its end with this text on its stdin.
+priv fn run(argv: [str], input: str) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    // A program that rejects its arguments may exit before it reads.
+    let _: Option<()> = try child.write_all(std.bytes.of_str(input))
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    while child.read_stdout_some(mut out)? != 0 {}
+    let errors = std.bytes.Bytes.new()
+    while child.read_stderr_some(mut errors)? != 0 {}
+    let .Some(exit) = child.wait_within(120_000_000_000)? else { assert false; return Ran { status: 255, stdout: [], stderr: "still running" } }
+    let status: u8 = match exit {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 255,
+    }
+    Ran { status, stdout: out.view_of().to_vec(), stderr: std.sys.decode_utf8_lossy(errors.view_of().to_vec()) }
+}
+
+priv fn discard(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _: Option<()> = try std.r#test.TempDir.close(move dir)
+}
+
+/// A directory with the recorder to test, a place for fake tools and a previous movie.
+priv struct Rig {
+    recorder: Vec<str>
+    root: str
+}
+
+priv fn rig(root: str) -> Rig needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Env.var("RECORDER") ?? ""
+    // Set by ./record-check.
+    assert !text.is_empty()
+    std.sys.Fs.create_dir("$root/bin")?
+    std.sys.Fs.create_dir("$root/movies")?
+    std.sys.write_text("$root/movies/out.mp4", "previous")?
+    Rig { recorder: words(text.split("\n")), root: root.clone() }
+}
+
+priv fn movie(b: Rig) -> str { "${b.root}/movies/out.mp4" }
+
+// The recorder's command line with the fake tools first on PATH.
+priv fn command(b: Rig, options: [str], producer: [str]) -> Vec<str> {
+    let argv = words(["sh", "-c", "PATH=\"$$1:$$PATH\"; export PATH; shift; exec \"$$@\"", "sh"])
+    argv.push("${b.root}/bin")
+    for word in b.recorder { argv.push(word.clone()) }
+    for word in options { argv.push(word.clone()) }
+    argv.push("--")
+    for word in producer { argv.push(word.clone()) }
+    argv
+}
+
+priv fn options(b: Rig, size: str, fps: str, channels: str) -> Vec<str> {
+    let out = words(["--size", size.clone(), "--fps", fps.clone(), "--out"])
+    out.push(movie(b))
+    if !channels.is_empty() {
+        out.push("--channels")
+        out.push(channels.clone())
+    }
+    out
+}
+
+priv fn standard(b: Rig, fps: str, channels: str) -> Vec<str> { options(b, "${WIDTH}x$HEIGHT", fps, channels) }
+
+priv fn write_packets(b: Rig, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${b.root}/$name"
+    std.sys.Fs.write(path, bytes)?
+    path
+}
+
+priv fn assert_rejected(b: Rig, ran: Ran, message: str, status: u8) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    std.r#test.assert_msg(ran.status == status && ran.stdout.is_empty(), "status ${ran.status}: ${ran.stderr}")
+    std.r#test.assert_msg(ran.stderr.contains(message), "expected '$message' in: ${ran.stderr}")
+    std.r#test.assert_msg(!ran.stderr.contains("Traceback"), ran.stderr)
+    let entries = std.sys.Fs.list("${b.root}/movies")?
+    std.r#test.assert_msg(entries.len() == 1 && entries[0].name == "out.mp4", "left files beside the output")
+    assert std.sys.Fs.read_text(movie(b))? == "previous"
+}
+
+priv fn decode(path: str, extra: [str]) -> Vec<u8> needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let argv = words(["ffmpeg", "-v", "error", "-i", path.clone()])
+    for word in extra { argv.push(word.clone()) }
+    argv.push("pipe:1")
+    let ran = run(argv, "")?
+    std.r#test.assert_msg(ran.status == 0, ran.stderr)
+    ran.stdout.clone()
+}
+
+priv fn near(a: u64, b: u64, delta: u64) -> bool { std.num.max(a, b) - std.num.min(a, b) <= delta }
+
+priv fn check_recording(b: Rig, fps: u64, channels: str, scripted: bool) needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let stereo = channels == "2"
+    let count: u64 = if stereo { 2 } else { 1 }
+    let clip = write_packets(b, "clip-$fps-$count", packets(45, fps, stereo))?
+    let ran = if scripted {
+        // The producer inherits stdin, as a scripted playback would read it.
+        let size = packet_bytes(fps, count)
+        let script = "read n; head -c $((n * $size)) \"$1\""
+        run(command(b, standard(b, "$fps", channels), ["sh", "-c", script.clone(), "sh", clip.clone()]), "45\n")?
+    } else {
+        run(command(b, standard(b, "$fps", channels), ["cat", clip.clone()]), "")?
+    }
+    std.r#test.assert_msg(ran.status == 0 && ran.stderr.is_empty(), "status ${ran.status}: ${ran.stderr}")
+    let lines: u64 = 0
+    for byte in ran.stdout { if byte == '\n' { lines += 1 } }
+    assert lines == 1
+    let report = std.json.Cursor.new(ran.stdout)
+    assert report.field("path")?.as_str()? == movie(b)
+    assert report.field("frames")?.as_u64()? == 45
+    let expected = 45.0 / fps.to_f64()
+    assert std.f64.abs(report.field("seconds")?.as_f64()? - expected) <= 0.0005
+    assert report.field("elapsed_seconds")?.as_f64()? > 0.0
+    let entries = std.sys.Fs.list("${b.root}/movies")?
+    assert entries.len() == 1 && entries[0].name == "out.mp4"
+
+    let video = decode(movie(b), ["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgb24"])?
+    assert video.len() == 45 * video_bytes()
+    for index in 0u64..45 {
+        let center = index * video_bytes() + (HEIGHT / 2 * WIDTH + WIDTH / 2) * 3
+        for c in 0..3 {
+            std.r#test.assert_msg(near(video[center + c].to_u64(), colour(index)[c].to_u64(), 6), "frame $index")
+        }
+    }
+    let sound = decode(movie(b), ["-map", "0:a", "-f", "s16le"])?
+    let total = sound.len() / 2 / count
+    assert near(total, 45 * SAMPLE_RATE / fps, 1024)
+    for side in 0..count {
+        let start = if side == 0 { FLASH } else { RIGHT }
+        let first = std.u64.MAX
+        let last: u64 = 0
+        for i in 0..total {
+            let at = 2 * (i * count + side)
+            let bits = sound[at].to_u64() + 256 * sound[at + 1].to_u64()
+            let level = std.num.min(bits, 65536 - bits)
+            if level > 4000 {
+                if first == std.u64.MAX { first = i }
+                last = i
+            }
+        }
+        std.r#test.assert_msg(first != std.u64.MAX, "silent channel $side")
+        assert near(first, start * SAMPLE_RATE / fps, 240)
+        assert near(last, (start + 1) * SAMPLE_RATE / fps, 240)
+    }
+}
+
+test "records every frame in order and in sync" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        check_recording(b, 30, "", false)?
+        check_recording(b, 48, "1", true)?
+        check_recording(b, 30, "2", false)?
+    }
+}
+
+test "failed input keeps the previous file" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let five = write_packets(b, "five", packets(5, 30, false))?
+        let none = write_packets(b, "none", [])?
+        let packet = packet_bytes(30, 1)
+        let short_video = packets(5, 30, false)
+        for _ in 0..100 { short_video.push(0) }
+        let short_video_file = write_packets(b, "short-video", short_video)?
+        let short_audio = packets(5, 30, false)
+        for _ in 0..packet - 2 { short_audio.push(0) }
+        let short_audio_file = write_packets(b, "short-audio", short_audio)?
+
+        let fail = "cat \"$1\"; exit 7"
+        for clip in [five.clone(), none.clone()] {
+            let ran = run(command(b, standard(b, "30", ""), ["sh", "-c", fail.clone(), "sh", clip.clone()]), "")?
+            assert_rejected(b, ran, "producer failed with status 7", 1)?
+        }
+        let ran = run(command(b, standard(b, "30", ""), ["cat", none.clone()]), "")?
+        assert_rejected(b, ran, "producer wrote no frames", 1)?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", short_video_file.clone()]), "")?
+        assert_rejected(b, ran, "packet 5 is truncated: got 100 of $packet bytes", 1)?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", short_audio_file.clone()]), "")?
+        assert_rejected(b, ran, "packet 5 is truncated: got ${packet - 2} of $packet bytes", 1)?
+        let ran = run(command(b, standard(b, "30", ""), ["./missing-producer"]), "")?
+        assert_rejected(b, ran, "cannot run ./missing-producer", 1)?
+    }
+}
+
+test "stereo requires complete pairs" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let packet = packet_bytes(30, 2)
+        let short = packets(5, 30, true)
+        for _ in 0..packet - 2 { short.push(0) }
+        let short_file = write_packets(b, "short-stereo", short)?
+        let ran = run(command(b, standard(b, "30", "2"), ["cat", short_file.clone()]), "")?
+        assert_rejected(b, ran, "packet 5 is truncated: got ${packet - 2} of $packet bytes", 1)?
+        let mono = write_packets(b, "mono", packets(1, 30, false))?
+        let ran = run(command(b, standard(b, "30", "2"), ["cat", mono.clone()]), "")?
+        assert_rejected(b, ran, "packet 0 is truncated: got ${packet - 3200} of $packet bytes", 1)?
+        let stereo = write_packets(b, "stereo", packets(1, 30, true))?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", stereo.clone()]), "")?
+        assert_rejected(b, ran, "packet 1 is truncated: got 3200 of ${packet - 3200} bytes", 1)?
+    }
+}
+
+// The real FFmpeg, for fake ones to call.
+priv fn real_ffmpeg() -> str needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let ran = run(["sh", "-c", "command -v ffmpeg"], "")?
+    std.r#test.assert_msg(ran.status == 0, "no ffmpeg on PATH")
+    std.text.from_utf8_slice(ran.stdout)?.trim().clone()
+}
+
+priv fn fake_ffmpeg(b: Rig, script: str) needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let path = "${b.root}/bin/ffmpeg"
+    std.sys.write_text(path, "#!/bin/sh\n$script\n")?
+    assert run(["chmod", "755", path.clone()], "")?.status == 0
+}
+
+test "rejects wrong encoded audio" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let real = real_ffmpeg()?
+        let clip = write_packets(b, "stereo", packets(30, 30, true))?
+        let cases: [(u64, u64, str, str); 3] = [
+            (1, 48000, "1", "expected 2-channel AAC at 48000 Hz"),
+            (2, 44100, "1", "expected 2-channel AAC at 48000 Hz"),
+            (2, 48000, "0.5", "encoded audio does not match 1.0 seconds"),
+        ]
+        for i in 0..3 {
+            let (channels, rate, seconds, message) = cases[i].clone()
+            // Preserve the video but put in a valid AAC track with one wrong property.
+            let other = "case \" $* \" in *\" aac \"*) ;; *) exec \"$real\" \"$@\";; esac\nfor out; do :; done\nwhile [ \"$1\" != \"-i\" ]; do shift; done\n"
+            let swap = "exec \"$real\" -v error -i \"$2\" -f lavfi -i anullsrc=r=$rate:d=$seconds -c:v copy -c:a aac -ac $channels \"$$out\""
+            fake_ffmpeg(b, "$other$swap")?
+            let ran = run(command(b, standard(b, "30", "2"), ["cat", clip.clone()]), "")?
+            assert_rejected(b, ran, message, 1)?
+        }
+    }
+}
+
+test "failed encoders keep the previous file" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let real = real_ffmpeg()?
+        // Far more input than a pipe holds, so the producer is blocked when encoding fails.
+        let many = write_packets(b, "many", packets(500, 30, false))?
+        let five = write_packets(b, "five", packets(5, 30, false))?
+        fake_ffmpeg(b, "exit 3")?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", many.clone()]), "")?
+        assert_rejected(b, ran, "video encoder failed with status 3", 1)?
+        let pass = "exec \"$real\" \"$@\""
+        fake_ffmpeg(b, "case \" $* \" in *\" aac \"*) exit 4;; esac\n$pass")?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", five.clone()]), "")?
+        assert_rejected(b, ran, "audio encoder failed with status 4", 1)?
+        fake_ffmpeg(b, "case \" $* \" in *\" aac \"*) exec sleep 60;; esac\n$pass")?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", five.clone()]), "")?
+        assert_rejected(b, ran, "audio encoder did not finish within 10 seconds", 1)?
+        // A successful encoder that loses frames must not be trusted.
+        let lose = "for out; do :; done\ncat >/dev/null\nexec \"$real\" -v error -f lavfi -i color=s=${WIDTH}x$HEIGHT:r=30:d=0.1 -pix_fmt yuv420p -y \"$$out\""
+        fake_ffmpeg(b, "case \" $* \" in *\" aac \"*) $pass;; esac\n$lose")?
+        let ran = run(command(b, standard(b, "30", ""), ["cat", five.clone()]), "")?
+        assert_rejected(b, ran, "does not match 5 input frames", 1)?
+    }
+}
+
+// Start a recording, wait until the process that hangs has written its PID to started, send
+// the recorder a signal and return its exit status. The hung process must be gone, and the
+// previous movie must be all that is left beside the output.
+priv fn stop(b: Rig, argv: [str], started: str, signal: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let spawn = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let recorder = std.sys.spawn_io(cmd, spawn)?
+    defer std.sys.IoChild.abort(move recorder)
+    let deadline = std.perf.now_ns() + 20_000_000_000
+    let hung = ""
+    while hung.is_empty() {
+        std.r#test.assert_msg(std.perf.now_ns() < deadline, "nothing hung")
+        std.sys.Clock.sleep(std.time.nanos(10_000_000))
+        let read: Option<str> = try std.sys.Fs.read_text(started)
+        let text = read ?? ""
+        if text.ends_with("\n") { hung = text.trim().clone() }
+    }
+    // Let the recorder reach the call that waits for the hung process.
+    std.sys.Clock.sleep(std.time.nanos(200_000_000))
+    std.r#test.assert_msg(run(["kill", "-s", signal.clone(), "${recorder.pid()}"], "")?.status == 0, "no recorder to signal")
+    let waited = recorder.wait_within(20_000_000_000)?
+    std.r#test.assert_msg(run(["kill", "-0", hung], "")?.status != 0, "left a process behind")
+    let entries = std.sys.Fs.list("${b.root}/movies")?
+    std.r#test.assert_msg(entries.len() == 1, "left files beside the output")
+    let .Some(.Code { code }) = waited else { return 255 }
+    code
+}
+
+test "termination stops the producer" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let clip = write_packets(b, "two", packets(2, 30, false))?
+        let started = "${b.root}/started"
+        let hang = "cat \"$1\"; echo $$$$ >\"$$2\"; exec sleep 60"
+        for signal in [("TERM", 143u8), ("INT", 130), ("HUP", 129)] {
+            let (name, status) = signal
+            let argv = command(b, standard(b, "30", ""), ["sh", "-c", hang.clone(), "sh", clip.clone(), started.clone()])
+            assert stop(b, argv, started, name)? == status
+            std.sys.Fs.remove(started)?
+        }
+        assert std.sys.Fs.read_text(movie(b))? == "previous"
+    }
+}
+
+test "termination stops an encoder that hangs" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let real = real_ffmpeg()?
+        let many = write_packets(b, "many", packets(100, 30, false))?
+        let five = write_packets(b, "five", packets(5, 30, false))?
+        let started = "${b.root}/started"
+        let hang = "echo $$$$ >\"$started\"; exec sleep 60"
+        // First the video encoder reads nothing, so the recorder waits to write. Then the
+        // audio encoder never ends, so the recorder waits for it.
+        let cases: [(str, str); 2] = [
+            (hang.clone(), many.clone()),
+            ("case \" $* \" in *\" aac \"*) $hang;; esac\nexec \"$real\" \"$@\"", five.clone()),
+        ]
+        for i in 0..2 {
+            let (script, clip) = cases[i].clone()
+            fake_ffmpeg(b, script)?
+            let argv = command(b, standard(b, "30", ""), ["cat", clip.clone()])
+            assert stop(b, argv, started, "TERM")? == 143
+            std.sys.Fs.remove(started)?
+        }
+        assert std.sys.Fs.read_text(movie(b))? == "previous"
+    }
+}
+
+test "rejects invalid arguments" {
+    provide { std.sys.Host, std.r#test.RecordAsserts } {
+        let dir = std.r#test.TempDir.with_prefix("record")?
+        defer discard(move dir)
+        let b = rig(dir.path())?
+        let clip = write_packets(b, "one", packets(1, 30, false))?
+        let good: [str] = ["cat", clip.clone()]
+        for size in ["161x90", "160x91", "0x90", "160", "-2x90"] {
+            assert_rejected(b, run(command(b, options(b, size, "30", ""), good), "")?, "--size", 2)?
+        }
+        for fps in ["0", "29", "29.97", "-30"] {
+            assert_rejected(b, run(command(b, standard(b, fps, ""), good), "")?, "--fps", 2)?
+        }
+        for channels in ["0", "3", "stereo", "-1"] {
+            assert_rejected(b, run(command(b, standard(b, "30", channels), good), "")?, "--channels", 2)?
+        }
+        assert_rejected(b, run(command(b, standard(b, "30", ""), []), "")?, "expected -- COMMAND", 2)?
+        for out in ["out.mov", "missing/out.mp4"] {
+            let wrong = standard(b, "30", "")
+            wrong[5] = "${b.root}/$out"
+            assert_rejected(b, run(command(b, wrong, good), "")?, "--out", 2)?
+        }
+    }
+}

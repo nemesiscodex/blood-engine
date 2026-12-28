@@ -1,0 +1,35 @@
+namespace record
+
+// The argument checks, which need no FFmpeg.
+
+priv fn refusal(args: [str]) -> str needs { std.sys.Fs } {
+    match try parse(args) {
+        .Ok(_) => "",
+        .Err(usage) => usage.message.clone(),
+    }
+}
+
+test "arguments are read before the command, and the command is left as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("movies")?
+        let options = parse(["--size=1280x720", "--fps", "60", "--channels", "2", "--out", "movies/a.mp4", "--", "app", "--fps", "1", "--"])?
+        assert options.width == 1280 && options.height == 720 && options.fps == 60 && options.channels == 2
+        assert options.out == "movies/a.mp4" && options.command == ["app", "--fps", "1", "--"]
+        let base: [str] = ["--size", "2x2", "--fps", "48000", "--out", "movies/a.mp4", "--", "app"]
+        assert parse(base)?.channels == 1
+        assert refusal([]) == "the following arguments are required: --size, --fps, --out"
+        assert refusal(["--size", "65536x2"]).contains("--size")
+        assert refusal(["--fps", "96000"]).contains("--fps")
+        assert refusal(["--fps", "030"]).contains("--fps")
+        assert refusal(["--size"]) == "argument --size: expected one argument"
+        assert refusal(["--speed", "1"]) == "unrecognized arguments: --speed"
+        assert refusal(["movie"]) == "unrecognized arguments: movie"
+        assert refusal(["--size", "2x2", "--fps", "30", "--out", "movies/.mp4", "--", "app"]).contains("--out")
+        assert refusal(["--size", "2x2", "--fps", "30", "--out", "movies/a.mp4"]) == "expected -- COMMAND after the options"
+    }
+}
+
+test "halves round to even, and seconds keep a decimal" {
+    assert rounded(45000, 48) == 938 && rounded(5, 2) == 2 && rounded(7, 2) == 4 && rounded(7, 3) == 2
+    assert decimal(938) == "0.938" && decimal(1000) == "1.0" && decimal(1500) == "1.5" && decimal(30050) == "30.05"
+}

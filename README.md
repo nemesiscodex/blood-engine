@@ -40,8 +40,10 @@ Run `./host/check` to render a depth test offscreen with Metal on macOS or Vulka
 
 Stream frames and game sound to the [optional MP4 recorder](host/RECORD.md).
 Record while playing or render a fixed-tick replay without waiting for the wall clock.
-Run `./host/record-check` with Python 3, FFmpeg and ffprobe to test the full
-encode and decode path. Games that never record need none of those tools.
+The new recorder is written in Blood, and `gpu/record.py` stays until apps have
+switched. Run `./host/record-check` with FFmpeg, ffprobe, Python 3 and jq to test
+the full encode and decode path of both. Games that never record need none of those
+tools.
 
 ## Use the library
 

@@ -1,0 +1,107 @@
+namespace recordcheck
+
+// Times 30-second 720p recordings at 30 and 60 fps. The same program produces the packets:
+// prepared images, so the result leaves out the cost of rendering a game.
+
+priv const SAMPLE_RATE: u64 = 48000
+priv const BENCH_WIDTH: u64 = 1280
+priv const BENCH_HEIGHT: u64 = 720
+
+priv fn number(text: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed ?? 30
+}
+
+// Scrolling noise over a gradient gives the encoder motion and texture.
+priv fn produce_packets(fps: u64, frames: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let stride = BENCH_WIDTH * 3
+    let noise = Vec.with_capacity<u8>(stride * 64)
+    let state: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..stride * 64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        noise.push((state & 255).to_u8())
+    }
+    let image = Vec.with_capacity<u8>(stride * BENCH_HEIGHT * 2)
+    for y in 0..BENCH_HEIGHT * 2 {
+        let shade = (y * 255 / (BENCH_HEIGHT * 2)).to_u8()
+        for x in 0..BENCH_WIDTH {
+            if y / 64 % 4 == 0 {
+                let at = y % 64 * stride + 3 * x
+                for c in 0..3 { image.push(noise[at + c]) }
+            } else {
+                image.push(shade)
+                image.push(90)
+                image.push(160)
+            }
+        }
+    }
+    let samples = SAMPLE_RATE / fps
+    let tone = Vec.with_capacity<u8>(samples * 2)
+    for sample in 0..samples {
+        let bits: u64 = if sample % 48 < 24 { 65536 - 8000 } else { 8000 }
+        tone.push((bits % 256).to_u8())
+        tone.push((bits / 256).to_u8())
+    }
+    for index in 0..frames {
+        let top = index * 2 % BENCH_HEIGHT * stride
+        std.sys.Stdio.write_out(image.view_of()[top..top + stride * BENCH_HEIGHT])?
+        std.sys.Stdio.write_out(tone)?
+    }
+}
+
+/// record-bench SELF SCRATCH RECORDER...: time RECORDER with SELF as its producer.
+/// record-bench --produce FPS FRAMES: write the packets.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.len() == 3 && args[0] == "--produce" {
+                produce_packets(number(args[1]), number(args[2]))?
+                return 0
+            }
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: record-bench SELF SCRATCH RECORDER...")
+                return 2
+            }
+            let out = "${args[1]}/bench.mp4"
+            for fps in [30u64, 60] {
+                for run in 0..3 {
+                    let cmd = std.sys.command(args[2])
+                    for i in 3..args.len() { std.sys.arg(mut cmd, args[i]) }
+                    std.sys.arg(mut cmd, "--size")
+                    std.sys.arg(mut cmd, "${BENCH_WIDTH}x$BENCH_HEIGHT")
+                    std.sys.arg(mut cmd, "--fps")
+                    std.sys.arg(mut cmd, "$fps")
+                    std.sys.arg(mut cmd, "--out")
+                    std.sys.arg(mut cmd, out)
+                    std.sys.arg(mut cmd, "--")
+                    std.sys.arg(mut cmd, args[0])
+                    std.sys.arg(mut cmd, "--produce")
+                    std.sys.arg(mut cmd, "$fps")
+                    std.sys.arg(mut cmd, "${fps * 30}")
+                    let started = std.perf.now_ns()
+                    let ran = std.sys.Process.run(cmd) catch {
+                        std.sys.Nonzero { .. } => {
+                            std.sys.Stdio.eprintln("the recorder failed")
+                            return 1
+                        },
+                        _ => ?,
+                    }
+                    let wall = (std.perf.now_ns() - started) / 1_000_000
+                    let size = std.sys.Fs.stat(out)?.len
+                    let report = ran.stdout.trim()
+                    let line = "{\"fps\": $fps, \"run\": $run, \"wall_ms\": $wall, \"bytes\": $size, \"report\": $report}\n"
+                    std.sys.Stdio.write_out(line)?
+                }
+            }
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot use '$path'")
+                return 1
+            },
+        }
+        0
+    }
+}

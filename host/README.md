@@ -8,7 +8,8 @@ a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [example of fog, fire and bloom](effects/main.blood), the
 [tool that compresses layers](compress/main.blood), the
 [checks and measurements of lean frames](lean/main.blood) and a
-[layered sound example](sound/main.blood).
+[layered sound example](sound/main.blood). The [MP4 recorder](record/main.blood) is
+there too, with its [guide](RECORD.md).
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation

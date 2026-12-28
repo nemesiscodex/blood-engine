@@ -1,15 +1,23 @@
 # Record gameplay
 
-[gpu/record.py](gpu/record.py) runs a command that renders frames and samples,
-and writes an MP4 with H.264 video and AAC audio. It encodes while the command
-runs, so raw frames never reach the disk. You need Python 3.9 or newer, and
-FFmpeg with `ffprobe` and libx264 on `PATH`.
+A recorder runs a command that renders frames and samples, and writes an MP4 with
+H.264 video and AAC audio. It encodes while the command runs, so raw frames never
+reach the disk. You need FFmpeg with `ffprobe` and libx264 on `PATH`.
+
+There are two recorders with the same options, packets and results:
+
+- [record](record/main.blood) is the new one, written in Blood. Use it for new work.
+- [gpu/record.py](gpu/record.py) is the first one. It needs Python 3.9 or newer and
+  stays until apps have switched.
+
+Build the new one from a checkout of the engine, then run it from anywhere:
 
 ```sh
-python3 host/gpu/record.py --size 1280x720 --fps 30 --out play.mp4 -- target/app --record
+(cd host && blood build record.main --release -o target/record)
+host/target/record --size 1280x720 --fps 30 --out play.mp4 -- target/app --record
 ```
 
-The script ships inside the `gpu` package. An app that depends on `gpu` can run
+`record.py` ships inside the `gpu` package. An app that depends on `gpu` can run
 the copy that Blood fetched. Use `python3` because fetched files can lack
 execute permissions.
 
@@ -67,6 +75,7 @@ of sound after each image.
 ## Options and results
 
 - `--size` takes even dimensions, because the video stores color at half resolution.
+  The new recorder takes sides of at most 32768.
 - `--fps` takes a whole number that divides 48000, such as 24, 30, 48, 50 or 60.
 - `--channels` takes `1` for mono by default or `2` for stereo.
 - `--out` names an `.mp4` file in an existing directory.
@@ -82,11 +91,14 @@ Invalid options return 2. A failed or missing command, a partial packet, no
 packets, or an encoder error returns 1 with the reason on stderr. A failure
 leaves any earlier file at `--out` untouched. After the last packet, each
 remaining step may take 10 seconds plus the movie length before it counts as failed.
+SIGINT, SIGTERM and SIGHUP stop the command and FFmpeg, remove the unfinished files
+and exit with 128 plus the signal's number.
 
 ## Check it
 
-`./host/record-check` records and decodes synthetic clips. It checks frame order,
-color, audio duration, left and right timing and the failures above.
-`./host/record-check --bench` times 30-second
-720p recordings at 30 and 60 fps. Its producer sends prepared images, so the
-result excludes the cost of rendering a game.
+`./host/record-check` runs [the tests](recordcheck/record_tests.blood) against both
+recorders. They record and decode synthetic clips, and check frame order, color,
+audio duration, left and right timing and the failures above. It also needs `jq`.
+`./host/record-check --bench` times 30-second 720p recordings at 30 and 60 fps with
+each. Its producer sends prepared images, so the result excludes the cost of
+rendering a game.

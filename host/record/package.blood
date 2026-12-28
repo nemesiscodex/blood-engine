@@ -1,0 +1,4 @@
+Package {
+    name: "record"
+    entry: "record.main"
+}

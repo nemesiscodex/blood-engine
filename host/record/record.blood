@@ -1,0 +1,288 @@
+namespace record
+
+// One recording: FFmpeg encodes the video while the command runs, the sound waits in a file,
+// a second FFmpeg joins them, and ffprobe checks the result before it replaces anything.
+// Everything is built beside the output, so the last step is one rename.
+
+/// Why a recording published nothing.
+pub struct Failed {
+    pub message: str
+}
+
+/// What a finished recording holds.
+@derive(Copy)
+pub struct Movie {
+    pub frames: u64
+}
+
+priv const VIDEO_ENCODER: str = "video encoder"
+priv const AUDIO_ENCODER: str = "audio encoder"
+
+priv fn ffmpeg(rest: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    for argument in ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"] { std.sys.arg(mut cmd, argument) }
+    for argument in rest { std.sys.arg(mut cmd, argument) }
+    cmd
+}
+
+/// Start a child in its own process group, so that a failure can stop all that it started.
+/// Its errors pass through to the caller's.
+priv fn start(cmd: std.sys.Command, move stdin: std.sys.StdinMode, move stdout: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { Failed } {
+    let program = cmd.program.clone()
+    let options = std.sys.SpawnOptions { stdin, stdout, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind == .NotFound {
+                "No such file or directory"
+            } else if kind == .Denied {
+                "Permission denied"
+            } else {
+                "it did not start"
+            }
+            fail Failed { message: "cannot run $program: $why" }
+        },
+    }
+}
+
+/// Seconds that a child may take once its input is complete: ten and the movie's length.
+priv fn limit_ns(frames: u64, fps: u64) -> u64 { 10_000_000_000 + frames * 1_000_000_000 / fps }
+
+/// numerator / denominator rounded to the nearest whole number, halves to the even one.
+priv fn rounded(numerator: u64, denominator: u64) -> u64 {
+    let whole = numerator / denominator
+    let twice = numerator % denominator * 2
+    if twice > denominator || (twice == denominator && whole % 2 == 1) { whole + 1 } else { whole }
+}
+
+/// Wait for a child and require status 0.
+priv fn finish(mut child: std.sys.IoChild, name: str, frames: u64, fps: u64) fails { Failed, std.sys.IoError } {
+    let waited = child.wait_within(limit_ns(frames, fps))?
+    let .Some(exit) = waited else {
+        fail Failed { message: "$name did not finish within ${rounded(10 * fps + frames, fps)} seconds" }
+    }
+    let status: i64 = match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => -1,
+    }
+    if status != 0 { fail Failed { message: "$name failed with status $status" } }
+}
+
+/// Send the producer's packets on: images to the encoder and samples to the file, as they
+/// arrive. Returns the whole packets and the bytes of one that stayed incomplete.
+priv fn copy_packets(options: Options, pcm: std.os.Fd, mut producer: std.sys.IoChild, mut encoder: std.sys.IoChild) -> (u64, u64) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let video_bytes = options.width * options.height * 3
+    let packet = video_bytes + SAMPLE_RATE / options.fps * options.channels * 2
+    let chunk = std.bytes.Bytes.with_capacity(1 << 20)
+    let frames: u64 = 0
+    let have: u64 = 0
+    loop {
+        chunk.clear()
+        if producer.read_stdout_some(mut chunk)? == 0 { break }
+        let data = chunk.view_of()
+        let at: u64 = 0
+        while at < data.len() {
+            let left = if have < video_bytes { video_bytes - have } else { packet - have }
+            let count = std.num.min(left, data.len() - at)
+            if have < video_bytes {
+                encoder.write_all(data[at..at + count]) catch {
+                    std.sys.IoError { kind, path } => {
+                        if kind != .BrokenPipe { fail std.sys.IoError { kind, path } }
+                        finish(mut encoder, VIDEO_ENCODER, frames, options.fps)?
+                        fail Failed { message: "video encoder stopped reading" }
+                    },
+                }
+            } else {
+                std.sys.Fs.write_all(pcm, data[at..at + count])?
+            }
+            have += count
+            at += count
+            if have == packet {
+                frames += 1
+                have = 0
+            }
+        }
+    }
+    (frames, have)
+}
+
+/// Run the command into a running encoder and return the frame count.
+priv fn feed(options: Options, audio: str, mut encoder: std.sys.IoChild, mut producer: std.sys.IoChild) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let pcm = std.sys.Fs.open(audio, .Truncate)?
+    defer std.sys.Fs.close_quiet(move pcm)
+    let (frames, partial) = copy_packets(options, pcm, mut producer, mut encoder)?
+    encoder.close_stdin()
+    finish(mut producer, "producer", frames, options.fps)?
+    if partial != 0 {
+        let packet = options.width * options.height * 3 + SAMPLE_RATE / options.fps * options.channels * 2
+        fail Failed { message: "packet $frames is truncated: got $partial of $packet bytes" }
+    }
+    if frames == 0 { fail Failed { message: "producer wrote no frames" } }
+    finish(mut encoder, VIDEO_ENCODER, frames, options.fps)?
+    frames
+}
+
+/// Start the producer, which inherits stdin, so that a script can be piped to it.
+priv fn produce(options: Options, audio: str, mut encoder: std.sys.IoChild) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let cmd = std.sys.command(options.command[0].clone())
+    for i in 1..options.command.len() { std.sys.arg(mut cmd, options.command[i]) }
+    let producer = start(cmd, .Inherit, .Capture)?
+    defer std.sys.IoChild.abort(move producer)
+    feed(options, audio, mut encoder, mut producer)?
+}
+
+priv fn encode_video(options: Options, video: str, audio: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let size = "${options.width}x${options.height}"
+    let rate = "${options.fps}"
+    let cmd = ffmpeg([
+        "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", size,
+        "-framerate", rate, "-i", "pipe:0",
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-color_range", "tv", video.clone(),
+    ])
+    let encoder = start(cmd, .Pipe, .Inherit)?
+    defer std.sys.IoChild.abort(move encoder)
+    produce(options, audio, mut encoder)?
+}
+
+priv fn mux(video: str, audio: str, movie: str, options: Options, frames: u64) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let channels = "${options.channels}"
+    let sample_rate = "$SAMPLE_RATE"
+    // FFmpeg 9.1's other AAC coders can loop forever at this rate on a sound after silence.
+    let cmd = ffmpeg([
+        "-i", video.clone(),
+        "-f", "s16le", "-ar", sample_rate, "-ac", channels, "-i", audio.clone(),
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+        "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k",
+        "-movflags", "+faststart", movie.clone(),
+    ])
+    let muxer = start(cmd, .Null, .Inherit)?
+    defer std.sys.IoChild.abort(move muxer)
+    finish(mut muxer, AUDIO_ENCODER, frames, options.fps)?
+}
+
+priv fn read_report(mut probe: std.sys.IoChild, frames: u64, fps: u64) -> std.bytes.Bytes fails { Failed, std.sys.IoError } {
+    // The report is far smaller than a pipe buffer, so it is safe to read after the exit.
+    finish(mut probe, "ffprobe", frames, fps)?
+    let report = std.bytes.Bytes.new()
+    while probe.read_stdout_some(mut report)? != 0 {}
+    report
+}
+
+/// A whole number that ffprobe writes as a string, or 0.
+priv fn count_of(stream: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let text = stream.opt_str(key)? ?? ""
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed ?? 0
+}
+
+/// Seconds as a short decimal with at least one decimal, such as 1.0 or 0.938.
+priv fn decimal(milliseconds: u64) -> str {
+    let part = milliseconds % 1000
+    let digits = if part % 100 == 0 {
+        "${part / 100}"
+    } else if part % 10 == 0 {
+        "${part / 100}${part / 10 % 10}"
+    } else {
+        "${part / 100}${part / 10 % 10}${part % 10}"
+    }
+    "${milliseconds / 1000}.$digits"
+}
+
+/// Why the streams of the movie differ from what the producer sent, or an empty string.
+priv fn mismatch(report: [u8], options: Options, frames: u64) -> str fails { std.json.Bad } {
+    let streams = std.json.Cursor.new(report).field("streams")?
+    let count: u64 = 0
+    let list = streams
+    while list.next_elem()? is .Some(_) { count += 1 }
+    let text = std.sys.decode_utf8_lossy(report.to_vec())
+    if count != 2 { return "expected one video and one audio stream: $text" }
+    let video = streams.index(0)?
+    let audio = streams.index(1)?
+    let is_video = (video.opt_str("codec_name")? ?? "") == "h264" && (video.opt_str("pix_fmt")? ?? "") == "yuv420p" &&
+        (video.opt_u64("width")? ?? 0) == options.width && (video.opt_u64("height")? ?? 0) == options.height
+    if !is_video || count_of(video, "nb_frames")? != frames {
+        return "encoded video does not match $frames input frames: $text"
+    }
+    let is_audio = (audio.opt_str("codec_name")? ?? "") == "aac" && count_of(audio, "sample_rate")? == SAMPLE_RATE &&
+        (audio.opt_u64("channels")? ?? 0) == options.channels
+    if !is_audio || count_of(audio, "nb_frames")? < 1 {
+        return "expected ${options.channels}-channel AAC at $SAMPLE_RATE Hz: $text"
+    }
+    // MP4 edit lists can round to the nearest millisecond.
+    let seconds = frames.to_f64() / options.fps.to_f64()
+    let duration = audio.opt_str("duration")? ?? ""
+    let found: Option<f64> = try std.num.parse_f64(duration)
+    if std.f64.abs((found ?? -1.0) - seconds) > 0.001 {
+        return "encoded audio does not match ${decimal(rounded(frames * 1000, options.fps))} seconds: $text"
+    }
+    ""
+}
+
+/// Reject a movie whose streams differ from what the producer sent.
+priv fn verify(movie: str, options: Options, frames: u64) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    for argument in ["-v", "error", "-show_entries", "stream=codec_name,width,height,pix_fmt,nb_frames,sample_rate,channels,duration", "-of", "json", movie.clone()] {
+        std.sys.arg(mut cmd, argument)
+    }
+    let probe = start(cmd, .Null, .Capture)?
+    defer std.sys.IoChild.abort(move probe)
+    let report = read_report(mut probe, frames, options.fps)?
+    let wrong = mismatch(report.view_of(), options, frames) catch {
+        std.json.Bad { .. } => { fail Failed { message: "ffprobe wrote no report that can be read" } },
+    }
+    if !wrong.is_empty() { fail Failed { message: wrong } }
+}
+
+priv fn build(options: Options, scratch: str) -> Movie needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let video = "$scratch/video.mp4"
+    let audio = "$scratch/audio.pcm"
+    let movie = "$scratch/out.mp4"
+    let frames = encode_video(options, video, audio)?
+    mux(video, audio, movie, options, frames)?
+    verify(movie, options, frames)?
+    std.sys.Fs.rename(movie, options.out)?
+    Movie { frames }
+}
+
+/// A new directory beside the output, which keeps the final rename on one filesystem.
+priv fn scratch_directory(out: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = directory(out)
+    let stamp = std.perf.now_ns()
+    let attempt: u64 = 0
+    loop {
+        let path = "$parent/.record-${stamp + attempt}"
+        let made = try std.sys.Fs.create_dir_mode(path, 448)
+        match made {
+            .Ok(_) => return path,
+            .Err(error) => {
+                if error.kind != .Exists || attempt == 100 { fail error.clone() }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn build_beside(options: Options) -> Movie needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let scratch = scratch_directory(options.out)?
+    defer remove(scratch)
+    build(options, scratch)?
+}
+
+// The recording's outcome stands even when its directory cannot be removed, so only say so.
+priv fn remove(scratch: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(scratch) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("record: could not remove $scratch") },
+    }
+}
+
+/// Run one recording. The output is replaced only when all of it succeeded, and nothing
+/// that the command or FFmpeg started stays behind.
+pub fn record(options: Options) -> Movie needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    build_beside(options) catch {
+        Failed { message } => { fail Failed { message: message.clone() } },
+        std.sys.IoError { path, .. } => { fail Failed { message: "cannot use '$path'" } },
+    }
+}

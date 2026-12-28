@@ -1,0 +1,103 @@
+namespace record
+
+/// How a recording ended.
+priv enum Outcome {
+    Done { movie: Movie }
+    Refused { message: str }
+    Signalled { number: u8 }
+}
+
+priv fn attempt(options: Options) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match try record(options) {
+        .Ok(movie) => .Done { movie },
+        .Err(error) => .Refused { message: error.message.clone() },
+    }
+}
+
+/// Record in a task while this thread, which opened the watcher, waits for a signal. A
+/// signal cancels the recording, which then stops its children and removes its files before
+/// the scope ends.
+priv fn record_until_signal(options: Options, watcher: std.sys.SignalWatcher) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let finished = std.sync.Atomic.new(false)
+    scope {
+        let task = fork {
+            let outcome = attempt(options)
+            finished.store(true, .Release)
+            outcome
+        }
+        let number: u8 = 0
+        while number == 0 && !finished.load(.Acquire) {
+            let waited: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(watcher, .Some(20_000_000))
+            if waited is .Some(arrived) && arrived is .Some(signal) {
+                number = match signal {
+                    .Hup => 1,
+                    .Int => 2,
+                    _ => 15,
+                }
+            }
+        }
+        if number != 0 {
+            std.tasks.Task.cancel(move task)
+            .Signalled { number }
+        } else {
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+/// The line that a successful recording prints.
+priv fn report(options: Options, movie: Movie, elapsed_ns: u64) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"path\": ")
+    std.json.push_str_with(mut line, options.out, std.json.PutStrOptions { escape_non_ascii: true })
+    line.push_str(", \"frames\": ")
+    line.push_u64(movie.frames)
+    line.push_str(", \"seconds\": ")
+    line.push_str(decimal(rounded(movie.frames * 1000, options.fps)))
+    line.push_str(", \"elapsed_seconds\": ")
+    line.push_str(decimal(rounded(elapsed_ns, 1_000_000)))
+    line.push_str("}\n")
+    line
+}
+
+/// Exit 0 after a recording, 1 when it failed, 2 for wrong arguments and 128 plus the
+/// signal's number when one stopped it.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() >= 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0
+        }
+        let options = parse(args) catch {
+            Usage { message } => {
+                std.sys.Stdio.eprintln("$USAGE\n\nrecord: error: $message")
+                return 2
+            },
+        }
+        let started = std.perf.now_ns()
+        // Watch before anything starts, so that no signal can leave a child behind.
+        let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+        let watcher = std.sys.Signals.open(signals) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("record: cannot watch for signals")
+                return 1
+            },
+        }
+        let outcome = record_until_signal(options, watcher)
+        std.sys.Signals.close(move watcher) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("record: cannot stop watching for signals") },
+        }
+        match outcome {
+            .Done { movie } => {
+                let printed: Option<()> = try std.sys.Stdio.write_out(report(options, movie, std.perf.now_ns() - started))
+                if printed is .Some(_) { 0 } else { 1 }
+            },
+            .Refused { message } => {
+                std.sys.Stdio.eprintln("record: $message")
+                1
+            },
+            .Signalled { number } => 128 + number,
+        }
+    }
+}
