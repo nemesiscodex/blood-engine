@@ -35,8 +35,8 @@ and its fields in the game. Use [`Expectation.check`](engine/expectation.blood)
 at a checkpoint, or `engine.first_mismatch` after each step for conditions that
 must keep holding. Supply the tick of the observed state, starting at zero for
 the initial state. A mismatch gives the source line, tick, field and both values.
-Serialize it to JSON for a command that can replay the same inputs and capture
-that tick with the game's camera.
+The shared [replay runner](engine/replay.sh) can repeat the play and save a PNG
+from the game's camera at that tick.
 
 Try the [one-room starter](example/room/main.blood). Give `@` directions to
 reach `+`. The [saved play](example/room/cross.play) checks that the
@@ -49,6 +49,25 @@ blood build room.main --release -o target/room
 ./target/room east south
 ./target/room --play example/room/cross.play
 ```
+
+To use the runner in a game, pin the engine package and get its directory with
+`blood --json pkg info engine | jq -er .cache_path`. Run
+`sh "$engine/replay.sh" [--capture FOLDER] -- ./game PLAY_ARGS...`.
+The same command works against an engine checkout by setting `engine=engine`.
+
+The game supplies two commands. See [the room adapter](example/room/replay)
+for a complete example.
+
+- `./game replay-check PLAY_ARGS...` runs headlessly. Return 0 for a pass and
+  1 for an assertion failure. Print the `Mismatch` JSON on the last line of
+  stderr on an assertion failure. Preserve any other diagnostics and exit codes.
+- `./game replay-frame MISMATCH_JSON OUTPUT.ppm PLAY_ARGS...` replays the same
+  inputs. Check the same assertion and tick before writing a single PPM to
+  the requested path. Return a failure if the result differs.
+
+With `--capture`, the runner uses jq to read the failed tick and FFmpeg to save
+`FOLDER/TICK.png`. Capture ticks are whole numbers from 0 through 2⁵³−1.
+The game still returns 1 when a play fails, even if the frame was saved.
 
 ## Read static geometry
 

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Adapter for the public one-room example. Run it from the engine root.
+set -eu
+case "$1" in
+    replay-check) exec target/room --play "$2" ;;
+    replay-frame)
+        status=0
+        target/room --play "$4" >"$3.room" 2>"$3.report" || status=$?
+        if [ "$status" != 1 ] || [ "$(cat "$3.report")" != "$2" ]; then
+            printf 'The room did not reproduce the same failure.\n' >&2
+            exit 1
+        fi
+        awk 'BEGIN { print "P3\n3 3\n255" }
+            { for (i = 1; i <= 3; i++) {
+                tile = substr($0, i, 1)
+                print tile == "@" ? "110 180 255" : (tile == "+" ? "255 210 80" : "30 35 45")
+            } }' "$3.room" >"$3"
+        ;;
+    *) exit 2 ;;
+esac

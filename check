@@ -38,7 +38,7 @@ fi
 test ! -s target/mismatch.out
 jq -e '. == {"tick":37,"player":1,"field":"counter","expected":999,"actual":117}' target/mismatch.err >/dev/null
 blood build room.main --release -o target/room
-target/room --play example/room/cross.play >target/room.txt
+sh engine/replay.sh --capture target/room-pass -- ./example/room/replay example/room/cross.play >target/room.txt
 test "$(tail -1 target/room.txt)" = '..@'
 sed '1d' example/room/cross.play >target/room-short.play
 if target/room --play target/room-short.play >target/room-short.txt 2>target/room-short.err; then
@@ -49,5 +49,16 @@ else
 fi
 test "$(tail -1 target/room-short.txt)" = '.@+'
 jq -e '. == {"line":4,"tick":3,"field":"Goal","expected":true,"actual":false}' target/room-short.err >/dev/null
+if command -v ffmpeg >/dev/null; then
+    rm -f target/room-failure/3.png
+    if sh engine/replay.sh --capture target/room-failure -- ./example/room/replay target/room-short.play >target/room-captured.txt 2>target/room-captured.err; then
+        exit 1
+    else
+        test "$?" -eq 1
+    fi
+    cmp target/room-short.txt target/room-captured.txt
+    test -s target/room-failure/3.png
+    grep -Fx 'Failure frame: target/room-failure/3.png' target/room-captured.err
+fi
 cat target/replay.json
 printf 'Example size in bytes: %s\n' "$(wc -c <target/example | tr -d ' ')"
