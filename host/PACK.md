@@ -91,12 +91,17 @@ made by the script. The time is the best of nine. "zstd alone" is the whole file
 
 | File | Unpacked | zstd alone | Packed | One core | All cores |
 | --- | --- | --- | --- | --- | --- |
-MEASURED
+| Mesh in a .glb, 300 x 300 points | 6.45 MB | 1.83 MB | 0.58 MB | 2.4 ms | 2.5 ms |
+| BC7 picture of 2048 pixels, all levels | 5.59 MB | 3.50 MB | 3.67 MB | 5.5 ms | 2.9 ms |
+| The same, as tiles | 5.59 MB | 3.50 MB | 2.74 MB | 85.5 ms | 85.6 ms |
+| RGBA8 picture of 2048 pixels | 16.78 MB | 2.95 MB | 2.44 MB | 16.3 ms | 7.1 ms |
+| Four such pictures, as the JPEG file they were cut from | 67.11 MB | 6.80 MB | 1.26 MB | 86.9 ms | 112.3 ms |
+| 30 seconds of music in stereo | 5.76 MB | 5.39 MB | 0.70 MB | 64.5 ms | 64.6 ms |
 
 - **Numbers in rows** (meshes, tables, raw pictures) gain the most over zstd alone. The packer takes the
   differences from row to row or from pixel to pixel, and puts bytes of one kind together.
-- **BC7 pictures** gain little, and unpack faster than a disk reads them. A file is cut into pieces of 1 MB
-  that unpack side by side, which costs a few percent of its size.
+- **BC7 pictures** lose about a third, and one core unpacks a gigabyte of them in a second. A file is cut
+  into pieces of 1 MB that unpack side by side, which costs a few percent of its size.
 - **Tiles** pack the same pictures to about three quarters of that, bit for bit, but take fifteen times as
   long on one core. That is for downloads that matter more than the wait. Ask for them with
   `--smaller --tool target/game pack`. They take only opaque square pictures with every mip level, and
@@ -106,7 +111,10 @@ MEASURED
   Pillow uses.
 - **Vorbis** takes an eighth of the samples. One second of stereo costs 2 ms of one core.
 
-GAME
+In a game with 2.6 GB of files, packing them this way left 1.2 GB, and 1.1 GB with the long sounds as Vorbis:
+226 MB of samples took 27. With its files fetched on many threads, packed scenes started 0.4 to 0.7 s sooner than
+unpacked ones from a cold disk, and up to 0.2 s later when the files were in memory already (the same
+machine, 1.6 to 2.9 s in all).
 
 ## Load many files at once
 

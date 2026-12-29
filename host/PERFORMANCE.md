@@ -388,4 +388,17 @@ of RGBA8.
 
 Then [pack every file](PACK.md). The game reads each by its old name.
 
-PERFTABLE
+| File | Takes, packed | One core loads it in |
+| --- | --- | --- |
+| Mesh in a `.glb`, 6.5 MB | 9% | 2.4 ms |
+| BC7 picture of 2048 pixels, 5.6 MB | 66% | 5.5 ms |
+| The same picture, packed smaller for a slower start | 49% | 86 ms |
+| RGBA8 picture of 2048 pixels, 17 MB | 15% | 16 ms |
+| 30 seconds of music in stereo, 5.8 MB, as Vorbis | 12% | 65 ms |
+
+`./host/pack-check --measure` prints this table for files that it makes itself (Ryzen 9 5900X, Linux).
+
+- **Unpack on several threads, the largest file first.** A game with 2.6 GB of files came down to 1.1 GB. Its scenes
+  then started 0.4 to 0.7 s sooner from a cold disk and up to 0.2 s later from memory (RX 6800).
+- **Leave out what the game can work out while it loads.** The same game draws the shadow maps of its fixed
+  lights again from the meshes, and keeps only the few texels that differ. That took 163 MB off.
