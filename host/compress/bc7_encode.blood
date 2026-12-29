@@ -69,7 +69,7 @@ priv struct Halves {
 priv fn split(cell: Cell, partition: u64) -> Halves {
     let halves = Halves { first: empty_cell(), second: empty_cell() }
     for i in 0..16 {
-        if PARTITIONS2[16 * partition + i] == 0 {
+        if pack.PARTITIONS2[16 * partition + i] == 0 {
             add(mut halves.first, cell.pixels[i])
         } else {
             add(mut halves.second, cell.pixels[i])
@@ -193,7 +193,7 @@ priv fn two_subsets(tables: Tables, kind: Kind, cell: Cell, how: Effort, most: u
     }
     let next: [u64; 2] = [0, 0]
     for i in 0..16 {
-        let subset = PARTITIONS2[16 * partition + i].to_u64()
+        let subset = pack.PARTITIONS2[16 * partition + i].to_u64()
         choice.selectors[i] = if subset == 0 { first.selectors[next[0]] } else { second.selectors[next[1]] }
         next[subset] += 1
     }
@@ -328,7 +328,7 @@ priv fn pack(move choice: Choice) -> [u8; 16] {
     let index_bits: u64 = if mode == 6 { 4 } else if mode == 1 { 3 } else { 2 }
     let color_bits: u64 = if mode == 1 { 6 } else if mode == 7 { 5 } else { 7 }
     let alpha_bits: u64 = if mode == 5 { 8 } else if mode == 7 { 5 } else { 7 }
-    let second: u64 = if subsets == 2 { ANCHORS2[choice.partition].to_u64() } else { 0 }
+    let second: u64 = if subsets == 2 { pack.ANCHORS2[choice.partition].to_u64() } else { 0 }
 
     // Each subset's first pixel must have the high index bit clear. Swap its ends if not.
     for k in 0..subsets {
@@ -336,7 +336,7 @@ priv fn pack(move choice: Choice) -> [u8; 16] {
         let top = ((1u64 << index_bits) - 1).to_u8()
         if choice.selectors[anchor] > top >> 1 {
             for i in 0..16 {
-                if subsets == 1 || PARTITIONS2[16 * choice.partition + i].to_u64() == k {
+                if subsets == 1 || pack.PARTITIONS2[16 * choice.partition + i].to_u64() == k {
                     choice.selectors[i] = top - choice.selectors[i]
                 }
             }

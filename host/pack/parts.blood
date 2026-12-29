@@ -1,0 +1,217 @@
+namespace pack
+
+// A file of any content, in chunks that unpack on their own, so that all cores work on one file. A chunk
+// has one or more parts, each laid out in the way that zstd then packs best.
+//
+//     the 16 bytes of every packed file, the bytes of a chunk and how many parts as u32s, 16 bytes a
+//     part, the parts
+//     a part's 16 bytes: its size unpacked and packed as u32s, how it is laid out as a u8, the bytes of a
+//     number as a u8, the bytes of a row as a u16, for a picture its pixels across as a u32
+//
+// Only the last chunk is shorter than the others.
+
+priv const PARTS_HEAD: u64 = HEAD + 8
+priv const PART_ROW: u64 = 16
+/// The largest chunk, which is the one that pack_files.py makes.
+priv const MAX_CHUNK: u64 = 1_048_576
+
+/// How a part is laid out. STORED is as it was. The others are zstd frames, of the bytes themselves,
+priv const STORED: u8 = 0
+priv const PLAIN: u8 = 1
+/// of the lowest byte of the first number of every row, then the next byte of it, and so on for every
+/// number of a row,
+priv const PLANES: u8 = 2
+/// of the same for what each number is more than the one a row before, folded so that small steps
+/// either way are small,
+priv const STEPS: u8 = 3
+/// or of what each number of a picture is more than its neighbors let expect. A row is a pixel of four
+/// bytes: four numbers of 8 bits or two of 16.
+priv const PICTURE: u8 = 4
+
+@derive(Copy)
+priv struct Part {
+    /// Where it lies in the file, and its bytes there.
+    from: u64
+    packed: u64
+    raw: u64
+    layout: u8
+    width: u64
+    row: u64
+    across: u64
+}
+
+priv struct Plan {
+    parts: Vec<Part>
+    /// The first part of every chunk, and the end of the last.
+    firsts: Vec<u64>
+    chunk: u64
+    whole: u64
+}
+
+/// What a file of parts says of itself. It fails for one that contradicts itself.
+priv fn read_plan(bytes: [u8]) -> Plan fails { Damaged } {
+    if bytes.len() < PARTS_HEAD { fail damaged("head") }
+    let whole = unpacked_size(bytes)
+    let chunk = std.bytes.load_u32_le(bytes, 16).to_u64()
+    let count = std.bytes.load_u32_le(bytes, 20).to_u64()
+    let from = PARTS_HEAD + PART_ROW * count
+    if from > bytes.len() || whole > MAX_FILE || chunk == 0 || chunk > MAX_CHUNK { fail damaged("head") }
+    let plan = Plan { parts: Vec.with_capacity<Part>(count), firsts: [0], chunk, whole }
+    let sum: u64 = 0
+    for i in 0..count {
+        let at = PARTS_HEAD + PART_ROW * i
+        let p = Part {
+            from,
+            raw: std.bytes.load_u32_le(bytes, at).to_u64(),
+            packed: std.bytes.load_u32_le(bytes, at + 4).to_u64(),
+            layout: bytes[at + 8],
+            width: bytes[at + 9].to_u64(),
+            row: std.bytes.load_u16_le(bytes, at + 10).to_u64(),
+            across: std.bytes.load_u32_le(bytes, at + 12).to_u64(),
+        }
+        if p.raw == 0 || p.packed > bytes.len() - from || p.layout > PICTURE || (p.layout == STORED && p.packed != p.raw) { fail damaged("part") }
+        if p.layout >= PLANES && (!(p.width == 1 || p.width == 2 || p.width == 4) || p.row == 0 || p.row % p.width != 0) { fail damaged("part") }
+        if p.layout == PICTURE && (p.across == 0 || p.width > 2 || p.row != 4 || p.raw % (4 * p.across) != 0) { fail damaged("part") }
+        from += p.packed
+        sum += p.raw
+        plan.parts.push(p)
+        // Where this part ends, a chunk ends too or goes on. None may run over.
+        let end = std.num.min(plan.firsts.len() * chunk, whole)
+        if sum > end { fail damaged("part") }
+        if sum == end { plan.firsts.push(i + 1) }
+    }
+    if sum != whole || from != bytes.len() || plan.firsts.len() != 1 + (whole + chunk - 1) / chunk { fail damaged("length") }
+    plan
+}
+
+/// Put `planes` back: every byte of the first number of each row, then of the next number. What is left
+/// over after the last row follows as it was.
+@overflow(wrap)
+priv fn undo_planes(raw: [u8], width: u64, row: u64, stepped: bool, mut out: [u8]) {
+    let n = raw.len() / row
+    for column in 0..row / width {
+        let base = column * width * n
+        let last: u32 = 0
+        if width == 1 {
+            let plane = raw[base..base + n]
+            for i in 0..n {
+                let v = plane[i].to_u32()
+                if stepped { last += (v >> 1) ^ (0u32 - (v & 1)); v = last }
+                out[i * row + column] = (v & 255).to_u8()
+            }
+        } else if width == 2 {
+            let (low, high) = (raw[base..base + n], raw[base + n..base + 2 * n])
+            for i in 0..n {
+                let v = low[i].to_u32() | (high[i].to_u32() << 8)
+                if stepped { last += (v >> 1) ^ (0u32 - (v & 1)); v = last }
+                let at = i * row + 2 * column
+                out[at] = (v & 255).to_u8()
+                out[at + 1] = ((v >> 8) & 255).to_u8()
+            }
+        } else {
+            let (a, b, c, d) = (raw[base..base + n], raw[base + n..base + 2 * n], raw[base + 2 * n..base + 3 * n], raw[base + 3 * n..base + 4 * n])
+            for i in 0..n {
+                let v = a[i].to_u32() | (b[i].to_u32() << 8) | (c[i].to_u32() << 16) | (d[i].to_u32() << 24)
+                if stepped { last += (v >> 1) ^ (0u32 - (v & 1)); v = last }
+                std.bytes.store_u32_le_slice(mut out, i * row + 4 * column, v)
+            }
+        }
+    }
+    for i in n * row..raw.len() { out[i] = raw[i] }
+}
+
+/// Undo PICTURE for one number: what its neighbors to the left, above and between those let expect, and a
+/// step more. That is left + above - between, but never outside the two.
+@inline(always)
+@overflow(wrap)
+priv fn expected(left: u32, up: u32, between: u32, step: u32, mask: u32) -> u32 {
+    let (a, b, c) = (left.to_i32(), up.to_i32(), between.to_i32())
+    let (least, most) = (std.num.min(a, b), std.num.max(a, b))
+    let guess = std.num.min(most, std.num.max(least, a + b - c))
+    (guess.to_u32() + ((step >> 1) ^ (0u32 - (step & 1)))) & mask
+}
+
+/// Undo PICTURE. A number waits for the one to its left, so all of a pixel are worked out side by side.
+@overflow(wrap)
+priv fn undo_picture(raw: [u8], width: u64, across: u64, mut out: [u8]) {
+    let n = raw.len() / 4
+    let (pa, pb, pc, pd) = (raw[..n], raw[n..2 * n], raw[2 * n..3 * n], raw[3 * n..4 * n])
+    let above = Vec.filled<u32>(across, 0)
+    for line in 0..n / across {
+        let (a, b, c, d): (u32, u32, u32, u32) = (0, 0, 0, 0)
+        let between: u32 = 0
+        for x in 0..across {
+            let i = line * across + x
+            let up = above[x]
+            if width == 1 {
+                a = expected(a, up & 255, between & 255, pa[i].to_u32(), 255)
+                b = expected(b, (up >> 8) & 255, (between >> 8) & 255, pb[i].to_u32(), 255)
+                c = expected(c, (up >> 16) & 255, (between >> 16) & 255, pc[i].to_u32(), 255)
+                d = expected(d, up >> 24, between >> 24, pd[i].to_u32(), 255)
+                above[x] = a | (b << 8) | (c << 16) | (d << 24)
+            } else {
+                a = expected(a, up & 65535, between & 65535, pa[i].to_u32() | (pb[i].to_u32() << 8), 65535)
+                b = expected(b, up >> 16, between >> 16, pc[i].to_u32() | (pd[i].to_u32() << 8), 65535)
+                above[x] = a | (b << 16)
+            }
+            between = up
+            std.bytes.store_u32_le_slice(mut out, 4 * i, above[x])
+        }
+    }
+}
+
+/// What one thread needs to unpack, kept from one file to the next: fresh memory costs more than the work
+/// in it. Give every thread one of its own.
+pub struct Unpacker {
+    priv scratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    priv raw: Vec<u8> = []
+}
+
+pub fn Unpacker.new() -> Unpacker { Unpacker {} }
+
+/// Unpack one part to where it belongs. False when it is damaged.
+priv fn Unpacker.unpack_part(mut unpacker: Unpacker, bytes: [u8], p: Part, mut out: [u8]) -> bool {
+    let body = bytes[p.from..p.from + p.packed]
+    if p.layout == STORED {
+        let _ = std.slice.copy_bytes(mut out, body)
+        return true
+    }
+    unpacker.raw.clear()
+    let got = std.compress.zstd.decompress_with_scratch_into(body, p.raw, mut unpacker.scratch, mut unpacker.raw) ?? 0
+    if got != p.raw { return false }
+    if p.layout == PLAIN { let _ = std.slice.copy_bytes(mut out, unpacker.raw) }
+    else if p.layout == PICTURE { undo_picture(unpacker.raw, p.width, p.across, mut out) }
+    else { undo_planes(unpacker.raw, p.width, p.row, p.layout == STEPS, mut out) }
+    true
+}
+
+fn Unpacker.unpack_chunk(mut unpacker: Unpacker, bytes: [u8], plan: Plan, index: u64, mut there: [u8]) -> bool {
+    let at: u64 = 0
+    for k in plan.firsts[index]..plan.firsts[index + 1] {
+        let p = plan.parts[k]
+        if !unpacker.unpack_part(bytes, p, mut there[at..at + p.raw]) { return false }
+        at += p.raw
+    }
+    true
+}
+
+/// An empty buffer with room for so many bytes, for what is thrown away again soon. One of a megabyte or
+/// more gets an address range of its own, and its memory goes back to the system with it. glibc gives that
+/// to nothing below 32 MB and keeps the rest. Only what is written to takes memory, so the range may be
+/// larger than the need.
+pub fn large_buffer(bytes: u64) -> Vec<u8> { Vec.with_capacity<u8>(if bytes < 1_048_576 { bytes } else { std.num.max(bytes, 34_000_000) }) }
+
+/// `count` unpacked bytes from `from` on, on all cores. Chunks begin and end there.
+priv fn unpack_chunks(bytes: [u8], plan: Plan, from: u64, count: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Damaged } {
+    if count == 0 { return [] }
+    let out = large_buffer(count)
+    out.resize_u8(count, 0)
+    let first = from / plan.chunk
+    let failed = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, count), plan.chunk) { nth, mut there =>
+        let unpacker = Unpacker.new()
+        if !unpacker.unpack_chunk(bytes, plan, first + nth, mut there) { failed.store(true, .Relaxed) }
+    }
+    if failed.load(.Relaxed) { fail damaged("part") }
+    out
+}

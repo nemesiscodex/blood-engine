@@ -76,7 +76,7 @@ priv struct Tables {
     single1: Vec<[i32; 3]>
     /// The same for mode 7, for each value and pair of parity bits.
     single7: Vec<[i32; 3]>
-    /// PARTITIONS2 widened, to load eight at once.
+    /// pack.PARTITIONS2 widened, to load eight at once.
     rows: Vec<i32>
     /// Where rounding goes up between two stored values, for modes 1, 5 and 7.
     mid1: Vec<f32>
@@ -129,11 +129,11 @@ priv fn build_tables() -> Tables {
         mid5: Vec.with_capacity<f32>(128),
         mid7: Vec.with_capacity<f32>(64),
     }
-    for at in 0..1024 { tables.rows.push(PARTITIONS2[at].to_i32()) }
+    for at in 0..1024 { tables.rows.push(pack.PARTITIONS2[at].to_i32()) }
     for value in 0i32..256 {
-        for parity in 0i32..2 { tables.single1.push(single(value, 7, SHARES3[2], parity, parity)) }
+        for parity in 0i32..2 { tables.single1.push(single(value, 7, pack.SHARES3[2], parity, parity)) }
         for high in 0i32..2 {
-            for low in 0i32..2 { tables.single7.push(single(value, 6, SHARES2[1], low, high)) }
+            for low in 0i32..2 { tables.single7.push(single(value, 6, pack.SHARES2[1], low, high)) }
         }
     }
     for parity in 0i32..2 {
@@ -448,7 +448,7 @@ priv fn single_colour1(tables: Tables, cell: Cell, red: i32, green: i32, blue: i
     for c in 0..3 {
         let low = widen8(out.low[c] << 1 | out.parity[0], 7)
         let high = widen8(out.high[c] << 1 | out.parity[0], 7)
-        colour[c] = (low * (64 - SHARES3[2]) + high * SHARES3[2] + 32) >> 6
+        colour[c] = (low * (64 - pack.SHARES3[2]) + high * pack.SHARES3[2] + 32) >> 6
     }
     for i in 0..cell.count {
         out.selectors[i] = 2
@@ -480,7 +480,7 @@ priv fn single_colour7(tables: Tables, cell: Cell, wanted: [i32; 4]) -> Solution
         // decoder. The rating picks the block's mode, so it has to stay.
         let low = (entry[1] << 1 | out.parity[0]) << 2
         let high = (entry[2] << 1 | out.parity[1]) << 2
-        colour[c] = (low * (64 - SHARES2[1]) + high * SHARES2[1] + 32) >> 6
+        colour[c] = (low * (64 - pack.SHARES2[1]) + high * pack.SHARES2[1] + 32) >> 6
     }
     for i in 0..cell.count {
         out.selectors[i] = 1

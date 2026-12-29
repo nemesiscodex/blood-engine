@@ -1,0 +1,102 @@
+namespace pack
+
+// Files that take less room and read back as they were. pack_files.py writes them, one by one, under
+// the names they always had. A file says in its first eight bytes that it is packed, so a program reads
+// both kinds the same way.
+//
+// Every packed file begins with these 16 bytes. All numbers are little-endian.
+//
+//     "BPACK", the version of the format as a digit, two letters for the kind, the unpacked size as a u64
+//
+// The kinds, each described where it is read:
+//
+//     PT   parts of any file, see parts.blood
+//     TI   a picture of BC7 blocks with all its mip levels, see tiles.blood
+//     VO   a sound as Vorbis, see sound.blood
+//     JP   four RGBA8 layers out of JPEG files, see jpeg.blood
+
+priv const NAME: [u8; 5] = [66, 80, 65, 67, 75]
+/// "1". Raise it with every change after which an older reader would give wrong bytes.
+priv const VERSION: u8 = 49
+priv const HEAD: u64 = 16
+
+/// The largest file that can be packed, in bytes: 256 MB.
+pub const MAX_FILE: u64 = 268_435_456
+
+/// Why a packed file was refused. `what` names the part that is wrong.
+pub struct Damaged {
+    pub what: str
+}
+
+priv fn damaged(what: str) -> Damaged { Damaged { what: what.clone() } }
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Parts
+    Tiles
+    Sound
+    Layers
+}
+
+/// The two letters of each kind.
+priv fn letters(kind: Kind) -> [u8; 2] {
+    match kind {
+        .Parts => [80, 84],
+        .Tiles => [84, 73],
+        .Sound => [86, 79],
+        .Layers => [74, 80],
+    }
+}
+
+/// Whether these are the bytes of a packed file, of this version or another. Nothing else about them is
+/// checked.
+pub fn is_packed(bytes: [u8]) -> bool { bytes.len() >= HEAD && bytes[..5] == NAME[..] }
+
+/// What a packed file is, and that its size is one that `unpack` may give.
+priv fn kind_of(bytes: [u8]) -> Kind fails { Damaged } {
+    if !is_packed(bytes) { fail damaged("name") }
+    if bytes[5] != VERSION { fail damaged("version") }
+    if std.bytes.load_u64_le(bytes, 8) > MAX_FILE { fail damaged("size") }
+    for kind in [Kind.Parts, .Tiles, .Sound, .Layers] { if bytes[6..8] == letters(kind)[..] { return kind } }
+    fail damaged("kind")
+}
+
+/// The bytes that a packed file stands for, as its head has them. Call `kind_of` first.
+priv fn unpacked_size(bytes: [u8]) -> u64 { std.bytes.load_u64_le(bytes, 8) }
+
+/// A new packed file with nothing behind its head yet.
+priv fn begin(kind: Kind, whole: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(NAME[..])
+    out.push_byte(VERSION)
+    out.push_bytes(letters(kind)[..])
+    out.push_u64_le(whole)
+    out
+}
+
+/// Set the length of a buffer. Bytes that were in it stay, and new ones are zero.
+priv fn resize(mut into: Vec<u8>, bytes: u64) { if into.len() > bytes { into.truncate(bytes) } else { into.resize_u8(bytes, 0) } }
+
+/// The bytes that this packed file was made from. Parts are unpacked on all cores, the other kinds on
+/// this thread. A damaged file fails, or gives other bytes of the same length where only a value in it
+/// is wrong. It is never read past its end.
+pub fn unpack(bytes: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Damaged } {
+    let kind = kind_of(bytes)?
+    if kind == .Parts {
+        let plan = read_plan(bytes)?
+        return unpack_chunks(bytes, plan, 0, plan.whole)?
+    }
+    let out: Vec<u8> = []
+    unpack_alone(bytes, kind, mut out)?
+    out
+}
+
+/// Unpack a file of any kind but parts, on this thread. What was in the buffer is gone.
+priv fn unpack_alone(bytes: [u8], kind: Kind, mut into: Vec<u8>) fails { Damaged } {
+    match kind {
+        .Tiles => unpack_tiles(bytes, mut into)?
+        .Sound => unpack_sound(bytes, mut into)?
+        .Layers => unpack_layers(bytes, mut into)?
+        .Parts => fail damaged("kind")
+    }
+}

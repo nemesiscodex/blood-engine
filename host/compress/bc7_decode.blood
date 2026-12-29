@@ -56,13 +56,13 @@ priv fn take(mut bits: Bits, count: u64) -> u64 {
 /// The share of the second endpoint, in 64ths, that an index of 2, 3 or 4 bits selects.
 @inline(always)
 priv fn weight(bits: u64, index: u64) -> i32 {
-    if bits == 2 { SHARES2[index] } else if bits == 3 { SHARES3[index] } else { SHARES4[index] }
+    if bits == 2 { pack.SHARES2[index] } else if bits == 3 { pack.SHARES3[index] } else { pack.SHARES4[index] }
 }
 
 priv fn anchor(subsets: u64, partition: u64, subset: u64) -> u64 {
     if subset == 0 { return 0 }
-    if subsets == 2 { return ANCHORS2[partition].to_u64() }
-    if subset == 1 { ANCHORS3_SECOND[partition].to_u64() } else { ANCHORS3_THIRD[partition].to_u64() }
+    if subsets == 2 { return pack.ANCHORS2[partition].to_u64() }
+    if subset == 1 { pack.ANCHORS3_SECOND[partition].to_u64() } else { pack.ANCHORS3_THIRD[partition].to_u64() }
 }
 
 /// Unpack 16 bytes into 16 RGBA pixels, 64 bytes. False, with the pixels unchanged, for a
@@ -114,9 +114,9 @@ priv fn decode_block(block: [u8], mut pixels: [u8]) -> bool {
         let subset = if layout.subsets == 1 {
             0
         } else if layout.subsets == 2 {
-            PARTITIONS2[16 * partition + i].to_u64()
+            pack.PARTITIONS2[16 * partition + i].to_u64()
         } else {
-            PARTITIONS3[16 * partition + i].to_u64()
+            pack.PARTITIONS3[16 * partition + i].to_u64()
         }
         subset_of[i] = subset
         let short: u64 = if i == anchor(layout.subsets, partition, subset) { 1 } else { 0 }

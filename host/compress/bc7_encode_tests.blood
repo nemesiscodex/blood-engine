@@ -58,9 +58,9 @@ test "BC7 encodes the same bytes as the reference encoder at every quality" {
 test "the vector loops take the same shares as the tables" {
     for i in 0u64..16 {
         let at = std.simd.i32x8.splat(i.to_i32())
-        assert std.simd.i32x8.lane(shares(16, at), 0) == SHARES4[i]
-        if i < 8 { assert std.simd.i32x8.lane(shares(8, at), 0) == SHARES3[i] }
-        if i < 4 { assert std.simd.i32x8.lane(shares(4, at), 0) == SHARES2[i] }
+        assert std.simd.i32x8.lane(shares(16, at), 0) == pack.SHARES4[i]
+        if i < 8 { assert std.simd.i32x8.lane(shares(8, at), 0) == pack.SHARES3[i] }
+        if i < 4 { assert std.simd.i32x8.lane(shares(4, at), 0) == pack.SHARES2[i] }
     }
 }
 

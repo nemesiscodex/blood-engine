@@ -1,4 +1,5 @@
 Package {
     name: "compress"
     entry: "compress.main"
+    deps: [Dep { name: "pack" }]
 }

@@ -1,0 +1,100 @@
+namespace pack
+
+// Reading files by their old names, packed or not.
+
+/// The system's files with every packed one unpacked, whether it is read or mapped. Put it over the
+/// system's own in `main`, and nothing else in the program has to know that a file is packed:
+///
+///     provide { std.sys.Host, std.tasks.PoolTasks, pack.Unpacking } { .. }
+///
+/// A damaged file fails with kind `.Invalid`. What goes by a descriptor, such as
+/// `std.sys.Fs.read_regular_bounded`, finds the packed bytes. So does `File`.
+pub layer Unpacking: std.sys.Fs needs { std.sys.Fs, std.tasks.Tasks } {
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let map = std.sys.Fs.mmap_ro_os(path)?
+        if !is_packed(map.view_of()) { return map }
+        let out = (try unpack(map.view_of())).ok()
+        map.close() catch { std.os.Errno { code } => fail std.sys.io_of(code, "$path") }
+        let .Some(whole) = move out else { fail std.sys.IoError { path: "$path", kind: .Invalid } }
+        std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move whole))
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let file = std.sys.Fs.read(path)?
+        if !is_packed(file) { return file }
+        unpack(file) catch { Damaged { .. } => fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    }
+    ..
+}
+
+/// A file as it lies on the disk, to read ahead or to unpack a piece at a time. Close it with `close`.
+pub linear struct File {
+    priv map: std.ReadMap
+}
+
+/// Map a file. It fails for a packed one whose head is damaged.
+pub fn File.open(path: str) -> File needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let there = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move there)
+    let file = File { map: std.sys.Fs.mmap_ro_fd(there)? }
+    let sound = !is_packed(file.map.view_of()) || (try kind_of(file.map.view_of())).is_ok()
+    if !sound {
+        File.close(move file)
+        fail std.sys.IoError { path: path.clone(), kind: .Invalid }
+    }
+    file
+}
+
+pub fn File.close(move file: File) needs { std.sys.Stdio } {
+    let File { map } = move file
+    map.close() catch { std.os.Errno { code } => std.sys.Stdio.eprintln("Could not unmap a file ($code)") }
+}
+
+/// Its bytes as they lie on the disk.
+pub fn File.view_of(file: view File) -> [u8] from { file } { file.map.view_of() }
+
+/// How many bytes it has unpacked.
+pub fn File.size(file: File) -> u64 { if is_packed(file.map.view_of()) { unpacked_size(file.map.view_of()) } else { file.map.len() } }
+
+/// `count` of its unpacked bytes from `from` on, which has to be a multiple of 1 MB. Only a file of parts
+/// saves memory this way. Any other kind is unpacked whole for every piece. It fails when the file is
+/// damaged or has no such bytes.
+pub fn File.piece(file: File, from: u64, count: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Damaged } {
+    let bytes = file.map.view_of()
+    let size = file.size()
+    if from > size || count > size - from { fail damaged("place") }
+    if count == 0 { return [] }
+    if !is_packed(bytes) { return bytes[from..from + count].to_vec() }
+    if kind_of(bytes)? != .Parts { return unpack(bytes)?.slice(from, from + count) }
+    let plan = read_plan(bytes)?
+    if from % plan.chunk != 0 || (count % plan.chunk != 0 && from + count != size) { fail damaged("place") }
+    unpack_chunks(bytes, plan, from, count)?
+}
+
+/// Read a whole file into a buffer, on this thread alone, for a program that shares out the files itself.
+/// What was in the buffer is gone, and its memory is used again. When it fails, what is in it now is of
+/// no use.
+pub fn Unpacker.read(mut unpacker: Unpacker, path: str, mut into: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = File.open(path)?
+    defer File.close(move file)
+    unpacker.unpack_into(file.view_of(), mut into) catch { Damaged { .. } => fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+}
+
+/// The same for bytes that are here already, packed or not.
+pub fn Unpacker.unpack_into(mut unpacker: Unpacker, bytes: [u8], mut into: Vec<u8>) fails { Damaged } {
+    if !is_packed(bytes) {
+        resize(mut into, bytes.len())
+        let _ = std.slice.copy_bytes(mut into.items.slice_mut(0, bytes.len()), bytes)
+        return
+    }
+    let kind = kind_of(bytes)?
+    if kind != .Parts {
+        unpack_alone(bytes, kind, mut into)?
+        return
+    }
+    let plan = read_plan(bytes)?
+    resize(mut into, plan.whole)
+    for index in 0..plan.firsts.len() - 1 {
+        let from = index * plan.chunk
+        if !unpacker.unpack_chunk(bytes, plan, index, mut into.items.slice_mut(from, std.num.min(from + plan.chunk, plan.whole))) { fail damaged("part") }
+    }
+}

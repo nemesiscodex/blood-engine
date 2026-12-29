@@ -1,0 +1,5 @@
+Package {
+    name: "packer"
+    entry: "packer.main"
+    deps: [Dep { name: "pack" }]
+}

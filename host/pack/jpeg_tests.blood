@@ -1,0 +1,183 @@
+namespace pack
+
+// These JPEG files are written here with made-up numbers in every block. The sums are those of the pixels
+// that Pillow 13.0 with libjpeg-turbo 3.2 gives for the same files, cut into layers.
+
+priv struct MadeJpeg {
+    bytes: Vec<u8> = []
+    held: u64 = 0
+    count: u64 = 0
+}
+
+/// Bits of the picture, the highest first. A byte of ones gets a zero behind it.
+priv fn MadeJpeg.put(mut j: MadeJpeg, value: u64, bits: u64) {
+    for i in 0..bits {
+        j.held = j.held * 2 + ((value >> (bits - 1 - i)) & 1)
+        j.count += 1
+        if j.count == 8 {
+            j.bytes.push(j.held.to_u8())
+            if j.held == 255 { j.bytes.push(0) }
+            j.held = 0
+            j.count = 0
+        }
+    }
+}
+
+priv fn MadeJpeg.fill_up(mut j: MadeJpeg) { while j.count > 0 { j.put(1, 1) } }
+
+/// A marker and what belongs to it.
+priv fn MadeJpeg.part(mut j: MadeJpeg, kind: u8, body: [u8]) {
+    for b in [255u8, kind, ((body.len() + 2) / 256).to_u8(), ((body.len() + 2) % 256).to_u8()] { j.bytes.push(b) }
+    for b in body { j.bytes.push(b) }
+}
+
+/// Symbol n of the second table: 60 codes of 8 bits, 62 of 11 and 40 of 16.
+priv fn made_symbol(n: u64) -> u64 { if n == 0 { 0 } else if n == 1 { 0xf0 } else { ((n - 2) % 16) * 16 + (n - 2) / 16 + 1 } }
+
+priv fn MadeJpeg.symbol(mut j: MadeJpeg, symbol: u64) {
+    let n: u64 = 0
+    while made_symbol(n) != symbol { n += 1 }
+    if n < 60 { j.put(n, 8) } else if n < 122 { j.put(480 + n - 60, 11) } else { j.put((480 + 62) * 32 + n - 122, 16) }
+}
+
+/// A number of `size` bits, which is not zero, by its sign and the rest.
+@overflow(wrap)
+priv fn MadeJpeg.number(mut j: MadeJpeg, size: u64, random: u64) { j.put(random & ((1 << size) - 1), size) }
+
+@overflow(wrap)
+priv fn made_jpeg(width: u64, height: u64, halved: bool, again: u64, layout: [u8; 3]) -> Vec<u8> {
+    let j = MadeJpeg {}
+    j.bytes = [255, 216]
+    for table in 0u8..2 { j.part(0xdb, [if i == 0 { table } else { (2 + i / 5 + 3 * table.to_u64()).to_u8() } for i in 0u64..65]) }
+    let fine: u8 = if halved { 0x22 } else { 0x11 }
+    j.part(0xc0, [8, (height / 256).to_u8(), (height % 256).to_u8(), (width / 256).to_u8(), (width % 256).to_u8(), 3, layout[0], fine, 0, layout[1], 0x11, 1, layout[2], 0x11, 1])
+    j.part(0xc4, [if i == 0 { 0 } else if i <= 16 { if i == 4 { 12 } else { 0 } } else { (i - 17).to_u8() } for i in 0u64..29])
+    j.part(0xc4, [if i == 0 { 16 } else if i <= 16 { if i == 8 { 60 } else if i == 11 { 62 } else if i == 16 { 40 } else { 0 } } else { made_symbol(i - 17).to_u8() } for i in 0u64..179])
+    if again > 0 { j.part(0xdd, [0, again.to_u8()]) }
+    j.part(0xda, [3, layout[0], 0, layout[1], 0, layout[2], 0, 0, 63, 0])
+    let unit: u64 = if halved { 16 } else { 8 }
+    let seed: u64 = width * 31 + height
+    let units = (width + unit - 1) / unit * ((height + unit - 1) / unit)
+    for n in 0..units {
+        if again > 0 && n > 0 && n % again == 0 {
+            j.fill_up()
+            j.bytes.push(255)
+            j.bytes.push((0xd0 + (n / again - 1) % 8).to_u8())
+        }
+        for _ in 0..if halved { 6u64 } else { 3u64 } {
+            seed = seed * 6364136223846793005 + 1442695040888963407
+            let size = (seed >> 33) % 6
+            j.put(size, 4)
+            j.number(size, seed >> 40)
+            // One block in five is one shade all over.
+            let flat = (seed >> 20) % 5 == 0
+            let k: u64 = 1
+            while k < 64 && !flat {
+                seed = seed * 6364136223846793005 + 1442695040888963407
+                let run = (seed >> 33) % 18
+                if run == 17 { break }
+                if run == 16 {
+                    if k + 16 > 63 { break }
+                    j.symbol(0xf0)
+                    k += 16
+                    continue
+                }
+                if k + run > 63 { break }
+                let size = 1 + (seed >> 45) % (if k < 6 { 5 } else { 3 })
+                j.symbol(run * 16 + size)
+                j.number(size, seed >> 50)
+                k += run + 1
+            }
+            if k < 64 { j.symbol(0) }
+        }
+    }
+    j.fill_up()
+    j.bytes.push(255)
+    j.bytes.push(217)
+    j.bytes
+}
+
+/// The packed file of these pictures. `alpha` says for each layer which file it comes from and which channel.
+priv fn layers_file(files: [Vec<u8>], size: u64, alpha: [[u32; 2]; 4]) -> Vec<u8> {
+    let out = begin(.Layers, size)
+    out.push_u32_le(files.len().to_u32())
+    for file in files { out.push_u32_le(file.len().to_u32()) }
+    for one in alpha { for v in one { out.push_u32_le(v) } }
+    for file in files { out.push_bytes(file) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const NO_ALPHA: [[u32; 2]; 4] = [[255, 0]; 4]
+
+priv fn unpacked_layers(file: [u8]) -> Option<Vec<u8>> {
+    let into = Vec.filled<u8>(77, 9)
+    unpack_layers(file, mut into) catch { Damaged { .. } => return .None }
+    .Some(into)
+}
+
+test "a picture has the pixels that libjpeg-turbo gives it" {
+    for (width, height, halved, again, sum) in [
+        (64u64, 48u64, true, 0u64, "8806fa72e6217a33adf3be097602d2985972e6f8b392238f7afcf2f7eadda497"), (64, 48, false, 0, "5a4c04b99cbb379fe440aefb54edaea8f5359333a7a86ff5eff80088cead2150"), (70, 38, true, 3, "c9635a30540695ef1c179d42d2454e380af9fefd47fc619c0968c6c406ea1616"), (34, 50, false, 5, "17e55f5ba58989c424e0b17f654b32996f4b09dbd51963155738ffc4bbd4771a"),
+    ] {
+        let size = 4 * width * height
+        let .Some(layers) = unpacked_layers(layers_file([made_jpeg(width, height, halved, again, [1, 2, 3])], size, NO_ALPHA)) else { assert false; return }
+        assert layers.len() == size
+        assert std.enc.hex_32(std.crypto.sha256(layers)) == sum
+    }
+}
+
+test "alpha comes from any channel of a picture half as large" {
+    let (large, small) = (made_jpeg(64, 48, true, 0, [1, 2, 3]), made_jpeg(32, 24, true, 0, [1, 2, 3]))
+    let size: u64 = 4 * 64 * 48
+    let .Some(plain) = unpacked_layers(layers_file([large.clone()], size, NO_ALPHA)) else { assert false; return }
+    let .Some(mixed) = unpacked_layers(layers_file([large.clone(), small.clone()], size, [[1, 0], [1, 1], [1, 2], [255, 0]])) else { assert false; return }
+    // The small one's own pixels, out of the layers of a file that has it alone: 16 by 12 each.
+    let .Some(own) = unpacked_layers(layers_file([small.clone()], size / 4, NO_ALPHA)) else { assert false; return }
+    for q in 0u64..4 {
+        for i in 0u64..32 * 24 {
+            let at = q * size / 4 + 4 * i
+            for c in 0u64..3 { assert mixed[at + c] == plain[at + c] }
+            let (x, y) = (i % 32, i / 32)
+            let there = (y % 2 * 2 + x % 2) * size / 16 + 4 * (y / 2 * 16 + x / 2)
+            assert mixed[at + 3] == (if q == 3 { 255 } else { own[there + q] })
+        }
+    }
+    // Not from the picture itself, which is too large, nor from one that is not there.
+    assert unpacked_layers(layers_file([large.clone()], size, [[0, 1]; 4])) is .None
+    assert unpacked_layers(layers_file([large.clone()], size, [[1, 1]; 4])) is .None
+    assert unpacked_layers(layers_file([large.clone(), small.clone()], size, [[1, 3]; 4])) is .None
+}
+
+test "a damaged picture is refused or wrong, and never read past its end" {
+    let whole = layers_file([made_jpeg(40, 24, true, 2, [1, 2, 3]), made_jpeg(20, 12, false, 0, [1, 2, 3])], 4 * 40 * 24, [[1, 0]; 4])
+    for at in HEAD - 8..whole.len() {
+        for flip in [0x01u8, 0x10, 0x80, 0xff] {
+            let bad = whole.clone()
+            bad[at] ^= flip
+            if unpacked_layers(bad) is .Some(layers) { assert layers.len() == 4 * 40 * 24 }
+        }
+    }
+    for length in 0..whole.len() { assert unpacked_layers(whole[..length]) is .None }
+}
+
+priv fn refused(file: [u8]) -> bool { (try read_jpeg(file)).is_err() }
+
+test "a file that contradicts itself is refused" {
+    let good = made_jpeg(16, 16, false, 0, [1, 2, 3])
+
+    assert !refused(good)
+    // A second frame, larger than the planes of the first.
+    let frame: Vec<u8> = [255, 192, 0, 17, 8, 16, 0, 16, 0, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]
+    let at: u64 = 2 + 2 * 69
+    let two = good[..at].to_vec()
+    for b in frame { two.push(b) }
+    for b in good[at..] { two.push(b) }
+    assert refused(two)
+    // A marker for restarts that says nothing.
+    let empty = good[..2].to_vec()
+    for b in [255u8, 0xdd, 0, 2] { empty.push(b) }
+    for b in good[2..] { empty.push(b) }
+    assert refused(empty)
+    // Cut off in the middle of its blocks.
+    assert refused(good[..good.len() - 3])
+}

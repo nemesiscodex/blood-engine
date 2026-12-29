@@ -1,0 +1,113 @@
+namespace pack
+
+/// Blocks of both kinds that this packs, with everything in them at random but what BC7 fixes.
+@overflow(wrap)
+priv fn some_blocks(side: u64, calm: bool) -> Vec<u8> {
+    let seed: u64 = 17
+    let out = std.bytes.Bytes.new()
+    for i in 0u8..7 { out.push_byte(i) }
+    let sizes = tile_sizes(side)
+    for i in 0..sizes[sizes.len() - 1] / 16 {
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let low = (seed >> 7) ^ (seed << 31)
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let high = (seed >> 9) ^ (seed << 33)
+        // In a calm picture many blocks are their neighbor again, or have its ends.
+        if calm && i > 9 && seed >> 62 != 0 {
+            low = std.bytes.load_u64_le(out.view_of(), 7 + 16 * (i - 1))
+            if seed >> 61 != 7 { high = std.bytes.load_u64_le(out.view_of(), 15 + 16 * (i - 1)) }
+        }
+        out.push_u64_le(if low & 127 == 64 || low & 3 == 2 { low } else if i % 3 == 0 { (low & ~127) | 64 } else { (low & ~3) | 2 })
+        out.push_u64_le(high)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn unpacked_tiles(file: [u8]) -> Option<Vec<u8>> {
+    // A buffer of another size, with something in it.
+    let into = Vec.filled<u8>(99_999, 3)
+    unpack_tiles(file, mut into) catch { Damaged { .. } => return .None }
+    .Some(into)
+}
+
+test "a picture comes back bit for bit, wild or calm" {
+    for side in [1u64, 4, 32, 128] {
+        for calm in [false, true] {
+            let file = some_blocks(side, calm)
+            let .Some(packed) = pack_tiles(file, 7, side) else { assert false; return }
+            assert is_packed(packed)
+            assert unpacked_tiles(packed) == .Some(file)
+        }
+    }
+}
+
+test "a block of another mode is left to others" {
+    let file = some_blocks(16, false)
+    file[7] = 1
+    assert pack_tiles(file, 7, 16) == .None
+    assert pack_tiles(file, 7, 15) == .None
+    assert pack_tiles(file, 7, 0) == .None
+    assert pack_tiles(file, 7, 1 << 40) == .None
+    assert pack_tiles(file[..file.len() - 1], 7, 16) == .None
+}
+
+test "damaged blocks are refused or wrong, and never read past their end" {
+    let file = some_blocks(32, true)
+    let .Some(packed) = pack_tiles(file, 7, 32) else { assert false; return }
+    for at in HEAD - 8..packed.len() {
+        for flip in [0x01u8, 0x55, 0x80, 0xff] {
+            let bad = packed.clone()
+            bad[at] ^= flip
+            if unpacked_tiles(bad) is .Some(out) { assert out.len() == file.len() }
+        }
+    }
+    for length in 0..packed.len() { assert unpacked_tiles(packed[..length]) is .None }
+}
+
+test "a word that is wrong shows at the end" {
+    let file = some_blocks(32, false)
+    let .Some(packed) = pack_tiles(file, 7, 32) else { assert false; return }
+    let found: u64 = 0
+    let last = packed.len() - TILES_SPARE
+    for i in 0u64..100 {
+        let bad = packed.clone()
+        bad[last - 1 - 7 * i] ^= 0x10
+        if unpacked_tiles(bad) is .None { found += 1 }
+    }
+    // The coders have to end where packing began. Few bits say nothing that a coder keeps.
+    assert found >= 90
+}
+
+test "every count that occurs gets a share, and the shares are 4096" {
+    for counts in [[1u32, 0, 0, 0], [1, 1_000_000, 1, 1], [5, 5, 5, 0], [4095, 1, 4095, 1]] {
+        let shares = Vec.filled<u32>(4, 0)
+        assert share_out(counts, mut shares)
+        let all: u32 = 0
+        for i in 0..4 {
+            assert (shares[i] == 0) == (counts[i] == 0)
+            all += shares[i]
+        }
+        assert all == 4096
+    }
+    let none = Vec.filled<u32>(4, 0)
+    assert !share_out([0, 0, 0, 0], mut none)
+}
+
+test "a DDS file packs only when it is a square BC7 picture with every level" {
+    provide { std.sys.MemFs } {
+        let blocks = some_blocks(16, false)
+        let file = Vec.filled<u8>(DDS_HEAD, 0)
+        for (at, value) in [(0u64, 0x20534444u32), (12, 16), (16, 16), (84, 0x30315844), (128, 98)] { set_number(mut file, at, value.to_u64(), 4) }
+        for b in blocks[7..] { file.push(b) }
+        std.sys.Fs.write("/a.dds", file)?
+        assert write_tiles("/a.dds", "/a")? == 0
+        assert unpacked_tiles(std.sys.Fs.read("/a")?) == .Some(file.clone())
+        for at in [0u64, 12, 84, 128] {
+            let other = file.clone()
+            other[at] ^= 1
+            std.sys.Fs.write("/b.dds", other)?
+            assert write_tiles("/b.dds", "/b")? == 3
+        }
+        assert !std.sys.Fs.exists("/b")?
+    }
+}

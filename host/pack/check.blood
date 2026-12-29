@@ -1,0 +1,82 @@
+namespace pack
+
+// Every packed file has to come back as it was. pack_files.py writes a list of what it packed, and the
+// program that will read the files reads them once here, before anybody gets them.
+
+/// Whether a sound that went through Vorbis is still the same one: as long to the sample, and what differs
+/// has less than an eighth of its strength, sample against sample. Both are 16-bit samples.
+pub fn sounds_like(held: [u8], original: [u8]) -> bool {
+    if held.len() != original.len() || held.is_empty() { return false }
+    let (strength, off) = (0.0f64, 0.0f64)
+    for i in 0..held.len() / 2 {
+        let a = std.bytes.load_i16_le(original, 2 * i).to_f64()
+        let d = std.bytes.load_i16_le(held, 2 * i).to_f64() - a
+        strength += a * a
+        off += d * d
+    }
+    8.0 * off <= strength
+}
+
+/// How many files `check` compares at once. Each is held whole, twice for a sound.
+priv const COMPARED: u64 = 4
+
+/// Whether one packed file gives back what was put in it. A row of the list has these fields:
+///
+///     PACKED, "same", the SHA-256 of what went in as 64 hex digits
+///     PACKED, "sound", the file with its samples
+///     PACKED, "layer", 0 to 3, the file with that layer's pixels
+///
+/// False for any other row, and for a file that cannot be read. A program with formats of its own can
+/// add rows and ask this only for the ones it does not know. It needs `Unpacking` around it.
+pub fn comes_back(row: [str]) -> bool needs { std.sys.Fs } {
+    if row.len() < 3 { return false }
+    let held = std.sys.Fs.read(row[0]) catch { std.sys.IoError { .. } => return false }
+    if row[1] == "same" { return std.enc.hex_32(std.crypto.sha256(held)) == row[2] }
+    let original = std.sys.Fs.read(row[row.len() - 1]) catch { std.sys.IoError { .. } => return false }
+    if row[1] == "sound" { return sounds_like(held, original) }
+    if row[1] != "layer" || row.len() != 4 || original.is_empty() || held.len() != 4 * original.len() { return false }
+    let layer = std.num.parse_u64(row[2]) ?? 4
+    layer < 4 && held[layer * original.len()..(layer + 1) * original.len()] == original[..]
+}
+
+/// The rows of a list, with tabs between their fields.
+pub fn check_rows(list: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(list) catch { std.Malformed { .. } => fail std.sys.IoError { path: list.clone(), kind: .Invalid }, _ => ? }
+    [line.split("\t") for line in text.lines() if !line.is_empty()]
+}
+
+/// Compare every file in a list and say so. The status is 1 and stderr names the first file that does not
+/// come back. An empty list fails too, because it checked nothing.
+pub fn check(list: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rows = check_rows(list)?
+    let same = std.tasks.for_n_bounded(rows.len(), COMPARED) { nth => comes_back(rows[nth]) }
+    report(rows, same)?
+}
+
+/// What `check` says of these rows, for a program that compared some of them itself.
+pub fn report(rows: [Vec<str>], same: [bool]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } requires rows.len() == same.len() {
+    if rows.is_empty() {
+        std.sys.Stdio.eprintln("The list names no files")
+        return 1
+    }
+    for i in 0..rows.len() {
+        if same[i] { continue }
+        std.sys.Stdio.eprintln("${rows[i][0]} does not come back as it was")
+        return 1
+    }
+    std.sys.Stdio.write_out("${rows.len()} files come back as they were\n")?
+    0
+}
+
+priv const USAGE: str = "check LIST        compare the packed files that pack_files.py listed with what went in
+tiles IN.dds OUT  pack a square BC7 picture with all its mip levels, or end with 3 if it is none"
+
+/// What pack_files.py asks of a program, as `check LIST` and `tiles IN OUT`. Hand it the arguments behind
+/// a word of your own choice, in the program that will read the files. It needs `Unpacking` around it.
+/// The status is 2 for wrong arguments.
+pub fn tool(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args.len() == 2 && args[0] == "check" { return check(args[1])? }
+    if args.len() == 3 && args[0] == "tiles" { return write_tiles(args[1], args[2])? }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

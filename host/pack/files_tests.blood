@@ -1,0 +1,304 @@
+namespace pack
+
+// What pack_files.py does, for a file of one part a chunk and any layout.
+
+@overflow(wrap)
+priv fn folded(step: u32, width: u64) -> u32 {
+    let bits = (8 * width).to_u32()
+    let mask: u32 = if width == 4 { std.u32.MAX } else { (1u32 << bits) - 1 }
+    let sign = if (step >> (bits - 1)) & 1 == 1 { mask } else { 0 }
+    ((step << 1) ^ sign) & mask
+}
+
+priv fn number_at(raw: [u8], at: u64, width: u64) -> u32 {
+    let v: u32 = 0
+    for b in 0..width { v |= raw[at + b].to_u32() << (8 * b).to_u32() }
+    v
+}
+
+@overflow(wrap)
+priv fn laid(raw: [u8], layout: u8, width: u64, row: u64, across: u64) -> Vec<u8> {
+    if layout == PLAIN { return [b for b in raw] }
+    let n = raw.len() / row
+    let out = Vec.filled<u8>(raw.len(), 0)
+    for column in 0..row / width {
+        for i in 0..n {
+            let here = i * row + column * width
+            let v = number_at(raw, here, width)
+            if layout == STEPS && i > 0 { v -= number_at(raw, here - row, width) }
+            if layout == PICTURE {
+                let (left, up) = (if i % across > 0 { number_at(raw, here - row, width).to_i32() } else { 0 }, if i >= across { number_at(raw, here - row * across, width).to_i32() } else { 0 })
+                let between = if i % across > 0 && i >= across { number_at(raw, here - row * across - row, width).to_i32() } else { 0 }
+                let guess = std.num.clamp(left + up - between, std.num.min(left, up), std.num.max(left, up))
+                v -= guess.to_u32()
+            }
+            let code = if layout == PLANES { v } else { folded(v & (if width == 4 { std.u32.MAX } else { (1u32 << (8 * width).to_u32()) - 1 }), width) }
+            for b in 0..width { out[(column * width + b) * n + i] = ((code >> (8 * b).to_u32()) & 255).to_u8() }
+        }
+    }
+    for i in n * row..raw.len() { out[i] = raw[i] }
+    out
+}
+
+/// A file of chunks of this size, each of one part.
+priv fn packed_file(raw: [u8], chunk: u64, layout: u8, width: u64, row: u64, across: u64) -> Vec<u8> {
+    let rows = std.bytes.Bytes.new()
+    let bodies = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + chunk, raw.len())
+        let body = if layout == STORED { [b for b in raw[at..end]] } else { std.compress.zstd.compress(laid(raw[at..end], layout, width, row, across)) }
+        rows.push_u32_le((end - at).to_u32())
+        rows.push_u32_le(body.len().to_u32())
+        rows.push_byte(layout)
+        rows.push_byte(width.to_u8())
+        rows.push_u16_le(row.to_u16())
+        rows.push_u32_le(across.to_u32())
+        bodies.push_bytes(body)
+        count += 1
+        at = end
+    }
+    let out = begin(.Parts, raw.len())
+    out.push_u32_le(chunk.to_u32())
+    out.push_u32_le(count.to_u32())
+    out.push_bytes(rows.view_of())
+    out.push_bytes(bodies.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Numbers that go up and down, over the ends of their range too.
+@overflow(wrap)
+priv fn hills(count: u64) -> Vec<u8> {
+    let seed: u32 = 17
+    let out = Vec.with_capacity<u8>(count)
+    for i in 0..count {
+        seed = seed * 1664525 + 1013904223
+        out.push(((i / 7).to_u32() * 3 + (seed >> 28)).to_u8())
+    }
+    out
+}
+
+priv const LAYOUTS: [(u8, u64, u64, u64, u64); 10] = [
+    (STORED, 0, 0, 0, 10_001), (PLAIN, 0, 0, 0, 10_001), (PLANES, 1, 3, 0, 10_001), (PLANES, 2, 6, 0, 10_001), (PLANES, 4, 12, 0, 10_001),
+    (STEPS, 1, 16, 0, 10_001), (STEPS, 2, 4, 0, 10_001), (STEPS, 4, 64, 0, 10_001), (PICTURE, 1, 4, 64, 10_240), (PICTURE, 2, 4, 32, 10_240),
+]
+
+test "every layout comes back as it was, read, mapped or into a buffer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let unpacker = Unpacker.new()
+        let into: Vec<u8> = []
+        for (layout, width, row, across, bytes) in LAYOUTS {
+            let raw = hills(bytes)
+            std.sys.Fs.write("/art", packed_file(raw, 4096, layout, width, row, across))?
+            provide { Unpacking } {
+                assert std.sys.Fs.read("/art")? == raw
+                let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("/art"))?
+                assert map.view_of() == raw.view_of()
+                map.close()?
+            }
+            unpacker.read("/art", mut into)?
+            assert into == raw
+        }
+    }
+}
+
+test "a file that nobody packed reads as it is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let unpacker = Unpacker.new()
+        let into = hills(77)
+        for raw in [hills(5000), [], [66, 80, 65], [66, 80, 65, 67, 75, 49, 80, 84]] {
+            std.sys.Fs.write("/art", raw)?
+            provide { Unpacking } { assert std.sys.Fs.read("/art")? == raw }
+            unpacker.read("/art", mut into)?
+            assert into == raw
+        }
+    }
+}
+
+test "a file of another version or kind is refused by name, not taken for a plain one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let unpacker = Unpacker.new()
+        let whole = packed_file(hills(900), 4096, PLAIN, 0, 0, 0)
+        for (at, value, what) in [(5u64, 50u8, "version"), (6, 65, "kind"), (15, 1, "size")] {
+            let other = whole.clone()
+            other[at] = value
+            assert is_packed(other)
+            let said = ""
+            let _: Vec<u8> = unpack(other) catch { Damaged { what } => { said = what.clone(); [] } }
+            assert said == what
+            std.sys.Fs.write("/art", other)?
+            provide { Unpacking } { assert invalid_at("/art") }
+            assert (try unpacker.read("/art", mut other)).is_err()
+        }
+    }
+}
+
+/// Whether reading this fails as damaged data does.
+priv fn invalid_at(path: str) -> bool needs { std.sys.Fs } {
+    let refused = false
+    let _: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => { refused = kind == .Invalid; [] } }
+    refused
+}
+
+test "damaged parts are refused or wrong, and never read past their end" {
+    provide { std.tasks.PoolTasks } {
+        for (layout, width, row, across, bytes) in LAYOUTS {
+            let whole = packed_file(hills(bytes), 4096, layout, width, row, across)
+            // Every byte of the head and the rows. Another layout is still a file, only with other numbers.
+            for at in HEAD - 8..PARTS_HEAD + 3 * PART_ROW {
+                for flip in [0x01u8, 0x41, 0x80, 0xff] {
+                    let bad = whole.clone()
+                    bad[at] ^= flip
+                    if (try unpack(bad)) is .Ok(got) { assert got.len() == bytes }
+                }
+            }
+            for at in PARTS_HEAD + 3 * PART_ROW..whole.len() {
+                if at % 11 != 0 { continue }
+                let bad = whole.clone()
+                bad[at] ^= 0x24
+                if (try unpack(bad)) is .Ok(got) { assert got.len() == bytes }
+            }
+            for length in 0..whole.len() {
+                if length > 200 && length % 97 != 0 { continue }
+                assert (try unpack(whole[..length])).is_err()
+            }
+        }
+    }
+}
+
+test "an empty part may not ask for a picture as wide as memory" {
+    provide { std.tasks.PoolTasks } {
+        let whole = packed_file(hills(4096), 4096, PICTURE, 1, 4, 64)
+        // A second part of no bytes, whose rows are four billion pixels.
+        let out = begin(.Parts, 4096)
+        out.push_u32_le(4096)
+        out.push_u32_le(2)
+        for v in [0u32, 0, 0x0401_04, 0xffff_ffff] { out.push_u32_le(v) }
+        out.push_bytes(whole[PARTS_HEAD..])
+        assert (try unpack(out.view_of())).is_err()
+    }
+}
+
+test "a file gives any row of its chunks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let raw = hills(10_000)
+        for bytes in [packed_file(raw, 2048, STEPS, 1, 4, 0), raw.clone()] {
+            std.sys.Fs.write("/art", bytes)?
+            let file = File.open("/art")?
+            defer File.close(move file)
+            assert file.size() == 10_000
+            assert file.view_of() == bytes.view_of()
+            assert file.piece(2048, 4096)? == raw.slice(2048, 6144)
+            assert file.piece(8192, 1808)? == raw.slice(8192, 10_000)
+            assert file.piece(10_000, 0)?.is_empty()
+            assert (try file.piece(8192, 1809)).is_err()
+            assert (try file.piece(10_001, 0)).is_err()
+            assert (try file.piece(1, std.u64.MAX)).is_err()
+        }
+        // Where a chunk is cut, it says so.
+        std.sys.Fs.write("/art", packed_file(raw, 2048, STEPS, 1, 4, 0))?
+        let file = File.open("/art")?
+        defer File.close(move file)
+        assert (try file.piece(1024, 2048)).is_err()
+        assert (try file.piece(2048, 1024)).is_err()
+        // The other kinds come out whole first.
+        let blocks = some_picture()
+        let .Some(tiles) = pack_tiles(blocks, 0, 4) else { assert false; return }
+        std.sys.Fs.write("/tiles", tiles)?
+        let picture = File.open("/tiles")?
+        defer File.close(move picture)
+        assert picture.size() == blocks.len()
+        assert picture.piece(16, 16)? == blocks.slice(16, 32)
+    }
+}
+
+/// Three blocks of one color, a picture of four pixels a side with its levels.
+priv fn some_picture() -> Vec<u8> { [if i % 16 == 0 { 64 } else { 0 } for i in 0u8..48] }
+
+test "files fetched ahead are read once from memory and then from the disk" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Unpacking } {
+        let raw = hills(9000)
+        std.sys.Fs.write("/large", packed_file(raw, 4096, STEPS, 2, 4, 0))?
+        std.sys.Fs.write("/small", hills(12))?
+        std.sys.Fs.write("/list", std.bytes.of_str("/small\n\n/large\n/gone\n"))?
+        assert listed("/none").is_empty()
+        let names = listed("/list")
+        assert names == ["/small", "/large", "/gone"]
+        assert largest_first(names[..2])? == ["/large", "/small"]
+        assert (try largest_first(names)).is_err()
+        let files = fetch(names, 3)
+        provide { Fetched(move files) } {
+            std.sys.Fs.write("/large", hills(3))?
+            assert std.sys.Fs.read("/large")? == raw
+            assert std.sys.Fs.read("/large")? == hills(3)
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("/small"))?
+            assert map.view_of() == hills(12).view_of()
+            map.close()?
+            assert (try std.sys.Fs.read("/gone")).is_err()
+        }
+    }
+}
+
+test "a file comes back, or the check names it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, Unpacking } {
+        let raw = hills(9000)
+        let sum = std.enc.hex_32(std.crypto.sha256(raw))
+        std.sys.Fs.write("/raw", raw)?
+        std.sys.Fs.write("/packed file", packed_file(raw, 4096, PLANES, 1, 3, 0))?
+        std.sys.Fs.write("/layers", packed_file([raw[i % 9000] for i in 0u64..36_000], 4096, PLAIN, 0, 0, 0))?
+        for (row, good) in [
+            ("/packed file\tsame\t$sum", true), ("/packed file\tsound\t/raw", true), ("/layers\tlayer\t3\t/raw", true), ("/raw\tsame\t$sum", true),
+            ("/packed file\tsame\t${sum[1..]}0", false), ("/layers\tlayer\t4\t/raw", false), ("/layers\tlayer\tx\t/raw", false), ("/packed file\tlayer\t0\t/raw", false),
+            ("/layers\tsound\t/raw", false), ("/gone\tsame\t$sum", false), ("/packed file\tsound\t/gone", false), ("/packed file\tother\t/raw", false), ("/packed file", false),
+        ] {
+            assert comes_back(row.split("\t")) == good
+            std.sys.Fs.write("/list", std.bytes.of_str("/packed file\tsame\t$sum\n$row\n"))?
+            assert tool(["check", "/list"])? == (if good { 0 } else { 1 })
+        }
+        std.sys.Fs.write("/list", [])?
+        assert tool(["check", "/list"])? == 1
+        assert tool(["check"])? == 2
+    }
+}
+
+test "a sound may differ a little and not much" {
+    let original = hills(2000)
+    let near = original.clone()
+    near[100] ^= 64
+    assert sounds_like(original, original) && sounds_like(near, original)
+    assert !sounds_like(hills(1998), original) && !sounds_like([], [])
+    assert !sounds_like(Vec.filled<u8>(2000, 0), original)
+    assert sounds_like(Vec.filled<u8>(20, 0), Vec.filled<u8>(20, 0))
+}
+
+/// Several bytes at once, at places and with values that depend on the seed. `blood test --seeds` tries more.
+@overflow(wrap)
+priv fn spoiled(whole: [u8], from: u64, mut seed: u64) -> Vec<u8> {
+    let out = whole.to_vec()
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    for _ in 0..1 + (seed >> 60) {
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        // More often than not near the beginning, where the numbers are that everything else hangs on.
+        let reach = if (seed >> 20) % 3 > 0 { std.num.min(out.len(), from + 200) } else { out.len() }
+        out[from + (seed >> 33) % (reach - from)] = ((seed >> 25) & 255).to_u8()
+    }
+    out
+}
+
+test "no damage makes a reader crash" {
+    provide { std.tasks.PoolTasks } {
+        let (sound, _) = some_sound(2, 8, 3)
+        let .Some(tiles) = pack_tiles(some_blocks(32, true), 7, 32) else { assert false; return }
+        let layers = layers_file([made_jpeg(40, 24, true, 2, [1, 2, 3]), made_jpeg(20, 12, false, 0, [1, 2, 3])], 4 * 40 * 24, [[1, 0]; 4])
+        for whole in [sound, tiles, layers, packed_file(hills(10_240), 4096, PICTURE, 1, 4, 64), packed_file(hills(9001), 4096, STEPS, 4, 12, 0)] {
+            let seed: u64 = 29
+            let refused: u64 = 0
+            for _ in 0u64..4000 {
+                let bad = spoiled(whole, HEAD, mut seed)
+                if (try unpack(bad)) is .Ok(got) { assert got.len() == unpacked_size(whole) } else { refused += 1 }
+            }
+            assert refused > 0
+        }
+    }
+}

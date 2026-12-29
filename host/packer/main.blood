@@ -1,0 +1,67 @@
+namespace packer
+
+// The words of `pack.tool` as a program of its own, and the time that files take to load. A game hands the
+// same words to `pack.tool` itself, so that its own reader checks its files.
+
+priv const USAGE: str = "packer check LIST        compare the packed files that pack_files.py listed with what went in
+packer tiles IN.dds OUT  pack a square BC7 picture with all its mip levels, or end with 3 if it is none
+packer time FILE...      load each file from memory, on one core and on all, and print a line of JSON"
+
+/// How often each file is loaded. The quickest counts.
+priv const ROUNDS: u64 = 9
+
+/// The least time of some rounds, in microseconds.
+priv fn quickest(times: [u64]) -> u64 {
+    let least = std.u64.MAX
+    for t in times { least = std.num.min(least, t) }
+    least / 1000
+}
+
+/// Unpack a file that lies in memory, into a buffer that has been used before, and on all cores.
+priv fn time_file(path: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pack.Damaged } {
+    let bytes = std.sys.Fs.read(path)?
+    let unpacker = pack.Unpacker.new()
+    let into: Vec<u8> = []
+    let (one, all): (Vec<u64>, Vec<u64>) = ([], [])
+    for _ in 0..ROUNDS {
+        let began = std.perf.now_ns()
+        unpacker.unpack_into(bytes, mut into)?
+        one.push(std.perf.now_ns() - began)
+    }
+    if pack.is_packed(bytes) {
+        for _ in 0..ROUNDS {
+            let began = std.perf.now_ns()
+            let whole = pack.unpack(bytes)?
+            all.push(std.perf.now_ns() - began)
+            if whole.len() != into.len() { fail pack.Damaged { what: "length" } }
+        }
+    } else { all = one.clone() }
+    std.sys.Stdio.write_out("{\"file\":${std.json.encode(path)},\"packed\":${bytes.len()},\"bytes\":${into.len()},\"one_core_us\":${quickest(one)},\"all_cores_us\":${quickest(all)}}\n")?
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pack.Damaged } {
+    if args.len() < 2 || !(args[0] == "check" || args[0] == "tiles" || args[0] == "time") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if args[0] == "time" {
+        for path in args[1..] { time_file(path)? }
+        return 0
+    }
+    provide { pack.Unpacking } { pack.tool(args)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            }
+            pack.Damaged { what } => {
+                std.sys.Stdio.eprintln("A packed file is damaged: $what")
+                1
+            }
+        }
+    }
+}

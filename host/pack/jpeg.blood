@@ -1,0 +1,383 @@
+namespace pack
+
+// Four RGBA8 layers of one size as the JPEG files that their pixels came from. That is for layers that
+// have to reach the card uncompressed: they take about a tenth of the room this way. Every pixel is the
+// one that libjpeg-turbo gives for the same files, with its accurate integer transform, its smoothing of
+// halved colors and its rounding, which are also what Pillow uses.
+//
+// This software is based in part on the work of the Independent JPEG Group. Ported to Blood from
+// libjpeg-turbo 3.1.0 and changed:
+//
+//     jidctint.c    `turned` and `paint_block`, without its short cut for a column or a row that has only
+//                   its first number
+//     jdsample.c    `Plane.smooth_row`, its h2v2_fancy_upsample, a row at a time
+//     jdcolor.c     the rounding in `Jpeg.colors`, without its tables
+//
+// The Huffman tables (`HuffmanTable`, `read_huffman`) follow stb_image.h v2.34, Copyright (c) 2017
+// Sean Barrett, MIT license, ported to Blood and changed. The rest is from the format's own description.
+// The licenses are in NOTICES.txt.
+//
+//     the 16 bytes of every packed file, how many files, the length of each and then, for each of the four
+//     layers, which file and which of its channels is the layer's alpha, 255 for none, all as u32s, and
+//     the files
+//
+// The first file has the colors. Layer n takes one pixel of every two by two: the left one in the upper
+// row for 0, then the right one, and the lower row's. A file for alpha has half its width and height.
+
+priv const LAYERS_HEAD: u64 = HEAD + 4
+/// The longest side of a JPEG file, in pixels.
+priv const MAX_SIDE: u64 = 4096
+
+/// One channel as the file has it: full size, or halved both ways for color.
+priv struct Plane {
+    /// How many pixels of the picture one sample spans, over the finest channel's.
+    halved: bool
+    /// Blocks across and down, and the samples row by row.
+    across: u64
+    down: u64
+    samples: Vec<u8>
+    table: u64
+    dc: u64
+    ac: u64
+}
+
+priv struct Jpeg {
+    width: u64
+    height: u64
+    planes: Vec<Plane>
+}
+
+priv struct HuffmanTable {
+    /// By the next nine bits: the symbol and the length of its code above it, or zero.
+    quick: Vec<u16>
+    /// The largest code of each length, filled up to sixteen bits, and where the symbols of that length begin.
+    most: [i32; 18]
+    offset: [i32; 17]
+    symbols: Vec<u8>
+}
+
+@derive(Copy)
+priv struct JpegBits {
+    at: u64
+    held: u64 = 0
+    count: u64 = 0
+}
+
+/// Have at least 48 bits at hand. A marker ends the data, and zeros follow.
+@inline(always)
+@overflow(wrap)
+priv fn JpegBits.fill(mut b: JpegBits, bytes: [u8]) {
+    while b.count <= 48 {
+        let v: u64 = 0
+        if b.at < bytes.len() {
+            v = bytes[b.at].to_u64()
+            if v == 255 {
+                if b.at + 1 < bytes.len() && bytes[b.at + 1] == 0 { b.at += 2 } else { v = 0 }
+            } else { b.at += 1 }
+        }
+        b.held |= v << (56 - b.count)
+        b.count += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn JpegBits.take(mut b: JpegBits, count: u64) -> i32 {
+    // Two steps, because a shift by all 64 bits is none.
+    let v = ((b.held >> 1) >> (63 - count)).to_i32()
+    b.held <<= count
+    b.count -= count
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn HuffmanTable.next(table: HuffmanTable, mut b: JpegBits) -> u64 {
+    let quick = table.quick[b.held >> 55].to_u64()
+    if quick != 0 {
+        let _ = b.take(quick >> 8)
+        return quick & 255
+    }
+    let code = (b.held >> 48).to_i32()
+    let length: u64 = 10
+    while code >= table.most[length] { length += 1 }
+    if length > 16 { return 0 }
+    let at = (code >> (16 - length).to_i32()) + table.offset[length]
+    let _ = b.take(length)
+    if at < 0 || at.to_u64() >= table.symbols.len() { 0 } else { table.symbols[at.to_u64()].to_u64() }
+}
+
+priv fn read_huffman(bytes: [u8]) -> (HuffmanTable, u64) fails { Damaged } {
+    if bytes.len() < 17 { fail damaged("Huffman table") }
+    let count: u64 = 0
+    for i in 1..17 { count += bytes[i].to_u64() }
+    if bytes.len() < 17 + count { fail damaged("Huffman table") }
+    let table = HuffmanTable { quick: Vec.filled<u16>(512, 0), most: [0; 18], offset: [0; 17], symbols: [b for b in bytes[17..17 + count]] }
+    let code: i32 = 0
+    let k: u64 = 0
+    for length in 1u64..17 {
+        table.offset[length] = k.to_i32() - code
+        for _ in 0..bytes[length].to_u64() {
+            if length <= 9 {
+                let first = code.to_u64() << (9 - length)
+                for i in first..std.num.min(first + (1 << (9 - length)), 512) { table.quick[i] = (length.to_u16() << 8) | bytes[17 + k].to_u16() }
+            }
+            code += 1
+            k += 1
+        }
+        table.most[length] = code << (16 - length).to_i32()
+        code *= 2
+    }
+    table.most[17] = std.i32.MAX
+    (table, 17 + count)
+}
+
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56,
+    57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+priv fn word(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() * 256 + bytes[at + 1].to_u64() }
+
+/// Decode a baseline file of three channels, color whole or halved both ways, up to its samples.
+priv fn read_jpeg(bytes: [u8]) -> Jpeg fails { Damaged } {
+    if bytes.len() < 4 || word(bytes, 0) != 0xffd8 { fail damaged("start") }
+    let steps: Vec<[i32; 64]> = [[1; 64], [1; 64], [1; 64], [1; 64]]
+    let empty = HuffmanTable { quick: Vec.filled<u16>(512, 0), most: [std.i32.MAX; 18], offset: [0; 17], symbols: [] }
+    let tables: Vec<HuffmanTable> = [empty.clone() for _ in 0..8]
+    let jpeg = Jpeg { width: 0, height: 0, planes: [] }
+    let at: u64 = 2
+    let again: u64 = 0
+    let names = [0u8; 3]
+    loop {
+        if at + 4 > bytes.len() || bytes[at] != 255 { fail damaged("marker") }
+        let kind = bytes[at + 1]
+        let end = at + 2 + word(bytes, at + 2)
+        if end > bytes.len() || end < at + 4 { fail damaged("segment") }
+        let part = bytes[at + 4..end]
+        at = end
+        if kind == 0xdb {
+            let p: u64 = 0
+            while p + 65 <= part.len() {
+                if part[p] > 3 { fail damaged("steps") }
+                for i in 0u64..64 { steps[part[p].to_u64()][ZIGZAG[i].to_u64()] = part[p + 1 + i].to_i32() }
+                p += 65
+            }
+        } else if kind == 0xc4 {
+            let p: u64 = 0
+            while p < part.len() {
+                let which = (part[p] >> 4).to_u64() * 4 + (part[p] & 15).to_u64()
+                if which > 7 { fail damaged("Huffman table") }
+                let (table, size) = read_huffman(part[p..])?
+                tables[which] = move table
+                p += size
+            }
+        } else if kind == 0xc0 {
+            // A file has one frame. Another would leave planes of the wrong size.
+            if !jpeg.planes.is_empty() || part.len() < 15 || part[0] != 8 || part[5] != 3 { fail damaged("frame") }
+            jpeg.height = word(part, 1)
+            jpeg.width = word(part, 3)
+            let fine = part[7]
+            if jpeg.width == 0 || jpeg.height == 0 || jpeg.width > MAX_SIDE || jpeg.height > MAX_SIDE || !(fine == 0x11 || fine == 0x22) { fail damaged("frame") }
+            let unit: u64 = if fine == 0x22 { 16 } else { 8 }
+            for c in 0u64..3 {
+                names[c] = part[6 + 3 * c]
+                if part[7 + 3 * c] != 0x11 && c > 0 || part[8 + 3 * c] > 3 { fail damaged("frame") }
+                let (across, down) = ((jpeg.width + unit - 1) / unit * (if c == 0 { unit / 8 } else { 1 }), (jpeg.height + unit - 1) / unit * (if c == 0 { unit / 8 } else { 1 }))
+                jpeg.planes.push(Plane { halved: c > 0 && unit == 16, across, down, samples: Vec.filled<u8>(64 * across * down, 0), table: part[8 + 3 * c].to_u64(), dc: 0, ac: 4 })
+            }
+        } else if kind == 0xdd {
+            if part.len() < 2 { fail damaged("restarts") }
+            again = word(part, 0)
+        } else if kind == 0xda {
+            if jpeg.planes.is_empty() || part.len() < 10 || part[0] != 3 { fail damaged("scan") }
+            for c in 0u64..3 {
+                if part[1 + 2 * c] != names[c] { fail damaged("scan") }
+                jpeg.planes[c].dc = (part[2 + 2 * c] >> 4).to_u64() & 3
+                jpeg.planes[c].ac = 4 + ((part[2 + 2 * c] & 3).to_u64())
+            }
+            break
+        } else if kind == 0xc1 || kind == 0xc2 || (kind > 0xc4 && kind < 0xd0 && kind != 0xc8 && kind != 0xcc) { fail damaged("kind of file") }
+    }
+    let b = JpegBits { at }
+    let last = [0i32; 3]
+    let left = again
+    let double: u64 = if jpeg.planes[1].halved { 2 } else { 1 }
+    for my in 0..jpeg.planes[1].down {
+        for mx in 0..jpeg.planes[1].across {
+            if again > 0 {
+                if left == 0 {
+                    // The next marker, after which everything begins again.
+                    while b.at + 1 < bytes.len() && !(bytes[b.at] == 255 && bytes[b.at + 1] >= 0xd0 && bytes[b.at + 1] <= 0xd7) { b.at += 1 }
+                    b = JpegBits { at: b.at + 2 }
+                    last = [0; 3]
+                    left = again
+                }
+                left -= 1
+            }
+            for c in 0u64..3 {
+                let own: u64 = if c == 0 { double } else { 1 }
+                for v in 0..own {
+                    for h in 0..own {
+                        let block = [0i32; 64]
+                        let most = read_block(mut b, bytes, tables[jpeg.planes[c].dc], tables[jpeg.planes[c].ac], steps[jpeg.planes[c].table], mut last[c], mut block)
+                        let row = 8 * jpeg.planes[c].across
+                        paint_block(block, most, mut jpeg.planes[c].samples, (my * own + v) * 8 * row + (mx * own + h) * 8, row)
+                    }
+                }
+            }
+        }
+    }
+    // A whole file has a marker behind its last block. Past the end there were only zeros.
+    if b.at >= bytes.len() { fail damaged("length") }
+    jpeg
+}
+
+/// The 64 numbers of a block, times their steps, and the place of the last that is not zero.
+@inline(always)
+@overflow(wrap)
+priv fn read_block(mut b: JpegBits, bytes: [u8], dc: HuffmanTable, ac: HuffmanTable, steps: [i32; 64], mut last: i32, mut block: [i32; 64]) -> u64 {
+    b.fill(bytes)
+    let size = dc.next(mut b) & 15
+    if size > 0 { last += extended(b.take(size), size) }
+    block[0] = last * steps[0]
+    let k: u64 = 1
+    let most: u64 = 0
+    while k < 64 {
+        if b.count < 32 { b.fill(bytes) }
+        let both = ac.next(mut b)
+        let (run, size) = (both >> 4, both & 15)
+        if size == 0 {
+            if run != 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { break }
+        let place = ZIGZAG[k].to_u64()
+        block[place] = extended(b.take(size), size) * steps[place]
+        most = k
+        k += 1
+    }
+    most
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn extended(v: i32, size: u64) -> i32 { if v < 1 << (size - 1).to_i32() { v - (1 << size.to_i32()) + 1 } else { v } }
+
+/// jidctint.c's transform, by the Independent JPEG Group. The constants are shares of 8192.
+@inline(always)
+@overflow(wrap)
+priv fn turned(i: [i32; 8]) -> [i32; 8] {
+    let z = (i[2] + i[6]) * 4433
+    let (t2, t3) = (z - i[6] * 15137, z + i[2] * 6270)
+    let (t0, t1) = ((i[0] + i[4]) << 13, (i[0] - i[4]) << 13)
+    let (a, d, b, c) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2)
+    let (z1, z2, z3, z4) = (i[7] + i[1], i[5] + i[3], i[7] + i[3], i[5] + i[1])
+    let z5 = (z3 + z4) * 9633
+    let (y1, y2, y3, y4) = (-z1 * 7373, -z2 * 20995, z5 - z3 * 16069, z5 - z4 * 3196)
+    let (u0, u1, u2, u3) = (i[7] * 2446 + y1 + y3, i[5] * 16819 + y2 + y4, i[3] * 25172 + y2 + y3, i[1] * 12299 + y1 + y4)
+    [a + u3, b + u2, c + u1, d + u0, d - u0, c - u1, b - u2, a - u3]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn paint_block(block: [i32; 64], most: u64, mut samples: [u8], at: u64, row: u64) {
+    if most == 0 {
+        // One shade all over.
+        let shade = std.num.clamp(((block[0] * 4 + 16) >> 5) + 128, 0, 255).to_u8()
+        for y in 0u64..8 { for x in 0u64..8 { samples[at + y * row + x] = shade } }
+        return
+    }
+    let work = [0i32; 64]
+    for x in 0u64..8 {
+        let out = turned([block[x], block[8 + x], block[16 + x], block[24 + x], block[32 + x], block[40 + x], block[48 + x], block[56 + x]])
+        for y in 0u64..8 { work[8 * y + x] = (out[y] + 1024) >> 11 }
+    }
+    for y in 0u64..8 {
+        let o = 8 * y
+        let out = turned([work[o], work[o + 1], work[o + 2], work[o + 3], work[o + 4], work[o + 5], work[o + 6], work[o + 7]])
+        for x in 0u64..8 { samples[at + y * row + x] = std.num.clamp(((out[x] + 131072) >> 18) + 128, 0, 255).to_u8() }
+    }
+}
+
+/// One row of a halved channel at full size: three parts of the nearest sample and one of the next, down and across.
+@overflow(wrap)
+priv fn Plane.smooth_row(plane: Plane, y: u64, width: u64, height: u64, mut out: Vec<i32>) {
+    let row = 8 * plane.across
+    let (wide, tall) = ((width + 1) / 2, (height + 1) / 2)
+    let near = y / 2
+    let far = if y % 2 == 0 { if near == 0 { 0 } else { near - 1 } } else { std.num.min(near + 1, tall - 1) }
+    let (a, b) = (plane.samples[near * row..near * row + wide], plane.samples[far * row..far * row + wide])
+    let this = 3 * a[0].to_i32() + b[0].to_i32()
+    let last = this
+    for x in 0..wide {
+        let next = if x + 1 < wide { 3 * a[x + 1].to_i32() + b[x + 1].to_i32() } else { this }
+        out[2 * x] = if x == 0 { (4 * this + 8) >> 4 } else { (3 * this + last + 8) >> 4 }
+        out[2 * x + 1] = if x + 1 == wide { (4 * this + 7) >> 4 } else { (3 * this + next + 7) >> 4 }
+        last = this
+        this = next
+    }
+}
+
+/// A row of a channel at full size.
+priv fn Plane.whole_row(plane: Plane, y: u64, width: u64, height: u64, mut out: Vec<i32>) {
+    if plane.halved {
+        plane.smooth_row(y, width, height, mut out)
+        return
+    }
+    let from = y * 8 * plane.across
+    for x in 0..width { out[x] = plane.samples[from + x].to_i32() }
+}
+
+/// The colors of a row, red lowest, without alpha.
+@overflow(wrap)
+priv fn Jpeg.colors(jpeg: Jpeg, y: u64, mut rows: [Vec<i32>; 3], mut out: Vec<u32>) {
+    for c in 0u64..3 { jpeg.planes[c].whole_row(y, jpeg.width, jpeg.height, mut rows[c]) }
+    for x in 0..jpeg.width {
+        let (l, cb, cr) = (rows[0][x], rows[1][x] - 128, rows[2][x] - 128)
+        let r = std.num.clamp(l + ((91881 * cr + 32768) >> 16), 0, 255)
+        let g = std.num.clamp(l + ((-22554 * cb - 46802 * cr + 32768) >> 16), 0, 255)
+        let b = std.num.clamp(l + ((116130 * cb + 32768) >> 16), 0, 255)
+        out[x] = r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16)
+    }
+}
+
+/// The four layers of such a file, one after another, RGBA.
+priv fn unpack_layers(bytes: [u8], mut into: Vec<u8>) fails { Damaged } {
+    if bytes.len() < LAYERS_HEAD { fail damaged("head") }
+    let count = std.bytes.load_u32_le(bytes, HEAD).to_u64()
+    let at = LAYERS_HEAD + 4 * count + 32
+    if count == 0 || count > 4 || at > bytes.len() { fail damaged("head") }
+    let jpegs: Vec<Jpeg> = []
+    for i in 0..count {
+        let end = at + std.bytes.load_u32_le(bytes, LAYERS_HEAD + 4 * i).to_u64()
+        if end > bytes.len() { fail damaged("length") }
+        jpegs.push(read_jpeg(bytes[at..end])?)
+        at = end
+    }
+    let (wide, tall) = (jpegs[0].width / 2, jpegs[0].height / 2)
+    let size = 4 * wide * tall
+    if at != bytes.len() || size == 0 || unpacked_size(bytes) != 4 * size { fail damaged("length") }
+    resize(mut into, 4 * size)
+    let row = Vec.filled<u32>(2 * wide + 16, 0)
+    let rows = [Vec.filled<i32>(2 * wide + 16, 0) for _ in 0u64..3]
+    let three = [std.mem.take(mut rows[0]), std.mem.take(mut rows[1]), std.mem.take(mut rows[2])]
+    for y in 0..2 * tall {
+        jpegs[0].colors(y, mut three, mut row)
+        for x in 0..2 * wide {
+            std.bytes.store_u32_le_slice(mut into, (y % 2 * 2 + x % 2) * size + 4 * (y / 2 * wide + x / 2), row[x] | 0xff000000)
+        }
+    }
+    for q in 0u64..4 {
+        let from = std.bytes.load_u32_le(bytes, LAYERS_HEAD + 4 * count + 8 * q).to_u64()
+        let channel = std.bytes.load_u32_le(bytes, LAYERS_HEAD + 4 * count + 8 * q + 4).to_u64()
+        if from == 255 { continue }
+        if from >= count || channel > 2 || jpegs[from].width != wide || jpegs[from].height != tall { fail damaged("alpha") }
+        for y in 0..tall {
+            jpegs[from].colors(y, mut three, mut row)
+            for x in 0..wide { into[q * size + 4 * (y * wide + x) + 3] = ((row[x] >> (8 * channel).to_u32()) & 255).to_u8() }
+        }
+    }
+}

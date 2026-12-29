@@ -1,0 +1,35 @@
+namespace pack
+
+// A sound of 16-bit samples as Vorbis. Only what a decoder needs is kept of the encoder's file.
+//
+//     the 16 bytes of every packed file, the channels, the frames, the frames to leave out first and how
+//     many packets as u32s, the length of every packet as a u16, the packets
+//
+// A frame is one sample of every channel.
+
+priv const SOUND_HEAD: u64 = HEAD + 16
+/// The most frames, ten minutes at 48 kHz.
+priv const MAX_FRAMES: u64 = 28_800_000
+
+/// The samples of a packed sound: 16 bits each, the channels in turns.
+priv fn unpack_sound(bytes: [u8], mut into: Vec<u8>) fails { Damaged } {
+    if bytes.len() < SOUND_HEAD { fail damaged("head") }
+    let channels = std.bytes.load_u32_le(bytes, 16).to_u64()
+    let frames = std.bytes.load_u32_le(bytes, 20).to_u64()
+    let skip = std.bytes.load_u32_le(bytes, 24).to_u64()
+    let count = std.bytes.load_u32_le(bytes, 28).to_u64()
+    let at = SOUND_HEAD + 2 * count
+    // A packet gives no more frames than half the longest block. So a short file asks for little memory.
+    if channels == 0 || channels > 2 || skip > MAX_FRAMES || frames > MAX_FRAMES || skip + frames > count * MAX_BLOCK / 2 || at > bytes.len() ||
+        unpacked_size(bytes) != 2 * channels * frames { fail damaged("head") }
+    let packets = Vec.with_capacity<[u64; 2]>(count)
+    for i in 0..count {
+        let end = at + std.bytes.load_u16_le(bytes, SOUND_HEAD + 2 * i).to_u64()
+        if end > bytes.len() { fail damaged("length") }
+        packets.push([at, end])
+        at = end
+    }
+    if at != bytes.len() { fail damaged("length") }
+    resize(mut into, 2 * channels * frames)
+    decode_vorbis(bytes, packets, skip, frames, mut into.items.slice_mut(0, 2 * channels * frames))?
+}
