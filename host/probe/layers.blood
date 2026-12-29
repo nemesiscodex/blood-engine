@@ -110,8 +110,15 @@ priv fn equal_layers(cull_back: bool) needs { gpu.Gpu } {
     assert gpu.Gpu.surface_layers(3, target, false, cull_back, arrays)
     defer gpu.Gpu.close()
     assert !gpu.Gpu.surface_layers(3, target, false, cull_back, arrays)
-    // Geometry can arrive before, between or after the layers.
+    // Geometry can arrive before, between or after the layers, and the room for it too.
+    let more = cover()
+    for value in cover() { more.push(value) }
+    assert !gpu.Gpu.upload(more)
+    refused(gpu.Gpu.vertex_room(2), "invalid vertex capacity")
+    assert gpu.Gpu.vertex_room(more.len() / 16)
+    assert gpu.Gpu.upload(more)
     assert gpu.Gpu.upload(cover())
+    refused(gpu.Gpu.vertex_room(3), "vertex room comes before the first upload")
     let order: [(u32, u32); 8] = [(1, 2), (0, 4), (0, 0), (1, 0), (0, 3), (0, 1), (1, 1), (0, 2)]
     let picture = Vec.filled<u8>(3 * SIDE * SIDE, 9)
     for i in 0..8 {

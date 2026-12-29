@@ -802,6 +802,21 @@ bool gpu_upload(const float *data, size_t count) {
     return upload(data, count / SURFACE_FLOATS, true);
 }
 
+bool gpu_vertex_room(Uint64 capacity) {
+    if (!gpu.loaded || !gpu.surface) return SDL_SetError("vertex room requires a surface session");
+    if (gpu.mesh.count) return SDL_SetError("vertex room comes before the first upload");
+    Uint32 stride = vertex_size(true);
+    if (capacity < 3 || capacity > UINT32_MAX / stride) return SDL_SetError("invalid vertex capacity");
+    VertexBuffer next = { 0 };
+    if (!reserve_vertices(&next, (Uint32)capacity, stride)) {
+        release_vertices(&next);
+        return error("vertex buffers");
+    }
+    release_vertices(&gpu.mesh);
+    gpu.mesh = next;
+    return true;
+}
+
 bool gpu_upload_shared(const float *data, size_t floats, const Uint32 *corners, size_t count) {
     size_t vertices = floats / SURFACE_FLOATS;
     if (!gpu.loaded || !gpu.surface || !vertices || floats % SURFACE_FLOATS || vertices > gpu.mesh.capacity)

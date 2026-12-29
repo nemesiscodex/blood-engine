@@ -362,6 +362,12 @@ pub extern service Gpu {
     /// Open without uploading. Reserve at least 3 vertices and at most 2^32 - 1 bytes.
     /// The same session, target and device checks apply as for open.
     fn reserve(capacity: u64, target: Target, window: bool) -> bool = "gpu_reserve"
+    /// Change how many vertices a surface session can hold, from 3 up to 2^32 - 1 bytes, before its
+    /// first upload. A program can then open a session with 3, fill its layers while another thread
+    /// still puts the mesh together, and make room once it knows the size.
+    /// Reject other sessions, invalid sizes, a call after an upload and device errors. Rejection
+    /// changes nothing.
+    fn vertex_room(capacity: u64) -> bool = "gpu_vertex_room"
     /// Replace solid triangles. Reject a closed or surface session, empty or incomplete triangles,
     /// more vertices than open or reserve allowed, or an upload failure.
     fn update(vertices: [Vertex]) -> bool = "gpu_update"
