@@ -1,6 +1,6 @@
 ---
 name: blood-engine
-description: Find a Blood Engine API, reproduce a simulation at a specific tick, diagnose rejected input, or verify a change to timing or replay.
+description: Find a Blood Engine API, reproduce a simulation at a specific tick, diagnose rejected input, verify a change to timing or replay, or make a game's frames, loading or memory cheaper.
 ---
 
 # Work on a simulation
@@ -48,6 +48,12 @@ For repeatable comparisons use the same script, seed, camera, tick rate and
 resolution. Check the decoded picture and sound at the first changed tick.
 Report total wall time through the final MP4, plus any first build separately.
 Use `./host/record-check` for public tests with synthetic frames and sound.
+
+## Make a game faster
+
+Read [the speed guide](../../../host/PERFORMANCE.md) before you change a shader, a mesh, loading or
+memory. Take the suspect out and time that first. Check its list of what did not pay before you try an
+idea. Time a Mac and a desktop GPU separately.
 
 ## Prove the fix
 

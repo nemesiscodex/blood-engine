@@ -64,6 +64,10 @@ priv fn choices() -> Vec<Choice> {
         Choice { name: "all above but the scale", target: all, shader: 1, keep: 31 },
         Choice { name: "all, without the pre-pass", target: shaded, shader: 1, keep: 31 },
         Choice { name: "all, with scale and upscale", target: least, shader: 1, keep: 31 },
+        // What the shader itself does to the row "all above but the scale". See heavy.frag.
+        Choice { name: "all, one flat color", target: all, shader: 4, keep: 31 },
+        Choice { name: "all, unreached discard", target: all, shader: 2, keep: 31 },
+        Choice { name: "all, twelve lamps skipped", target: all, shader: 3, keep: 31 },
     ]
 }
 
