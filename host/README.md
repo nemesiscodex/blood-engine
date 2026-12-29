@@ -10,6 +10,7 @@ a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [checks and measurements of lean frames](lean/main.blood) and a
 [layered sound example](sound/main.blood). The [MP4 recorder](record/main.blood) is
 there too, with its [guide](RECORD.md).
+[Make a game fast](PERFORMANCE.md) says how to find what is slow, what pays and what does not.
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
 camera and handles input in Blood. C owns SDL events, GPU resources, presentation
@@ -387,29 +388,29 @@ executable. 0 follows `gpu.Gpu.shade(n)`, which picks the shader for the whole s
 the place it shows. All of them share the inputs, textures and uniform block of `surface.frag`, so one source
 with `#ifdef` can build them all.
 
-- **Move `discard` out.** Apple's GPUs skip surfaces hidden behind others, but only for shaders that cannot
-  discard. One rare effect with a `discard` in the main shader makes every hidden layer of the scene pay. Give
-  surfaces with holes their own shader. A blended effect can write zeros instead.
-- **Leave out what a scene cannot show.** Constants let the compiler drop whole branches.
-- **Compile them while loading.** The first frame with a new shader compiles it, which can take a second. Name
-  all of them in `gpu.Gpu.prepare` once the textures, tables and meshes are in place. It compiles on several
-  threads, in that order, and a frame waits only for the shaders it draws with. To keep a loading picture
-  moving instead, draw it until `gpu.Gpu.prepared()` is 1. Then a second call can name what comes later, and
-  compile it behind the scene that is already drawn.
+`gpu.Gpu.stand_in(a, b)` draws with `b` whatever names `a`, until you change it back.
 
-  ```blood
-  assert gpu.Gpu.prepare([
-      gpu.Pipeline { shader: 1 }, gpu.Pipeline { shader: 1, cull_back: 1 },
-      gpu.Pipeline { shader: 3, input: gpu.INPUT_SKINNED },
-  ])
-  while gpu.Gpu.prepared() < 1.0 {
-      if gpu.Gpu.poll() == 1 { return }
-      // A window needs no copy of the picture. Paint it with loading_paint to show how far it is.
-      assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
-  }
-  ```
-- **Say what a copy never draws.** A copy for one kind of surface needs fewer registers, so the GPU runs more
-  pixels at once. This counts for more than the instructions it saves, most of all on a tile GPU.
+[The speed guide](PERFORMANCE.md#give-each-frame-the-shortest-shader-that-can-draw-it) says how to split a
+shader, what that gained and why [`discard`](PERFORMANCE.md#keep-discard-out-of-the-main-shader) needs a
+shader of its own.
+
+**Compile them while loading.** The first frame with a new shader compiles it, which can take a second. Name
+all of them in `gpu.Gpu.prepare` once the textures, tables and meshes are in place. It compiles on several
+threads, in that order, and a frame waits only for the shaders it draws with. To keep a loading picture
+moving instead, draw it until `gpu.Gpu.prepared()` is 1. Then a second call can name what comes later, and
+compile it behind the scene that is already drawn.
+
+```blood
+assert gpu.Gpu.prepare([
+    gpu.Pipeline { shader: 1 }, gpu.Pipeline { shader: 1, cull_back: 1 },
+    gpu.Pipeline { shader: 3, input: gpu.INPUT_SKINNED },
+])
+while gpu.Gpu.prepared() < 1.0 {
+    if gpu.Gpu.poll() == 1 { return }
+    // A window needs no copy of the picture. Paint it with loading_paint to show how far it is.
+    assert gpu.Gpu.loading_frame(mut none.slice_mut(0, 0))
+}
+```
 
 ## Size the uniform block
 
@@ -909,49 +910,9 @@ The two pictures differ by 0.03 of 255 steps on average.
 ### Measure GPU time
 
 `./host/effects-measure` prints what each part adds at 2560 x 1440, or at a size you pass, in about
-half a minute. SDL has no GPU timestamps, so it uses two calls that any program can use:
-
-- `frame_hidden` draws a frame without showing or capturing it.
-- `finish` waits until the GPU is done.
-
-Call `finish`, read the clock, draw many frames, call `finish` and read the clock again. Then do
-the same without the part and subtract. To repeat one unchanged frame,
-[`time_frames`](#measure-before-you-choose) is a single call. These two let the program run passes
-or change uniforms between frames.
-
-```blood
-assert gpu.Gpu.finish()
-let start = std.sys.Clock.now()
-for _ in 0..30 { assert gpu.Gpu.frame_hidden(true) }
-assert gpu.Gpu.finish()
-let nanoseconds = (std.sys.Clock.now() - start) / 30
-```
-
-These are medians of nine rounds in milliseconds, from one Linux desktop with a Radeon RX 6800 series GPU. The
-range within a run was mostly below 0.01, and up to 0.04 while the GPU changed its clock. Two and
-four samples came out alike.
-
-| Part at 2560 x 1440 | 1 sample | 4 samples |
-| --- | --- | --- |
-| Scene alone | 0.14 | 0.19 |
-| Fog from two passes | 0.04 | 0.04 |
-| Fog lookup while the passes rest | below 0.01 | 0.01 |
-| The same fog, 64 steps in every pixel | 5.46 | 5.54 |
-| Bloom | 0.08 | 0.08 |
-| Close fire, about half of the picture, full size | 0.69 | 0.69 |
-| Close fire, half size | 0.24 | 0.30 |
-| Distant fires, full size | 0.06 | 0.07 |
-| Distant fires, half size | 0.08 | 0.15 |
-| Depth from the second output | not needed | 0.06 |
-
-**The half-size layer has a price of its own**, about 0.06 ms here with one sample and 0.13 ms with
-more, because it reads the depth of the whole picture. It pays off for fire or smoke that covers
-much of the screen in several sheets, not for a few distant torches. A program can choose per
-frame, because `premultiplied` may change with every `spans` call.
-
-**Constants or a table.** 1024 colors cost the same per frame both ways, 0.13 ms. But the first
-frame with the constants took 100 ms and with the table 3 ms, because the driver compiles the
-constants into the shader. Compiled shaders were not kept on disk for this comparison.
+half a minute. The speed guide has [its results](PERFORMANCE.md#draw-soft-effects-at-half-size-when-they-are-large),
+[tables against constants](PERFORMANCE.md#put-tables-in-storage-buffers) and
+[the two calls it times with](PERFORMANCE.md#time-frames), which any program can use.
 
 ## Cast shadows from a point light
 
@@ -1257,42 +1218,9 @@ the same pixels as before.
 ```
 
 This draws one heavy scene at 2560 x 1440 with each option and prints GPU milliseconds per
-frame: eight covered layers with a costly shader, 8,000 blades about a pixel wide, and six
-shadow faces. The pictures let you compare edges by eye.
-
-SDL's GPU API has no timestamps. `gpu.Gpu.time_frames(depth, frames)` submits equal frames
-back to back, waits for one fence and returns nanoseconds. Use it on your own scene in the
-same way.
-
-- It measures how fast the GPU finishes frames, not how long one frame takes from start to
-  end. Work of neighboring frames may overlap, as it does in a running game.
-- On a Linux desktop with a Radeon RX 6800 series GPU, one run gave these medians in
-  milliseconds. The highest and lowest of five rounds were at most 0.13 apart.
-
-  | Session | GPU ms per frame | Target memory |
-  | --- | --- | --- |
-  | Defaults, 4 samples | 3.09 | 404 MB |
-  | Small formats | 2.83 | 256 MB |
-  | 2 samples | 2.92 | 256 MB |
-  | 1 sample | 2.68 | 124 MB |
-  | Pre-pass | 1.75 | 404 MB |
-  | D16 shadows with hardware comparison | 2.65 | 366 MB |
-  | The same, five or six faces kept | 2.43 or 2.38 | 366 MB |
-  | Scale 0.67 | 1.83 | 209 MB |
-  | Scale 0.67 with the sharp upscale | 2.25 | 268 MB |
-  | Small formats, 2 samples, pre-pass, D16, five faces kept | 0.82 | 130 MB |
-  | The same without the pre-pass | 2.13 | 130 MB |
-  | The same with the pre-pass, scale and upscale | 0.85 | 95 MB |
-
-  The sharp upscale costs a fixed 0.4 ms here. Once the pre-pass has removed the hidden work, a
-  smaller scene no longer pays for it in this test. Your shaders decide. 200 patches and a tiny
-  frame took 2.67 ms, and 0.51 ms with `fewer_copies`.
-- The command prints the fixed cost of one measurement. Spread over a batch it is below 0.01 ms
-  per frame. Compare the ranges of five rounds before you trust a smaller difference than that.
-- It says nothing about one pass alone. Compare two sessions that differ in one option.
-- When frames cost less than about 0.1 ms, recording them on the CPU can take longer than
-  drawing them, and the result is CPU time.
-- Showing the frame in a window is not included.
+frame. The pictures let you compare edges by eye. The speed guide has
+[the results on one GPU](PERFORMANCE.md#choose-the-options-of-the-target) and
+[how to time your own scene](PERFORMANCE.md#time-frames).
 
 ### Choose smaller targets
 
