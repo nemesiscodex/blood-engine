@@ -36,6 +36,8 @@ Pass binary glTF bytes to `engine.decode_glb`. The [decoder](engine/glb.blood) a
 
 Run `./host/check` to render a depth test offscreen with Metal on macOS or Vulkan on Linux. Run `./host/target/viewer` to see it in a window. Space toggles depth and Escape exits. See [the host guide](host/README.md) for SDL3 and shader requirements. The core checks need neither SDL nor a GPU.
 
+Read [Make a game fast](host/PERFORMANCE.md) before you build a scene on it. It has the rules for shaders, triangles, loading and memory, with what each one gained and what did not pay.
+
 ## Record gameplay
 
 Stream frames and game sound to the [optional MP4 recorder](host/RECORD.md).
