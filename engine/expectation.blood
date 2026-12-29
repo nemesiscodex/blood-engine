@@ -1,0 +1,39 @@
+namespace engine
+
+/// An equality check on one game-defined field. Line is the one-based source
+/// line, or zero for a check with no source file.
+@derive(Copy)
+pub struct Expectation<F, V> {
+    pub line: u64
+    pub field: F
+    pub expected: V
+}
+
+/// The first failed check, at the tick where the game supplied the value.
+/// A runner can reproduce that tick using the same inputs to capture a frame.
+@derive(Copy, Eq, std.Json)
+pub struct Mismatch<F, V> {
+    pub line: u64
+    pub tick: u64
+    pub field: F
+    pub expected: V
+    pub actual: V
+}
+
+/// Compare one value at a checkpoint, without storing a trace or allocating space.
+pub fn Expectation.check<F: Copy, V: Copy + Eq>(e: Expectation<F, V>, tick: u64, actual: V) -> Option<Mismatch<F, V>> {
+    if actual == e.expected { return .None }
+    .Some(Mismatch { line: e.line, tick, field: e.field, expected: e.expected, actual })
+}
+
+/// Evaluate active checks in order at a tick, stopping at the first failure.
+/// Call after each simulation step to enforce checks throughout a play.
+pub fn first_mismatch<F: Copy, V: Copy + Eq>(
+    checks: [Expectation<F, V>], tick: u64, observe: F -> V,
+) -> Option<Mismatch<F, V>> {
+    for check in checks {
+        let failure = check.check(tick, observe(check.field))
+        if failure.is_some() { return failure }
+    }
+    .None
+}

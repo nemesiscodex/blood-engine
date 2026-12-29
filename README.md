@@ -28,6 +28,19 @@ Change the seed or tick without compiling again. Tick zero shows the initial sta
 
 The verifier reruns the seed in a fresh process and compares every roll and total in order. A difference returns exit status 1 and identifies the first tick, player, field and values on stderr. Invalid input returns 2. Version 1 accepts at most 10,000 ticks and 4 MiB of input. See [the trace API](engine/trace.blood) to record your own observations.
 
+## Check a saved play
+
+A play saves the inputs and the conditions the game must meet. Keep the replay
+and its fields in the game. Use [`Expectation.check`](engine/expectation.blood)
+at a checkpoint, or `engine.first_mismatch` after each step for conditions that
+must keep holding. Supply the tick of the observed state, starting at zero for
+the initial state. A mismatch gives the source line, tick, field and both values.
+Serialize it to JSON for a command that can replay the same inputs and capture
+that tick with the game's camera.
+
+Run `blood test example/play_tests.blood --release` for a small starting
+play. It rolls two dice from a saved seed and checks both scores at tick 12.
+
 ## Read static geometry
 
 Pass binary glTF bytes to `engine.decode_glb`. The [decoder](engine/glb.blood) accepts one untransformed mesh with indexed triangles, floating-point positions and normals, and opaque material colors. It bounds output sizes and returns a typed error for unsupported features or malformed input. File access and rendering stay with the caller. Run `blood test engine/glb_tests.blood` for self-contained examples.

@@ -1,0 +1,22 @@
+namespace engine
+
+test "a checkpoint reports the field, source line, tick and values" {
+    let check = Expectation { line: 7, field: true, expected: 4u64 }
+    assert check.check(0, 4).is_none()
+    let mismatch = Mismatch { line: 7, tick: 12, field: true, expected: 4u64, actual: 3u64 }
+    assert check.check(12, 3) == .Some(mismatch)
+    assert std.json.encode(mismatch) == "{\"line\":7,\"tick\":12,\"field\":true,\"expected\":4,\"actual\":3}"
+}
+
+test "active checks are evaluated in source order and stop at the first failure" {
+    let checks: [Expectation<u64, u64>; 3] = [
+        Expectation { line: 2, field: 0, expected: 5 },
+        Expectation { line: 3, field: 1, expected: 8 },
+        Expectation { line: 4, field: 2, expected: 9 },
+    ]
+    let values: [u64; 2] = [5, 6]
+    let matching = first_mismatch(checks[..1], 3) { field => values[field] }
+    assert matching.is_none()
+    let failed = first_mismatch(checks, 4) { field => values[field] }
+    assert failed == .Some(Mismatch { line: 3, tick: 4, field: 1, expected: 8, actual: 6 })
+}

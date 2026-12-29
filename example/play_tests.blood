@@ -1,0 +1,13 @@
+namespace example
+
+/// The route to replay: seed 42, twelve ticks, and a goal for each player.
+test "both players reach their scores in twelve ticks" {
+    let timeline = engine.Timeline.new(2)
+    let scores = play(mut timeline, 42, 12) { _, _ => () }?
+    let checks: [engine.Expectation<u64, u64>; 2] = [
+        engine.Expectation { line: 0, field: 0, expected: 39 },
+        engine.Expectation { line: 0, field: 1, expected: 29 },
+    ]
+    let failure = engine.first_mismatch(checks, timeline.tick()) { player => scores[player] }
+    assert failure.is_none()
+}
