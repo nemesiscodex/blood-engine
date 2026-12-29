@@ -34,8 +34,9 @@ walks and turns with the lamp lit.
 
 What such cuts said:
 
-- With one flat color the scene of `./host/lean-measure` takes 0.33 ms instead of 0.82. No better shader
-  can save more than 0.49.
+- With one flat color the scene of `./host/lean-measure` takes 0.33 ms instead of 0.82 on the RX 6800. No
+  better shader can save more than 0.49. On the Mac it takes 0.56 instead of 2.88, so there the shader is
+  four fifths of the frame.
 - An indoor view of a game with 1.5 million triangles took 3.0 ms, and 1.8 with one flat color (RX 6800).
   It needed fewer triangles, not better shading.
 - A lit figure close to the camera cost a game 3.5 ms (Mac). Half of that was the room in the light of
@@ -110,7 +111,8 @@ runs more pixels at once.
 | The same for a room lit by another player's torch | 0.8 to 0.9 ms | not recorded |
 
 `./host/lean-measure` has a row with twelve lamps that no pixel reaches. On the RX 6800 they cost
-nothing: 0.82 ms with and without them. Run it on the Mac you target, where this was not measured.
+nothing: 0.82 ms with and without them. On the Mac they cost 0.07 ms, 2.95 instead of 2.88. That shader is
+short. The table above shows what the same thing does to a long one.
 
 **Give a rare full-screen effect its own copy** of `post.frag` or `polish.frag`, with `finish_with` and
 `polish_with`. These passes touch every pixel.
@@ -122,13 +124,15 @@ skipping hidden surfaces. Blended effects can write zeros instead.
 
 - RX 6800, `./host/lean-measure`: 0.82 ms without and 2.19 with an unreached `discard`. The host has to
   leave such a shader out of the [depth pre-pass](README.md#draw-depth-first).
-- Apple's GPUs hide covered surfaces by themselves, but only for shaders that cannot discard.
+- Apple's GPUs hide covered surfaces by themselves, but only for shaders that cannot discard. In the same
+  test the Mac lost 0.1 ms, 2.88 to 2.98.
 
 ### Lay depth first on a desktop GPU
 
 **Set `prepass: 1` on Linux and leave it off on a Mac**, which already does this in hardware.
 
 - RX 6800, `./host/lean-measure`: 3.12 to 1.78 ms, and 2.12 to 0.82 with small targets.
+- Mac, the same test: 3.41 ms with and without it, and 2.88 and 2.87 with small targets.
 - A game, RX 6800, thirty views: 5.5 to 3.7 ms on average, although every opaque vertex runs twice.
 
 ### Call a long function once
@@ -242,31 +246,35 @@ because `premultiplied` may change with every `spans` call.
 ### Choose the options of the target
 
 `./host/lean-measure` draws eight covered layers with a costly shader, 8,000 blades about a pixel wide and
-six shadow faces. Medians of five rounds on the RX 6800, at most 0.12 apart. Other programs were open, and
-a second run agreed within 0.02.
+six shadow faces. GPU milliseconds per frame, medians of five rounds. On the RX 6800 they were at most 0.12
+apart, with other programs open, and a second run agreed within 0.02. The Mac ran once, at most 0.33 apart.
 
-| Session | GPU ms per frame | Target memory |
-| --- | --- | --- |
-| Defaults, 4 samples | 3.12 | 404 MB |
-| Small formats | 2.83 | 256 MB |
-| 2 samples | 2.92 | 256 MB |
-| 1 sample | 2.68 | 124 MB |
-| Pre-pass | 1.78 | 404 MB |
-| D16 shadows with hardware comparison | 2.66 | 366 MB |
-| The same, five or six faces kept | 2.44 or 2.38 | 366 MB |
-| Scale 0.67 | 1.83 | 209 MB |
-| Scale 0.67 with the sharp upscale | 2.26 | 268 MB |
-| Small formats, 2 samples, pre-pass, D16, five faces kept | 0.82 | 130 MB |
-| The same without the pre-pass | 2.12 | 130 MB |
-| The same with the pre-pass, scale and upscale | 0.85 | 95 MB |
-| The row with 0.82, in one flat color | 0.33 | 130 MB |
-| The row with 0.82 and a `discard` that never runs | 2.19 | 130 MB |
-| The row with 0.82 and twelve lamps that never run | 0.82 | 130 MB |
+| Session | RX 6800 | Mac, also 2560 x 1440 | Target memory |
+| --- | --- | --- | --- |
+| Defaults, 4 samples | 3.12 | 3.41 | 404 MB |
+| Small formats | 2.83 | 3.36 | 256 MB |
+| 2 samples | 2.92 | 3.16 | 256 MB |
+| 1 sample | 2.68 | 2.96 | 124 MB |
+| Pre-pass | 1.78 | 3.41 | 404 MB |
+| D16 shadows with hardware comparison | 2.66 | 3.33 | 366 MB |
+| The same, five or six faces kept | 2.44 or 2.38 | 3.19 or 3.13 | 366 MB |
+| Scale 0.67 | 1.83 | 2.10 | 209 MB |
+| Scale 0.67 with the sharp upscale | 2.26 | 3.02 | 268 MB |
+| Small formats, 2 samples, pre-pass, D16, five faces kept | 0.82 | 2.88 | 130 MB |
+| The same without the pre-pass | 2.12 | 2.87 | 130 MB |
+| The same with the pre-pass, scale and upscale | 0.85 | 2.61 | 95 MB |
+| The row with 0.82, in one flat color | 0.33 | 0.56 | 130 MB |
+| The row with 0.82 and a `discard` that never runs | 2.19 | 2.98 | 130 MB |
+| The row with 0.82 and twelve lamps that never run | 0.82 | 2.95 | 130 MB |
 
 The sharp upscale costs a fixed 0.4 ms here. Once the pre-pass has removed the hidden work, a smaller scene
 no longer pays for it in this test. Your shaders decide.
 
-200 patches and a tiny frame took 2.67 ms, and 0.51 ms with [`fewer_copies`](README.md#copy-less).
+What saves half of the frame on one card does little on the other: the pre-pass and the small targets are
+for the RX 6800, fewer pixels for the Mac.
+
+200 patches and a tiny frame took 2.67 ms, and 0.51 ms with [`fewer_copies`](README.md#copy-less). On the Mac
+it was 4.91 and 0.50.
 
 ### Compile for Metal without `-O`
 
@@ -300,6 +308,8 @@ All in a game, unless a line names a command. Pairs are standing still and movin
 - **Give sound enough threads beside the scene.** The first tick needs every cue, and 600 of them were
   three to four seconds of work for one core in a game. Three threads took longer than the scene, so it
   uses eight, on a processor with 24 threads. Leave a core for the thread that puts the scene together.
+  On the Mac, with ten cores, eight threads instead of three brought the first tick of three places from
+  2.7–2.9 to 1.7–1.9 s after the start.
 - **Read the textures while the mesh is still being made.** That game reads with six threads until the mesh
   is ready and with sixteen after that. The thread that owns the window hands over
   [one layer at a time](README.md#load-texture-layers-one-at-a-time).
