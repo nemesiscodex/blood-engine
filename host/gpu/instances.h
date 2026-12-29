@@ -7,7 +7,7 @@ enum { SURFACE_FLOATS = 16, SHADOW_FACES = 6 };
 enum { JOINT_FLOATS = 12, MAX_JOINTS = 256, MAX_RECORDS = 1 << 20 };
 
 // surface.frag, then surface_1.frag and up. Matches FRAGMENT_SHADERS in gpu.blood.
-enum { FRAGMENTS = 96 };
+enum { FRAGMENTS = 128 };
 
 // These four match the @repr(C) structs of the same names in gpu.blood.
 typedef struct { Uint32 first_index, index_count, first_vertex, vertex_count, joints, cull_back, premultiplied, shader; } Mesh;
