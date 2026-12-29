@@ -1,0 +1,18 @@
+#!/bin/sh
+# Check the packing side against the readers: pack files made on the spot, compare what comes back, make
+# a folder that starts by itself. Pass --measure to print what each kind of file gains and costs instead.
+# Needs uv, which fetches numpy, zstandard and Pillow, and an FFmpeg with libvorbis. On macOS uv brings
+# that too, because Homebrew's has none.
+set -eu
+cd "$(dirname "$0")"
+mkdir -p target
+blood build packer.main --release -o target/packer
+blood build compress.main --release -o target/compress
+blood build sound.main --release -o target/sound
+with="--with numpy --with zstandard --with pillow"
+if [ "$(uname -s)" = Darwin ]; then with="$with --with imageio-ffmpeg==0.8.2"; fi
+if [ "${1-}" = --measure ]; then
+    uv run -q $with python3 pack/measure.py target/pack-measure
+    exit
+fi
+uv run -q $with python3 pack/test_pack.py
