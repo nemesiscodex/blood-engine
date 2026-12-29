@@ -84,12 +84,12 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let one = args.len() == 1
         let offscreen = args.len() == 2 && args[0] == "--offscreen" && !args[1].is_empty()
-        if !args.is_empty() && !offscreen && !(one && (args[0] == "--smoke" || args[0] == "--measure")) {
-            std.sys.Stdio.eprintln("instances [--offscreen FILE | --smoke | --measure]\nEscape closes the window.")
+        if !args.is_empty() && !offscreen && !(one && (args[0] == "--smoke" || args[0] == "--measure" || args[0] == "--timed")) {
+            std.sys.Stdio.eprintln("instances [--offscreen FILE | --smoke | --measure | --timed]\nEscape closes the window. --timed answers tools/compare_builds.py. Its views are eels and field.")
             return if one && args[0] == "--help" { 0 } else { 2 }
         }
         let done = try {
-            if one && args[0] == "--measure" { measure()? } else { show(if offscreen { args[1].clone() } else { "" }, one)? }
+            if one && args[0] == "--measure" { measure()? } else if one && args[0] == "--timed" { answer_views()? } else { show(if offscreen { args[1].clone() } else { "" }, one)? }
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("cannot write output")
@@ -98,6 +98,10 @@ pub fn main() -> u8 {
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("invalid built-in shape")
                 return 1
+            },
+            NotFound => {
+                std.sys.Stdio.eprintln("the views are eels and field")
+                return 2
             },
         }
         if done { return 0 }
