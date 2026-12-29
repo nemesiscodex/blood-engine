@@ -142,7 +142,7 @@ class Steps(Checkouts):
             (start + "list(Path('in').iterdir())", "listed in", ()),
             (start + "import subprocess; subprocess.run(['true'])", "started true", ()),
             (start + "Path('two.txt').write_text(str(__import__('time').time()))", "wrote two.txt", ()),
-            (start + child, "read extra.txt", ("--tools", Path(sys.executable).name, "python3", "python")),
+            (start + child, "read extra.txt", ("--tools", *{Path(sys.executable).name, "python3"})),
             (start + pool.format("fork"), "read extra.txt", ()),
             (start + pool.format("spawn"), "read extra.txt", ()),
         ):

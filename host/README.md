@@ -9,7 +9,8 @@ a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [tool that compresses layers](compress/main.blood), the
 [checks and measurements of lean frames](lean/main.blood) and a
 [layered sound example](sound/main.blood). The [MP4 recorder](record/main.blood) is
-there too, with its [guide](RECORD.md).
+there too, with its [guide](RECORD.md), and so are the
+[tools for a faster game and a faster build](TOOLS.md).
 [Make a game fast](PERFORMANCE.md) says how to find what is slow, what pays and what does not.
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
@@ -1614,14 +1615,14 @@ count Shell '*.sh' check host/check 'host/*-check' 'host/*-measure'
 count Python '*.py'
 ```
 
-At the commit that wrote this section it printed:
+When the tools came in it printed:
 
 ```text
-Blood            15489
-C                 4823
-GLSL and Metal    1655
-Shell              861
-Python             254
+Blood            15737
+C                 4904
+GLSL and Metal    1705
+Shell              904
+Python            2177
 ```
 
 - **Blood** is the engine, the texture tool, sound (which calls SDL3 directly), the
@@ -1631,7 +1632,8 @@ Python             254
 - **GLSL and Metal** run on the GPU.
 - **Shell** builds, runs checks and compares their results.
 - **Python** is `gpu/record.py`, which stays until apps use the
-  [Blood recorder](RECORD.md).
+  [Blood recorder](RECORD.md), and the [tools](TOOLS.md) that call a Python wheel or
+  only start other programs.
 
 The GPU host stays in C for three reasons:
 

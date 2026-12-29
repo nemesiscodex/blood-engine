@@ -1,0 +1,33 @@
+#!/bin/sh
+# Test the tools of TOOLS.md with small data of their own. What needs a driver, a wheel or a
+# program that is not here is skipped and named.
+set -eu
+cd "$(dirname "$0")"
+mkdir -p target
+python=python3
+if command -v uv >/dev/null; then
+    # The same wheels every time. Move the day to take newer ones.
+    export UV_EXCLUDE_NEWER=2026-12-29T00:00:00Z
+    wheels='uv run --no-project --with numpy --with scipy --with meshoptimizer'
+    if [ "$(uname -s)" = Linux ]; then wheels="$wheels --with vulkan"; fi
+    if $wheels python3 -c '' 2>target/tools-check.log; then
+        python="$wheels python3"
+    else
+        echo "Skipped: uv could not get the wheels. See host/target/tools-check.log" >&2
+    fi
+fi
+if ! command -v python3 >/dev/null; then
+    echo "Skipped the tools: they need Python 3" >&2
+    exit
+fi
+if ! (cd tools && $python -B -m unittest -v) >target/tools-check.log 2>&1; then
+    cat target/tools-check.log >&2
+    exit 1
+fi
+sed -n 's/.* \.\.\. skipped /Skipped tests of the tools: /p' target/tools-check.log | sort | uniq -c
+grep '^Ran ' target/tools-check.log
+# The instance example against itself, so this checks that every timing arrives and not what they say.
+sh instances/build.sh
+python3 -B tools/compare_builds.py --views eels,field --rounds 4 --json target/scene/turns.json \
+    target/scene/instances target/scene/instances -- --timed
+jq -e '[.rows[] | .before + .after | length == 8 and all(. > 0)] == [true, true]' target/scene/turns.json >/dev/null

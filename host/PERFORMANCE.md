@@ -23,6 +23,7 @@ walks and turns with the lamp lit.
    fire, no fog.
 2. **Time two builds in turn, in one session.** Use the order old, new, new, old, on the same views, and
    believe a difference only when every round agrees. A warm Mac drew the same code up to 20% slower.
+   [compare_builds.py](TOOLS.md#tell-a-real-change-from-noise) does this with a program of yours.
 3. **Time every view standing still and moving.** Drawing closed solids from the front only cost one view
    2.3 ms at 1280 x 720 standing still. In the same view it gained 1.1 ms at 2560 x 1440 moving (a
    game, RX 6800).
@@ -155,6 +156,7 @@ function from two places. One call for both took 0.5 ms off a fire up close (Mac
 **Never leave a large constant array in a shader.** A driver may copy it to scratch memory for every
 pixel, and nothing in the source or the SPIR-V shows it. One harmless edit did this to the lamps of a
 game: 22 ms instead of 4 (RX 6800). Tables in storage buffers cannot do it.
+[scratch_check.py](TOOLS.md#find-shaders-that-use-scratch-memory) fails when a shader does.
 
 They also compile faster. With 1024 colors, `./host/effects-measure` shows the same 0.13 ms per frame both
 ways, but the first frame took 100 ms with constants and 3 ms with the table, without a shader cache.
@@ -168,7 +170,8 @@ two therefore cost more than their corners.
   coordinates stay. Store the largest error of each list, and take the shortest whose error is under half
   a pixel at that distance. A game did this for bodies of 75,000 to 90,000 triangles, with errors of 1, 2,
   4 and 8 mm. The first list starts 1.9 m away. For three bodies it took off 0.4 ms standing still and about
-  1 ms moving (Mac).
+  1 ms moving (Mac). [triangle_lists.py](TOOLS.md#draw-fewer-triangles-from-further-away) makes the lists
+  and puts them in the order of the next point.
 - **Order triangles so that neighbors follow each other.** The GPU remembers the last few vertices. In
   a good order it ran each vertex of those bodies 1.15 times, not 1.7. [Tipsify](https://doi.org/10.1145/1276377.1276489)
   is one method. This gain was not timed alone.
@@ -369,7 +372,14 @@ For GPU memory, [compress the textures](README.md#choose-a-format),
 | `./host/instances-measure` | Uploaded triangles with instances |
 | `./host/layers-measure` | Two texture buffers with one file per layer |
 
-<!-- Shader check for scratch memory, shorter triangle lists, comparison of two builds, store for build steps. -->
+[Tools for your own game](TOOLS.md):
+
+| Tool | What it does |
+| --- | --- |
+| [scratch_check.py](TOOLS.md#find-shaders-that-use-scratch-memory) | Finds shaders that use scratch memory and prints how long each one is |
+| [triangle_lists.py](TOOLS.md#draw-fewer-triangles-from-further-away) | Orders a mesh's triangles and makes shorter lists for further off |
+| [compare_builds.py](TOOLS.md#tell-a-real-change-from-noise) | Times two builds in turn and says which change is real |
+| [build_store.py](TOOLS.md#build-each-step-once-for-all-checkouts) | Shares finished build steps between checkouts |
 
 ## Small installs
 

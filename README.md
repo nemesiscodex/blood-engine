@@ -47,6 +47,12 @@ switched. Run `./host/record-check` with FFmpeg, ffprobe, Python 3 and jq to tes
 the full encode and decode path of both. Games that never record need none of those
 tools.
 
+## Make a game and its build faster
+
+The [tools](host/TOOLS.md) find shaders that use scratch memory, leave out triangles
+too small to see, tell a real change in frame time from noise, and share finished
+build steps between checkouts. A game that uses none of them needs neither Python nor uv.
+
 ## Use the library
 
 The [engine package](engine/package.blood) needs no host capabilities. An application creates one timeline with a fixed number of players and supplies one ordered batch per tick. After the entire batch passes validation, the application applies its actions in order. A rejected batch advances neither time nor sequence counters.
