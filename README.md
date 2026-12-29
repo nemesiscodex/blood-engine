@@ -53,6 +53,12 @@ The [pack package](host/PACK.md) reads packed files by their old names, and its 
 tables, pictures for the card, sounds. They also put a game in one folder, or a Mac app, that starts by itself.
 Reading needs no window and no graphics card. Run `./host/pack-check` with uv and FFmpeg to test both sides.
 
+## Make a game and its build faster
+
+The [tools](host/TOOLS.md) find shaders that use scratch memory, leave out triangles
+too small to see, tell a real change in frame time from noise, and share finished
+build steps between checkouts. A game that uses none of them needs neither Python nor uv.
+
 ## Use the library
 
 The [engine package](engine/package.blood) needs no host capabilities. An application creates one timeline with a fixed number of players and supplies one ordered batch per tick. After the entire batch passes validation, the application applies its actions in order. A rejected batch advances neither time nor sequence counters.

@@ -1,0 +1,46 @@
+namespace instances
+
+@derive(Copy, std.Json)
+priv struct Timing { ms: f64 }
+
+// The view that a line of the input names.
+priv fn named(name: str) -> View fails { NotFound } {
+    match name {
+        "eels" => eel_view(),
+        "field" => field_view(),
+        _ => fail std.NotFound {},
+    }
+}
+
+// Draw the views that the input names, one a line, and answer each with its GPU milliseconds. tools/compare_builds.py
+// runs two builds of this in turns.
+priv fn answer_views() -> bool needs { gpu.Gpu, std.sys.Stdio } fails { NotFound, std.sys.IoError, std.Malformed } {
+    let s = shapes()?
+    let placed = eels()
+    for copy in field(35) { placed.push(copy.clone()) }
+    if !open_session(3, false) { return false }
+    defer gpu.Gpu.close()
+    if !gpu.Gpu.meshes(s.meshes, s.vertices, s.indices, s.skins, placed.len().to_u32(), 4 * EEL_JOINTS.to_u32()) { return false }
+    if !gpu.Gpu.instances(placed) { return false }
+    let joints = Vec.filled<f32>(4 * 12 * EEL_JOINTS, 0.0)
+    pose_all(0, mut joints)
+    if !gpu.Gpu.joints(0, joints) { return false }
+    let chosen = Selection { visible: [], casters: [] }
+    std.sys.Stdio.write_out("{\"views\":[\"eels\",\"field\"]}\n")?
+    let line = std.bytes.Bytes.new()
+    loop {
+        line.clear()
+        if std.sys.Stdio.read_in(mut line)? == 0 { return true }
+        // Whoever asks waits for each answer, so a read holds one line.
+        let name = line.to_str()?.trim()
+        let v = named(name)?
+        choose(v, placed, mut chosen)
+        if !gpu.Gpu.params(v.params) || !gpu.Gpu.visible(chosen.visible) || !gpu.Gpu.visible_casters(chosen.casters) { return false }
+        // The first frames pay for the upload and wake the GPU.
+        if gpu.Gpu.time_frames(true, 20) == 0 { return false }
+        let frames: u32 = 60
+        let took = gpu.Gpu.time_frames(true, frames)
+        if took == 0 { return false }
+        std.sys.Stdio.write_out("${std.json.encode(Timing { ms: took.to_f64() / 1_000_000.0 / frames.to_f64() })}\n")?
+    }
+}

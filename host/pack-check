@@ -9,7 +9,9 @@ mkdir -p target
 blood build packer.main --release -o target/packer
 blood build compress.main --release -o target/compress
 blood build sound.main --release -o target/sound
-with="--with numpy --with zstandard --with pillow"
+# The same wheels every time. Move the day to take newer ones.
+export UV_EXCLUDE_NEWER=2026-12-29T00:00:00Z
+with="--no-project --with numpy --with zstandard --with pillow"
 if [ "$(uname -s)" = Darwin ]; then with="$with --with imageio-ffmpeg==0.8.2"; fi
 if [ "${1-}" = --measure ]; then
     uv run -q $with python3 pack/measure.py target/pack-measure

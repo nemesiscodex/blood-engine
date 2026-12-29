@@ -68,8 +68,9 @@ with what went in, by its SHA-256. A sound is compared with its samples, because
 It names the first file that does not come back and exits with status 1.
 
 `target/packed` keeps what was packed once, by its contents. The packer tries many ways to lay out each
-file and takes about a minute of one core for 20 MB, so only the first time is slow. `--cores 4` packs four
-files at once, with up to 300 MB of memory for each.
+file and takes about a minute of one core for 40 MB, so only the first time is slow. `--cores 4` packs four
+files at once, with up to 300 MB of memory for each. From a script of your own, `pack_files.Kept(folder, around)` asks
+`around` for what the folder lacks. A [store that several checkouts share](TOOLS.md) can answer there.
 
 What to know about single files:
 

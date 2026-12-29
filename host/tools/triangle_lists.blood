@@ -1,0 +1,46 @@
+namespace tools
+
+/// Triangles over the vertices of a mesh, as triangle_lists.py writes them.
+pub struct TriangleList {
+    /// How far a surface may lie from where the whole mesh has it, in metres. 0 for the whole mesh.
+    pub error: f32
+    /// How many indices come before the tail, which can be left undrawn. All of them when the mesh has none.
+    pub body: u64
+    pub indices: Vec<u32>
+}
+
+/// Read a file of triangle_lists.py, as 32-bit numbers, for a mesh of `vertices` vertices. The errors rise from list to list.
+/// Fail with at = the first number that does not fit: a count past the end, part of a triangle, a vertex that is not there.
+pub fn read_triangle_lists(words: [u32], vertices: u64) -> Vec<TriangleList> fails { std.Malformed } {
+    if words.is_empty() || 1 + 3 * words[0].to_u64() > words.len() { fail std.Malformed { at: 0 } }
+    let count = words[0].to_u64()
+    let lists: Vec<TriangleList> = []
+    let from = 1 + 3 * count
+    for i in 0..count {
+        let head = 1 + 3 * i
+        let (body, all) = (words[head + 1].to_u64(), words[head + 2].to_u64())
+        if body > all || body % 3 != 0 { fail std.Malformed { at: head + 1 } }
+        if all % 3 != 0 || from + all > words.len() { fail std.Malformed { at: head + 2 } }
+        let indices = Vec.with_capacity<u32>(all)
+        for k in from..(from + all) {
+            if words[k].to_u64() >= vertices { fail std.Malformed { at: k } }
+            indices.push(words[k])
+        }
+        lists.push(TriangleList { error: words[head].to_f32() / 1_000_000.0, body, indices })
+        from += all
+    }
+    if from != words.len() { fail std.Malformed { at: from } }
+    lists
+}
+
+/// Metres that one pixel shows at this distance, in a picture of `height` pixels. `zoom` is what the projection multiplies y / z by:
+/// 1 / tan(half the vertical field of view).
+pub fn pixel_metres(distance: f32, height: u32, zoom: f32) -> f32 { distance / (0.5 * height.to_f32() * zoom) }
+
+/// The last of `count` lists whose error is no more than `slack` metres, with `error` giving each one's. None when every triangle
+/// counts. Half of pixel_metres at the nearest point of the mesh is a slack that nobody sees.
+pub fn coarsest(count: u64, slack: f32, error: u64 -> f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..count { if error(i) <= slack { found = .Some(i) } }
+    found
+}
