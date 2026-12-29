@@ -1,0 +1,87 @@
+namespace room
+
+priv const ROOM_SIDE: i64 = 3
+priv const ROOM_GOAL: i64 = ROOM_SIDE - 1
+
+@derive(Copy)
+priv struct Room {
+    x: i64 = 0
+    y: i64 = 0
+    tick: u64 = 0
+}
+
+@derive(Copy, std.Json)
+priv enum Field { Goal }
+
+priv fn Room.picture(r: Room) -> str {
+    let picture = ""
+    for y in 0i64..ROOM_SIDE {
+        for x in 0i64..ROOM_SIDE {
+            let symbol = if x == r.x && y == r.y { "@" }
+                else if x == ROOM_GOAL && y == ROOM_GOAL { "+" }
+                else { "." }
+            picture.push(symbol)
+        }
+        picture.push("\n")
+    }
+    picture
+}
+
+priv fn move_room(words: [str], saved: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = Room {}
+    let checked = false
+    for i in 0..words.len() {
+        let order = words[i].trim()
+        if order.is_empty() { continue }
+        let line = if saved { i + 1 } else { 0u64 }
+        if order == "expect goal" {
+            checked = true
+            let check = engine.Expectation { line, field: Field.Goal, expected: true }
+            if check.check(r.tick, r.x == ROOM_GOAL && r.y == ROOM_GOAL) is .Some(failure) {
+                std.sys.Stdio.write_out(r.picture())?
+                std.sys.Stdio.eprintln(std.json.encode(failure))
+                return 1
+            }
+            continue
+        }
+        let (dx, dy) = match order {
+            "north" => (0i64, -1i64),
+            "south" => (0i64, 1i64),
+            "west" => (-1i64, 0i64),
+            "east" => (1i64, 0i64),
+            _ => {
+                std.sys.Stdio.eprintln("room: unknown command at input ${i + 1}: $order")
+                return 2
+            },
+        }
+        r.x = std.num.min(std.num.max(r.x + dx, 0), ROOM_GOAL)
+        r.y = std.num.min(std.num.max(r.y + dy, 0), ROOM_GOAL)
+        r.tick += 1
+    }
+    if saved && !checked {
+        std.sys.Stdio.eprintln("room: add an expect goal line to the play")
+        return 2
+    }
+    std.sys.Stdio.write_out(r.picture())?
+    0
+}
+
+/// Walk one step per input, from @ to +. A saved play has one input or
+/// expectation per line. It prints the room at the end or at the first failure.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "--help" {
+                std.sys.Stdio.write_out("Usage: room [north|south|east|west ...]\n       room --play FILE\nWalk from @ to +. A play has one command per line and ends with expect goal.\n")?
+                0
+            } else if args.len() == 2 && args[0] == "--play" {
+                let script = std.sys.Fs.read_text(args[1])?
+                move_room(script.lines(), true)?
+            } else { move_room(args, false)? }
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("room: $kind"); 2 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("room: play must be text"); 2 },
+        }
+    }
+}

@@ -38,8 +38,17 @@ the initial state. A mismatch gives the source line, tick, field and both values
 Serialize it to JSON for a command that can replay the same inputs and capture
 that tick with the game's camera.
 
-Run `blood test example/play_tests.blood --release` for a small starting
-play. It rolls two dice from a saved seed and checks both scores at tick 12.
+Try the [one-room starter](example/room/main.blood). Give `@` directions to
+reach `+`. The [saved play](example/room/cross.play) checks that the
+character made it to the goal. Remove one move and it prints the room and the
+first failure.
+
+```sh
+mkdir -p target
+blood build room.main --release -o target/room
+./target/room east south
+./target/room --play example/room/cross.play
+```
 
 ## Read static geometry
 

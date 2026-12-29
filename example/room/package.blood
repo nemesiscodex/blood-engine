@@ -1,0 +1,5 @@
+Package {
+    name: "room"
+    entry: "room.main"
+    deps: [Dep { name: "engine" }]
+}
