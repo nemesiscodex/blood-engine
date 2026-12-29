@@ -366,6 +366,8 @@ class WholeFolderTest(InFolder):
         self.assertRegex(report["macos" if make_folder.MAC else "glibc"], r"^\d+\.\d+")
         self.assertTrue((place.game / "names.txt").read_bytes().startswith(b"BPACK1"))
         self.assertIn("Independent JPEG Group", (place.licenses / "NOTICES.txt").read_text())
+        for name in make_folder.BLOOD_NOTICES.values():
+            self.assertGreater((place.licenses / name).stat().st_size, 500)
         self.assertTrue((place.lib / sdl.name).is_file())
         if make_folder.MAC:
             self.assertIn("@executable_path/../../../Frameworks/", subprocess.run(["otool", "-L", str(place.game / "target/sound")], capture_output=True, text=True).stdout)

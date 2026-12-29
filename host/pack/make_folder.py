@@ -27,8 +27,10 @@ import subprocess
 import sys
 
 MAC = platform.system() == "Darwin"
-# What every game with packed files has to ship.
+# What every game with packed files has to ship, and what every program built with Blood has to: its standard library, with
+# parts by others, is in each.
 NOTICES = Path(__file__).resolve().parent / "NOTICES.txt"
+BLOOD_NOTICES = {"LICENSE": "LICENSE-Blood.txt", "THIRD-PARTY-NOTICES.md": "NOTICES-Blood.txt", "UNICODE-LICENSE.txt": "LICENSE-Unicode.txt"}
 
 STARTER = '''#!/bin/sh
 # Starts {title}.{note}
@@ -131,6 +133,15 @@ def newest_libc(*files):
     return ".".join(map(str, max(needed)))
 
 
+def blood_notices(workspace="."):
+    """Where the toolchain that a workspace pins keeps its notices, by the names they get in the game's folder."""
+    version = subprocess.run(["blood", "--version"], cwd=workspace, check=True, capture_output=True, text=True).stdout.split()[1]
+    for folder in (Path.home() / f".blood/toolchains/v{version}", Path(os.path.realpath(shutil.which("blood"))).parent):
+        if all((folder / name).is_file() for name in BLOOD_NOTICES):
+            return {there: folder / name for name, there in BLOOD_NOTICES.items()}
+    sys.exit(f"make_folder: Blood {version} is installed without {', '.join(BLOOD_NOTICES)}. A game has to ship them")
+
+
 def frugal(sdl=None):
     """The environment for running the game's program while the folder is made: with the starter's memory settings, and on a Mac with
     the folder of an SDL that the program finds nowhere else until it lies in the app."""
@@ -140,14 +151,16 @@ def frugal(sdl=None):
     return env
 
 
-def finish(place, program, sdl, sdl_license=None, words="", variable=None, saves=None, version="1", identifier=None, also=(), asks=None):
+def finish(place, program, sdl, sdl_license=None, words="", variable=None, saves=None, version="1", identifier=None, also=(), asks=None, workspace="."):
     """Add what makes the folder start: SDL, the starter, the notices and on a Mac the app's own list. The program and its files are in
     `place.game` already, the program under the name `program`. `also` are other programs there that must run on the same systems, and
-    `asks` the sentences that macOS shows when the app wants something, such as {"NSMicrophoneUsageDescription": ...}. Returns the
-    oldest macOS or glibc that it starts on."""
+    `asks` the sentences that macOS shows when the app wants something, such as {"NSMicrophoneUsageDescription": ...}. `workspace` is
+    the one that the program was built in. Returns the oldest macOS or glibc that it starts on."""
     beside = place.lib / Path(sdl).name
     copy(sdl, beside)
     copy(NOTICES, place.licenses / NOTICES.name)
+    for name, there in blood_notices(workspace).items():
+        copy(there, place.licenses / name)
     if sdl_license:
         copy(sdl_license, place.licenses / "LICENSE-SDL.txt")
     own = place.game / program
