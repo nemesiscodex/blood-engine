@@ -1,0 +1,65 @@
+namespace engine
+
+/// Zero-based row in the caller's motion table and its weighted squared error,
+/// including the cost of leaving the expected continuation.
+@derive(Copy)
+pub struct PoseMatch {
+    pub row: u64
+    pub cost: f32
+}
+
+/// Invalid feature data. Query and Weight identify columns, Sample identifies
+/// a flat table offset, and Continuation and Cost identify rows.
+@derive(Copy, Eq, Show)
+pub enum PoseSearchError {
+    Shape
+    Query(u64)
+    Weight(u64)
+    Sample(u64)
+    Continuation(u64)
+    Penalty
+    Cost(u64)
+}
+
+/// Find the closest pose without allocating. Each row of samples has query.len()
+/// features, in the same units and order as the query. Weights scale squared
+/// differences. With a continuation row, every other row pays switch_cost.
+/// Equal costs prefer the continuation, then the earliest row. The caller owns
+/// all data and advances the continuation using its clip playback rules.
+///
+/// Reject empty or partial rows, mismatched widths, invalid indices, nonfinite
+/// inputs or scores, and negative weights or switch costs.
+pub fn match_pose(samples: [f32], query: [f32], weights: [f32],
+                  continuation: Option<u64>, switch_cost: f32) -> PoseMatch fails { PoseSearchError } {
+    let width = query.len()
+    if width == 0 || weights.len() != width || samples.is_empty() || samples.len() % width != 0 {
+        fail .Shape
+    }
+    let count = samples.len() / width
+    if continuation is .Some(index) {
+        if index >= count { fail .Continuation(index) }
+    }
+    if !std.f32.is_finite(switch_cost) || switch_cost < 0.0 { fail .Penalty }
+    for col in 0..width {
+        if !std.f32.is_finite(query[col]) { fail .Query(col) }
+        if !std.f32.is_finite(weights[col]) || weights[col] < 0.0 { fail .Weight(col) }
+    }
+    let best = PoseMatch { row: 0, cost: std.f32.MAX }
+    for row in 0..count {
+        let continuing = continuation == .Some(row)
+        let cost = if continuing || continuation.is_none() { 0.0 } else { switch_cost }
+        for col in 0..width {
+            let offset = row * width + col
+            let value = samples[offset]
+            if !std.f32.is_finite(value) { fail .Sample(offset) }
+            if weights[col] == 0.0 { continue }
+            let delta = value - query[col]
+            cost += weights[col] * delta * delta
+        }
+        if !std.f32.is_finite(cost) { fail .Cost(row) }
+        if cost < best.cost || (continuing && cost == best.cost) {
+            best = PoseMatch { row, cost }
+        }
+    }
+    best
+}

@@ -19,6 +19,28 @@ Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pi
 
 Change the seed or tick without compiling again. Tick zero shows the initial state. A malformed request writes a diagnostic to stderr and exits with status 2.
 
+## Match a pose to motion
+
+Use [`engine.match_pose`](engine/motion.blood) for a small, exact search at a
+simulation tick. Give each sampled pose one row of numbers. For example, use
+forward travel over the next quarter second and the current right foot offset,
+both in local metres. Keep clip IDs, frame times and poses alongside the rows.
+
+```blood
+let rows: [f32; 6] = [0.0, 0.0, 1.0, 0.25, 2.0, -0.25]
+let query: [f32; 2] = [2.0, 0.25]
+let hit = engine.match_pose(rows, query, [1.0, 8.0], .None, 0.0)?
+```
+
+Row 1 wins because preserving the foot position matters more at these weights.
+On later ticks pass the expected next row and a cost for switching. The caller
+predicts travel, samples and blends the winning pose, and decides when gameplay
+requires a specific action. Search scans every feature once and borrows the
+table. Keep channel scales comparable and group large libraries by action.
+
+Run `blood test engine/motion_tests.blood` for weights, continuity, ties and
+malformed input. Inspect the API with `blood show --docs engine.match_pose`.
+
 ## Find the first replay difference
 
 ```sh
