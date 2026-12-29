@@ -9,7 +9,8 @@ a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an
 [tool that compresses layers](compress/main.blood), the
 [checks and measurements of lean frames](lean/main.blood) and a
 [layered sound example](sound/main.blood). The [MP4 recorder](record/main.blood) is
-there too, with its [guide](RECORD.md).
+there too, with its [guide](RECORD.md). So is the [pack package](PACK.md), which makes a game's files small and puts
+the game in a folder that starts by itself. It needs neither SDL nor a GPU.
 [Make a game fast](PERFORMANCE.md) says how to find what is slow, what pays and what does not.
 The engine workspace has no graphics dependency. The viewer builds two closed,
 faceted solids, shades the faces, projects each vertex with an oblique orthographic
@@ -549,7 +550,8 @@ BC7 comes from [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) at commit
 `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`, by Richard Geldreich, Jr., under the MIT
 license or public domain. [The encoder](compress/bc7_encode.blood), its
 [endpoint search](compress/bc7_fit.blood) and [the decoder](compress/bc7_decode.blood)
-are Blood ports of its `bc7enc` and `bc7decomp`. They store and unpack blocks as the C++
+are Blood ports of its `bc7enc` and `bc7decomp`. The tables that BC7 itself fixes lie
+in [pack](pack/bc7.blood), which reads them too. They store and unpack blocks as the C++
 did, so a cache of compressed layers stays valid. [The license](compress/bc7enc/LICENSE)
 is kept here. It also names parts of that repository that are not included.
 
@@ -1631,7 +1633,9 @@ Python             254
 - **GLSL and Metal** run on the GPU.
 - **Shell** builds, runs checks and compares their results.
 - **Python** is `gpu/record.py`, which stays until apps use the
-  [Blood recorder](RECORD.md).
+  [Blood recorder](RECORD.md), and the [packing side](PACK.md) of the pack package, which came later than the
+  counts above. It leans on libzstd at its highest levels and on libvorbis through FFmpeg, and Blood
+  has no encoder of that strength yet. No game needs Python to run.
 
 The GPU host stays in C for three reasons:
 

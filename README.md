@@ -47,6 +47,12 @@ switched. Run `./host/record-check` with FFmpeg, ffprobe, Python 3 and jq to tes
 the full encode and decode path of both. Games that never record need none of those
 tools.
 
+## Make a game small
+
+The [pack package](host/PACK.md) reads packed files by their old names, and its scripts pack them: meshes and
+tables, pictures for the card, sounds. They also put a game in one folder, or a Mac app, that starts by itself.
+Reading needs no window and no graphics card. Run `./host/pack-check` with uv and FFmpeg to test both sides.
+
 ## Use the library
 
 The [engine package](engine/package.blood) needs no host capabilities. An application creates one timeline with a fixed number of players and supplies one ordered batch per tick. After the entire batch passes validation, the application applies its actions in order. A rejected batch advances neither time nor sequence counters.
@@ -63,3 +69,11 @@ Run `blood --json map --sig 'engine.*'` for the current API. See [the agent work
 port of the BC7 encoder bc7enc under its own [MIT or public domain license](host/compress/bc7enc/LICENSE).
 The optional upscaler adapts AMD's FidelityFX Super Resolution 1 under
 [its MIT license](host/gpu/fsr1.glsl).
+
+The optional [pack package](host/PACK.md#what-a-game-has-to-ship) has parts by others too. Its picture
+reader is based in part on the work of the Independent JPEG Group: it ports pieces of libjpeg-turbo 3.1.0
+under the IJG license, and the Huffman tables follow Sean Barrett's stb_image under the MIT license. Its sound reader follows
+his stb_vorbis in the codebooks, also under the MIT license. It shares BC7's tables with the texture tool.
+
+**A game that ships the engine has to ship [one file with all of these notices](host/pack/NOTICES.txt)**, and the
+notices of Blood's own toolchain. `make_folder.py` puts both into the game's folder.

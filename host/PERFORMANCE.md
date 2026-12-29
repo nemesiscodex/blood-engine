@@ -376,4 +376,6 @@ For GPU memory, [compress the textures](README.md#choose-a-format),
 [Compress a layer](README.md#compress-a-layer) with the engine's own tool. It takes a quarter of the space
 of RGBA8.
 
-<!-- Packing of files, pictures and sounds. -->
+Then [pack every file](PACK.md). The game reads each by its old name.
+
+PERFTABLE
