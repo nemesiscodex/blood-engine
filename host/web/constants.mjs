@@ -49,7 +49,7 @@ export function constants(code,group) {
     const assignment = /^ +(\w+) = (array<([\w<>]+), (\d+)>)\((.+)\);$/gm
     for (const match of code.matchAll(assignment)) {
         const [,name,,type,count,args]=match
-        if (+count<16) continue
+        if (+count<8) continue
         const entry=stores.get(name)
         if (entry && entry[5]!==args) stores.set(name,[])
         else stores.set(name,match)

@@ -56,6 +56,20 @@ const packed = constants(source,2)
 assert.match(packed.code,/hostTables.table0\[i\]/)
 assert.equal(packed.data.length,64)
 assert.deepEqual([...new Float32Array(packed.data.buffer).slice(4,8)],[1,-1,2,0])
+// A short table of padded structs can be hundreds of bytes per invocation.
+const rows=Array.from({length:14},(_,i)=>"type_0(vec3<f32>("+i+"f, 1f, 2f), 3f, 4f)").join(", ")
+const records=constants(`struct type_0 {
+    a: vec3<f32>,
+    b: f32,
+    c: f32,
+}
+fn lookup(i:u32)->f32 {
+    var local: array<type_0, 14>;
+    local = array<type_0, 14>(${rows});
+    return local[i].c;
+}`,0)
+assert.match(records.code,/hostTables.table0\[i\]\.c/)
+assert.deepEqual([...new Float32Array(records.data.buffer).slice(-8)],[13,1,2,3,4,0,0,0])
 const mutable = source.replace("return local","local[i] = vec3<f32>(); return local")
 assert.equal(constants(mutable,2).code,mutable)
 console.log("Web shader translation and binding checks passed")

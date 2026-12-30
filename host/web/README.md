@@ -107,7 +107,8 @@ to show progress from 0 to 1. A frame waits for the pipelines it uses. An
 unlisted variant compiles on first use and can stall that frame. Multiple
 preparation calls share pending work. Terminate the worker and
 release the device when finished. [audio.mjs](audio.mjs) accepts blocks of
-signed 16-bit stereo PCM at 48 kHz on the main thread after user interaction.
+signed 16-bit stereo PCM at 48 kHz after user interaction. An AudioWorklet buffers up to
+100 ms before playback and fades to silence if the simulation stalls.
 
 This profile covers shared indexed geometry, rigid and skinned instances,
 D16 point shadows, texture arrays with BC compression, uniform and storage

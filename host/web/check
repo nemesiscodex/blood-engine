@@ -5,3 +5,4 @@ cd "$(dirname "$0")/.."
 node --check target/web/run.mjs
 node web/check.mjs
 node web/surface-check.mjs
+node web/audio-check.mjs
