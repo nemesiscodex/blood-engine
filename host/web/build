@@ -9,9 +9,10 @@ esac
 case "$package" in
     ''|-*|*[!a-zA-Z0-9._-]*) echo "expected a Blood package name" >&2; exit 2 ;;
 esac
-out=target/web
+out=${BLOOD_WEB_OUT:-target/web}
 mkdir -p "$out"
 BLOOD_WASM_LD="$web/link" blood build "$package" --release --emit cdylib \
     --target wasm32-unknown-unknown -o "$out/game.wasm"
 cp "$web/index.html" "$web/run.mjs" "$web/gpu.mjs" "$web/input.mjs" "$out/"
+cp "$web/surface.mjs" "$web/images.mjs" "$web/programs.mjs" "$web/constants.mjs" "$web/audio.mjs" "$out/"
 echo "Serve $PWD/$out on localhost or HTTPS."

@@ -66,12 +66,55 @@ stop. Avoid relying on it to save data.
   errors can arrive after a call returns and stop the session.
   `Gpu.close` releases the scene.
 
-The [linker list](imports) restricts GPU imports. Missing exports and calls to
-unsupported services fail at link time. Programmable surfaces, textures,
-instancing, overlays, audio and native file access need separate browser
-implementations. This build does not package external game assets.
-The same package can use the audio mixer in both builds. Keep SDL device
-calls in the native entry point. The browser host does not play audio.
+The [linker list](imports) restricts the solid viewer's imports. An unsupported
+service fails at link time. The browser has no direct access to native files.
+
+## Programmable surface sessions
+
+Use [surface.mjs](surface.mjs) in a dedicated worker for indexed surfaces.
+A game provides its own entry points, asset bundle and file service. Build the
+same SPIR-V modules as for the native host, then translate them offline with
+SPIRV-Tools (including the combined sampler split pass), Node.js 22+ and Naga
+CLI 31.0.1. Naga is available under MIT or Apache-2.0 and SPIRV-Tools under
+Apache-2.0. These are build tools only.
+
+```sh
+cargo install naga-cli --version 31.0.1 --locked
+host=../blood-engine/host/web
+cat "$host/surface-imports" my-file-imports >target/imports
+BLOOD_WEB_IMPORTS="$PWD/target/imports" "$host/build" game
+node "$host/translate.mjs" target/web/shaders target/*.spv
+```
+
+Set `NAGA` to the compiler path if needed. Supply a worker instead of the
+viewer's default entry point. Pass the exported memory lazily because the
+imports must exist before instantiation.
+
+```js
+const gpu = surface(device, canvas, () => game.memory, name => shaders.get(name))
+const {instance} = await WebAssembly.instantiate(wasm, {env: {...gpu, ...files}})
+const game = instance.exports
+```
+
+The canvas is an OffscreenCanvas. Shader map keys omit the final `.wgsl`.
+After each successful frame call, await `gpu.present()` before advancing.
+It completes pipeline compilation and submission. Terminate the worker and
+release the device when finished. [audio.mjs](audio.mjs) accepts blocks of
+signed 16-bit stereo PCM at 48 kHz on the main thread after user interaction.
+
+This profile covers shared indexed geometry, rigid and skinned instances,
+D16 point shadows, texture arrays with BC compression, uniform and storage
+buffers, compute passes on extra images, HDR with two outputs, prefilter,
+post, polish and overlay. Request features for BC textures, clip distances,
+filterable float32 and renderable RG11B10 as used by the shaders. A request
+for two samples uses four on WebGPU. Use one or four for an exact match.
+
+It requires the full post chain, D16 shadows and full scale. Native window
+management, capture, depth prepass, half layers, compute reads of scene
+outputs, upscaling and switching scenes in place are outside this profile.
+Unsupported target options fail to open. Use trusted shaders and validated
+asset data. The browser backend does not implement every native rejection
+check. Bindings 31 and 32–63 are reserved for immutable tables and samplers.
 
 ## Verify
 
@@ -81,3 +124,7 @@ the uploaded data, input, depth selection, rejected calls and memory reuse.
 For a real device, open the page above at 960 × 640. Compare the center
 pixel in both modes with the [native captures](../README.md#check-occlusion).
 Expect orange with depth, teal without it and identical silhouettes.
+
+For the surface translator run `cd host && node web/shader-check.mjs` with
+the shader tools on PATH. This checks sample masks, sampler splitting,
+constant tables, depth gathers and invalid bindings.
