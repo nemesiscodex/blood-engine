@@ -6,7 +6,7 @@ The first release handles fixed ticks, ordered player inputs, and checked deadli
 
 ## Run it
 
-Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pins the compiler. The current targets are Apple Silicon macOS and x86-64 Linux. Windows is planned and untested.
+Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pins the compiler. Native targets are Apple Silicon macOS and x86-64 Linux. Windows is planned and untested. The [web host](host/web/README.md) runs Blood compiled to WebAssembly and draws solid triangles with WebGPU.
 
 ```sh
 ./check
@@ -96,6 +96,15 @@ The game still returns 1 when a play fails, even if the frame was saved.
 Pass binary glTF bytes to `engine.decode_glb`. The [decoder](engine/glb.blood) accepts one untransformed mesh with indexed triangles, floating-point positions and normals, and opaque material colors. It bounds output sizes and returns a typed error for unsupported features or malformed input. File access and rendering stay with the caller. Run `blood test engine/glb_tests.blood` for self-contained examples.
 
 ## Try the optional GPU viewer
+
+For the browser, install LLVM's `wasm-ld` and run these commands from the repository root.
+
+```sh
+./host/web/build
+python3 -m http.server 8000 --bind 127.0.0.1 --directory host/target/web
+```
+
+Open [the viewer](http://127.0.0.1:8000/) in a WebGPU browser. Space toggles depth and Escape stops the viewer. See [build a game for the web](host/web/README.md) for the entry points and supported GPU calls.
 
 Run `./host/check` to render a depth test offscreen with Metal on macOS or Vulkan on Linux. Run `./host/target/viewer` to see it in a window. Space toggles depth and Escape exits. See [the host guide](host/README.md) for SDL3 and shader requirements. The core checks need neither SDL nor a GPU.
 

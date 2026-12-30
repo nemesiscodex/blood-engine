@@ -1,0 +1,12 @@
+gpu_open
+gpu_reserve
+gpu_update
+gpu_frame
+gpu_close
+gpu_poll
+gpu_poll_input
+gpu_keys
+gpu_pressed
+gpu_pointer_x
+gpu_pointer_y
+gpu_error

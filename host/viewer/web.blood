@@ -1,0 +1,37 @@
+namespace viewer
+
+/// Open one browser session. Return its owned handle, or zero on failure.
+@export("web_start")
+pub fn web_start() -> u64 {
+    provide { gpu.Gpu } {
+        if !gpu.Gpu.open(scene(), view_target(), true) { return 0 }
+        std.hot.box_new(true)
+    }
+}
+
+/// Advance one 60 Hz tick. False ends the session.
+@export("web_step")
+pub fn web_step(handle: u64) -> bool {
+    provide { gpu.Gpu } {
+        std.hot.with_box_mut<bool, bool>(handle) { mut depth => step(mut depth) }
+    }
+}
+
+/// Present the current state without advancing time. False means drawing failed.
+@export("web_draw")
+pub fn web_draw(handle: u64) -> bool {
+    provide { gpu.Gpu } {
+        let depth = std.hot.with_box<bool, bool>(handle) { d => d }
+        let empty = std.bytes.Bytes.new()
+        gpu.Gpu.frame(depth, mut empty.slice_mut(0, 0))
+    }
+}
+
+/// Consume a live handle exactly once.
+@export("web_stop")
+pub fn web_stop(handle: u64) {
+    provide { gpu.Gpu } {
+        gpu.Gpu.close()
+        std.hot.box_drop<bool>(handle)
+    }
+}

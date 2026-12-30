@@ -1,5 +1,6 @@
 Package {
     name: "viewer"
+    ffi: Ffi { symbols: ["web_*"] }
     entry: "viewer.main"
     deps: [Dep { name: "gpu", allow_ffi: true }]
 }

@@ -1,4 +1,7 @@
-# Optional SDL3 host
+# GPU hosts
+
+Use the [WebGPU build](web/README.md) to run the same solid viewer in a browser.
+The rest of this guide covers the native SDL3 host.
 
 This standalone Blood 0.0.23 workspace contains the [gpu package](gpu/gpu.blood),
 a [viewer](viewer/main.blood), an [offscreen upload probe](probe/main.blood), an

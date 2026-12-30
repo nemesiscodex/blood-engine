@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Engine</title>
+<style>
+  body { margin: 0; background: #080b13; color: white; font: 1rem system-ui; display: grid; place-items: center; height: 100dvh; }
+  canvas { width: 100%; height: auto; max-height: 100dvh; max-width: calc(100dvh * var(--aspect)); }
+  output { position: absolute; max-width: 38em; margin: 2rem; }
+</style>
+<canvas hidden></canvas>
+<output role="status">Loading…</output>
+<script type="module" src="./run.mjs"></script>
+</html>

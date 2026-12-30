@@ -15,16 +15,29 @@ Package {
             "gpu_title", "gpu_window", "gpu_window_size", "gpu_display_size", "gpu_unload", "gpu_loading_paint", "gpu_loading_frame",
             "gpu_close"
         ]
+        // Keep SDL sources out of wasm even when a game uses Blood helpers from gpu.
         macos: Link {
-            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
-            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
-        }
-        common: Link {
             c_sources: [
                 "gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
                 "targets.c", "textures.c", "uploads.c"
             ]
             libs: ["SDL3"]
+            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+        linux: Link {
+            c_sources: [
+                "gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
+                "targets.c", "textures.c", "uploads.c"
+            ]
+            libs: ["SDL3"]
+        }
+        windows: Link {
+            libs: ["SDL3"]
+            c_sources: [
+                "gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
+                "targets.c", "textures.c", "uploads.c"
+            ]
         }
     }
 }

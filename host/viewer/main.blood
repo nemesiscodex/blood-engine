@@ -27,8 +27,18 @@ priv fn parse(args: [str]) -> Options fails { std.Malformed } {
     options
 }
 
+priv fn view_target() -> gpu.Target {
+    gpu.Target { width: 960, height: 640, r: 0.043, g: 0.071, b: 0.145 }
+}
+
+priv fn step(mut depth: bool) -> bool needs { gpu.Gpu } {
+    let event = gpu.Gpu.poll()
+    if event == 2 { depth = !depth }
+    event != 1
+}
+
 priv fn run(options: Options) -> u8 needs { gpu.Gpu, std.sys.Fs, std.sys.Stdio } {
-    let target = gpu.Target { width: 960, height: 640, r: 0.043, g: 0.071, b: 0.145 }
+    let target = view_target()
     let window = options.output.is_empty()
     if !gpu.Gpu.open(scene(), target, window) { return 1 }
     defer gpu.Gpu.close()
@@ -52,9 +62,7 @@ priv fn run(options: Options) -> u8 needs { gpu.Gpu, std.sys.Fs, std.sys.Stdio }
     let depth = options.depth
     let frames: u64 = 0
     while !options.smoke || frames < 3 {
-        let event = gpu.Gpu.poll()
-        if event == 1 { return 0 }
-        if event == 2 { depth = !depth }
+        if !step(mut depth) { return 0 }
         if !gpu.Gpu.frame(depth, mut image.slice_mut(0, 0)) { return 1 }
         frames += 1
     }

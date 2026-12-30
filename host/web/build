@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+web=$(cd "$(dirname "$0")" && pwd)
+case $# in
+    0) cd "$web/.."; package=viewer ;;
+    1) package=$1 ;;
+    *) echo "usage: $0 [PACKAGE]" >&2; exit 2 ;;
+esac
+case "$package" in
+    ''|-*|*[!a-zA-Z0-9._-]*) echo "expected a Blood package name" >&2; exit 2 ;;
+esac
+out=target/web
+mkdir -p "$out"
+BLOOD_WASM_LD="$web/link" blood build "$package" --release --emit cdylib \
+    --target wasm32-unknown-unknown -o "$out/game.wasm"
+cp "$web/index.html" "$web/run.mjs" "$web/gpu.mjs" "$web/input.mjs" "$out/"
+echo "Serve $PWD/$out on localhost or HTTPS."
