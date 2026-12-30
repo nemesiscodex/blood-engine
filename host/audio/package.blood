@@ -26,10 +26,10 @@ Package {
             "SDL_GetAudioStreamData"
         ]
         macos: Link {
+            libs: ["SDL3"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
         }
-        common: Link {
-            libs: ["SDL3"]
-        }
+        linux: Link { libs: ["SDL3"] }
+        windows: Link { libs: ["SDL3"] }
     }
 }

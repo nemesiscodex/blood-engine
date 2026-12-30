@@ -70,6 +70,8 @@ The [linker list](imports) restricts GPU imports. Missing exports and calls to
 unsupported services fail at link time. Programmable surfaces, textures,
 instancing, overlays, audio and native file access need separate browser
 implementations. This build does not package external game assets.
+The same package can use the audio mixer in both builds. Keep SDL device
+calls in the native entry point. The browser host does not play audio.
 
 ## Verify
 
