@@ -65,4 +65,19 @@ assert(!ready)
 frames[1].resolve()
 await third
 frames[2].resolve()
-console.log("Surface preparation, reuse, progress and frame pacing passed.")
+
+const slices = []
+device.queue.writeTexture = ({origin,mipLevel},bytes,layout,size)=>{
+    slices.push([origin[2],mipLevel,layout.bytesPerRow,...size])
+}
+data.set([8,4,5,2,4,4,0,0,0,0])
+assert(gpu.gpu_textures(0,1))
+assert(gpu.gpu_texture_layer(0,4,40,64))
+assert(gpu.gpu_texture_layer(0,5,40,16))
+assert(gpu.gpu_texture_layer(0,6,40,16))
+assert(gpu.gpu_texture_layer(0,7,40,4))
+assert(gpu.gpu_texture_layer(0,8,40,2))
+assert(!gpu.gpu_texture_layer(0,9,40,2))
+assert(!gpu.gpu_texture_layer(0,5,40,64))
+assert.deepEqual(slices,[[4,0,16,8,4,1],[0,1,8,4,2,1],[1,1,8,4,2,1],[0,2,4,2,1,1],[0,3,2,1,1,1]])
+console.log("Surface preparation, reuse, progress, frame pacing and volume slices passed.")

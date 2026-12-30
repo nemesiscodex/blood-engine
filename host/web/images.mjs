@@ -70,12 +70,23 @@ export function images(device) {
                 const depth = new Uint16Array(data.buffer,data.byteOffset,data.byteLength/2)
                 data = Float32Array.from(depth,v=>v/65535)
             }
+            // A volume upload is one slice, numbered across successively smaller levels.
+            let first = 0, end = levels || 1
+            if (dimension === "3d") {
+                while (first < end && z >= Math.max(1,layers>>first)) {
+                    z -= Math.max(1,layers>>first)
+                    first++
+                }
+                if (first === end) return false
+                end = first+1
+            }
             let offset = 0
-            for (let level=0;level<(levels||1);level++) {
+            for (let level=first;level<end;level++) {
                 const side = compressed?4:1
                 const w = Math.ceil(Math.max(1,width>>level)/side)
                 const h = Math.ceil(Math.max(1,height>>level)/side)
                 const bytesPerRow = w*blockSize[index]
+                if (dimension === "3d" && bytesPerRow*h !== data.byteLength) return false
                 device.queue.writeTexture({texture:image.texture,origin:[0,0,z],mipLevel:level},data,
                     {bytesPerRow,offset},[w*side,h*side,1])
                 offset += bytesPerRow*h
