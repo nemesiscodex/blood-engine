@@ -42,8 +42,9 @@ export function surface(device,canvas,memory,source) {
     const bytes = (p,n)=>new Uint8Array(memory().buffer,p>>>0,n)
     const words = (p,n)=>new Uint32Array(memory().buffer,p>>>0,n)
     const pipelines = new Map(), passes = [], replacements = new Map()
-    const pending = []
-    let samples, shadowSize, atlas, comparison, frame, faces, scene, z, resolved, pyramid, posted, polish
+    const pending = new Set(), building = new Map(), failures = new Map()
+    let preparation = [], previous
+    let formats, samples, shadowSize, atlas, comparison, frame, faces, scene, z, resolved, pyramid, posted, polish
     let arrays, extras, tables, sheets, screen, hud, hudCount=0
     let vertices, indices, corners, vertexRoom, meshes, models, elements, skins, instances, meshIDs, joints, ids
     let spans=[], casters=[], visible=[], casting=[], finish=0, last=0
@@ -78,8 +79,9 @@ export function surface(device,canvas,memory,source) {
             queue.writeBuffer(block,frame.size,new Float32Array([i,0,0,0]))
             return block
         })
-        const formats = ["rgba16float","rg11b10ufloat","rgba8unorm","rg16float"]
-        resolved = [color,second].map(i=>image.create([w,h],formats[i],{nearest:true}))
+        const colors = ["rgba16float","rg11b10ufloat","rgba8unorm","rg16float"]
+        formats = [colors[color],colors[second]]
+        resolved = formats.map(f=>image.create([w,h],f,{nearest:true}))
         const background = [...new Float32Array(memory().buffer,p+8,3),1]
         scene = resolved.map(({texture,view},i)=>{
             const attachment = samples===1 ? clear(view) : {
@@ -121,7 +123,7 @@ export function surface(device,canvas,memory,source) {
         const job = {program,resources,own,groups:data.slice(0,3),after:data[6],always:data[7]}
         passes.push(job)
         if (device.createComputePipelineAsync) {
-            pending.push(device.createComputePipelineAsync(spec).then(result=>job.pipeline=result))
+            pending.add(device.createComputePipelineAsync(spec).then(result=>job.pipeline=result))
         } else job.pipeline = device.createComputePipeline(spec)
         return true
     }
@@ -136,14 +138,17 @@ export function surface(device,canvas,memory,source) {
             job.run=false
         })
     }
-    function use(pass,vs,fs,buffers,targets,resources,face=-1,cull=0,blend=0) {
+    function use(pass,vs,fs,buffers,targets,resources,face=-1,cull=0,blend=0,warm=false) {
         const shadow = face>=0
         const main = buffers[0]===vertex && !shadow
         const key = [vs,fs,cull,blend].join("/")
-        if (!pass && pipelines.has(key)) return
-        const program = plan(vs,fs)
         if (!pipelines.has(key)) {
-            const stages = program.stages
+            if (failures.has(key)) throw failures.get(key)
+            if (building.has(key)) {
+                if (!warm) pending.add(building.get(key))
+                return
+            }
+            const stages = plan(vs,fs).stages
             const spec = {
                 label:key,layout:stages.layout,vertex:{...stages.vertex,buffers},
                 fragment:fs?{...stages.fragment,targets:targets.map((format,index)=>({
@@ -156,13 +161,44 @@ export function surface(device,canvas,memory,source) {
                     depthWriteEnabled:!blend,depthCompare:"less"}:undefined
             }
             if (device.createRenderPipelineAsync) {
-                pipelines.set(key,null)
-                pending.push(device.createRenderPipelineAsync(spec).then(result=>pipelines.set(key,result)))
+                const task = device.createRenderPipelineAsync(spec).then(
+                    result=>pipelines.set(key,result), error=>failures.set(key,error)
+                ).finally(()=>building.delete(key))
+                building.set(key,task)
+                if (!warm) pending.add(task)
             } else pipelines.set(key,device.createRenderPipeline(spec))
         }
         if (!pass) return
         pass.setPipeline(pipelines.get(key))
-        program.bind(pass,resources,face)
+        plan(vs,fs).bind(pass,resources,face)
+    }
+    function surfacePass(pass,resources,face,kind,cull,blend,id,warm=false) {
+        const shadow = face>=0
+        const vs = shadow?["shadow","shadow_instanced","shadow_skinned"][kind]:["surface","instanced","skinned"][kind]
+        use(pass,vs+".vert",shadow?null:variant("surface",id),[vertex,order,skin].slice(0,kind+1),
+            formats,resources,face,shadow?0:cull,shadow?0:blend,warm)
+    }
+    function prepare(p,n) {
+        if (!frame) return false
+        const ways = words(p,n*4)
+        for (let i=0;i<ways.length;i+=4) {
+            const id=ways[i], kind=ways[i+1], cull=ways[i+2], blend=ways[i+3]
+            if (kind>=3) {
+                if (kind>4 || id>=8 || cull || blend) return false
+            } else if (id>=128 || cull>1 || blend>1 || (kind && !meshes)) return false
+        }
+        for (let i=0;i<ways.length;i+=4) {
+            const id=ways[i], kind=ways[i+1]
+            if (kind>=3) {
+                use(null,"post.vert",variant(kind===3?"post":"polish",id),[],
+                    [kind===3?posted.texture.format:format],null,-1,0,0,true)
+            } else {
+                surfacePass(null,null,-1,kind,ways[i+2],ways[i+3],id,true)
+                surfacePass(null,null,0,kind,0,0,0,true)
+            }
+        }
+        preparation = [...building.keys()]
+        return true
     }
     function geometry(pass,face=-1) {
         const shadow = face>=0, bit=1<<face
@@ -170,12 +206,8 @@ export function surface(device,canvas,memory,source) {
         if (!shadow) {
             resources.push(sampled([arrays[0],arrays[1],atlas,arrays[2],...extras.slice(0,7),comparison],tables,12),[resource(frame)])
         }
-        const targets = resolved.map(item=>item.texture.format)
         function draw(kind,cull=0,blend=0,id=0) {
-            const vs = shadow?["shadow","shadow_instanced","shadow_skinned"][kind]:["surface","instanced","skinned"][kind]
-            const shader = replacements.get(id) ?? id
-            use(pass,vs+".vert",shadow?null:variant("surface",shader),[vertex,order,skin].slice(0,kind+1),
-                targets,resources,face,shadow?0:cull,shadow?0:blend)
+            surfacePass(pass,resources,face,kind,cull,blend,replacements.get(id) ?? id)
         }
         function ranges(begin,end) {
             pass?.setVertexBuffer(0,vertices)
@@ -231,15 +263,20 @@ export function surface(device,canvas,memory,source) {
         use(null,"post.vert",variant("post",finish),[],[posted.texture.format])
         use(null,"post.vert",variant("polish",last),[],[format])
         if (hudCount) use(null,"overlay.vert","overlay.frag",[overlay],[format],null,-1,0,1)
-        if (!pending.length) submit()
+        if (!pending.size) submit()
         return true
     }
-    async function present() {
-        if (pending.length) {
-            await Promise.all(pending.splice(0))
+    async function present(overlap=false) {
+        if (pending.size) {
+            await Promise.all(pending)
+            pending.clear()
             submit()
         }
-        await queue.onSubmittedWorkDone()
+        // Allow the CPU to encode the next frame while this one runs, but
+        // keep the queue bounded when rendering falls behind input.
+        const done = queue.onSubmittedWorkDone()
+        await (overlap && previous ? previous : done)
+        previous = done
     }
     function submit() {
         const encoder = device.createCommandEncoder()
@@ -288,6 +325,13 @@ export function surface(device,canvas,memory,source) {
     const table = (i,first,p,n)=>upload(tables[i],first*4,p,n*4)
     return {
         present,
+        gpu_prepare:prepare,
+        gpu_prepared() {
+            if (!preparation.length) return 1
+            let remaining = 0
+            for (const key of preparation) if (building.has(key)) remaining++
+            return 1-remaining/preparation.length
+        },
         gpu_surface_layers:open,
         gpu_layer:(i,z,p,n)=>arrays[i].upload(z,bytes(p,n)),
         gpu_vertex_room(n) { vertexRoom=Number(n); return true },

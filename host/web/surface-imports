@@ -15,6 +15,8 @@ gpu_pass_params
 gpu_patch
 gpu_patch_instances
 gpu_polish_with
+gpu_prepare
+gpu_prepared
 gpu_run
 gpu_shade
 gpu_spans

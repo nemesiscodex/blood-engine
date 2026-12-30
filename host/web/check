@@ -4,3 +4,4 @@ cd "$(dirname "$0")/.."
 ./web/build
 node --check target/web/run.mjs
 node web/check.mjs
+node web/surface-check.mjs

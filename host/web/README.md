@@ -98,7 +98,14 @@ const game = instance.exports
 
 The canvas is an OffscreenCanvas. Shader map keys omit the final `.wgsl`.
 After each successful frame call, await `gpu.present()` before advancing.
-It completes pipeline compilation and submission. Terminate the worker and
+It waits for the submitted frame. For interactive loops, `await gpu.present(true)`
+allows one frame of overlap with the CPU. The first frame still waits for completion.
+
+Call `Gpu.prepare` with the scene's pipeline list after uploading meshes and
+textures. Check `gpu.gpu_prepared()` from JavaScript between event loop turns
+to show progress from 0 to 1. A frame waits for the pipelines it uses. An
+unlisted variant compiles on first use and can stall that frame. Multiple
+preparation calls share pending work. Terminate the worker and
 release the device when finished. [audio.mjs](audio.mjs) accepts blocks of
 signed 16-bit stereo PCM at 48 kHz on the main thread after user interaction.
 
