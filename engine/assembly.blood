@@ -1,0 +1,311 @@
+namespace engine
+
+/// Positive vertical axis. Horizontal coordinates are X then Z for Y up, X then Y for Z up.
+@derive(Copy, Eq)
+pub enum UpAxis { Y, Z }
+
+/// Zero-based piece, vertex or collider index. Shape means incomplete vertex rows or wrong output count.
+@derive(Copy, Eq, Show)
+pub enum AssemblyError {
+    NonFinite(u64)
+    BadScale(u64)
+    BadRotation(u64)
+    BadBounds(u64)
+    BadExplode
+    Shape
+}
+
+/// A visual copy. Scale local axes, optionally reflect X, rotate by quaternion XYZW,
+/// then translate in metres. Lower position to bury a copy. The caller owns seed.
+@derive(Copy)
+pub struct Piece {
+    pub position: [f32; 3]
+    pub rotation: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    pub scale: [f32; 3] = [1.0, 1.0, 1.0]
+    pub mirrored: bool = false
+    pub seed: u32 = 0
+}
+
+/// Source sphere in mesh coordinates, in metres.
+@derive(Copy)
+pub struct LocalBounds { pub center: [f32; 3], pub radius: f32 }
+
+/// Transformed sphere for camera and light culling, in world metres.
+@derive(Copy)
+pub struct WorldSphere { pub center: [f32; 3], pub radius: f32 }
+
+/// Debug offsets in metres multiplied by amount. Zero preserves placement exactly.
+/// The batch uses its centroid by default. min_spread adds an indexed horizontal
+/// fan even away from the anchor. Set it to zero for purely radial expansion.
+@derive(Copy)
+pub struct Explode {
+    pub amount: f32 = 0.0
+    pub anchor: Option<[f32; 3]> = .None
+    pub up_lift: f32 = 0.0
+    pub min_spread: f32 = 1.0
+    pub up: UpAxis = .Y
+}
+
+/// Unit vector along the selected vertical axis.
+pub fn up_vector(axis: UpAxis) -> [f32; 3] {
+    if axis == .Y { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+}
+
+priv fn finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+/// Bound XYZ in the first three floats of each row. Reject empty, short or partial
+/// rows, nonfinite positions and a radius too large for f32. A point has radius zero.
+pub fn local_bounds_from_positions(positions: [f32], stride: u64) -> LocalBounds fails { AssemblyError } {
+    if stride < 3 || positions.is_empty() || positions.len() % stride != 0 { fail .Shape }
+    let count = positions.len() / stride
+    let low = [std.f32.MAX; 3]
+    let high = [-std.f32.MAX; 3]
+    for i in 0..count {
+        for k in 0..3 {
+            let v = positions[stride*i+k]
+            if !std.f32.is_finite(v) { fail .NonFinite(i) }
+            if v < low[k] { low[k] = v }
+            if v > high[k] { high[k] = v }
+        }
+    }
+    let center: [f32; 3] = [0.0; 3]
+    for k in 0..3 { center[k] = ((low[k].to_f64() + high[k].to_f64()) * 0.5).to_f32() }
+    let far: f64 = 0.0
+    for i in 0..count {
+        let squared: f64 = 0.0
+        for k in 0..3 {
+            let d = positions[stride*i+k].to_f64() - center[k].to_f64()
+            squared += d*d
+        }
+        if squared > far { far = squared }
+    }
+    let radius = std.f64.sqrt(far).to_f32()
+    if !std.f32.is_finite(radius) { fail .BadBounds(0) }
+    LocalBounds { center, radius }
+}
+
+priv fn rotation_length(p: Piece, i: u64) -> f32 fails { AssemblyError } {
+    if !finite3(p.position) { fail .NonFinite(i) }
+    if !finite3(p.scale) || p.scale[0] <= 0.0 || p.scale[1] <= 0.0 || p.scale[2] <= 0.0 { fail .BadScale(i) }
+    let q = p.rotation
+    let sum = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]
+    if !std.f32.is_finite(sum) || sum < 0.00000001 { fail .BadRotation(i) }
+    std.f32.sqrt(sum)
+}
+
+/// Reject nonfinite positions, nonpositive or nonfinite scales, and quaternions
+/// whose squared length is nonfinite or below 1e-8.
+pub fn validate_pieces(pieces: [Piece]) fails { AssemblyError } {
+    for i in 0..pieces.len() { let _ = rotation_length(pieces[i], i)? }
+}
+
+/// Mean of validated positions in metres, or the origin for an empty list.
+pub fn assembly_centroid(pieces: [Piece]) -> [f32; 3] {
+    if pieces.is_empty() { return [0.0; 3] }
+    let sum: [f64; 3] = [0.0; 3]
+    for p in pieces { for k in 0..3 { sum[k] += p.position[k].to_f64() } }
+    let n = pieces.len().to_f64()
+    [(sum[0]/n).to_f32(), (sum[1]/n).to_f32(), (sum[2]/n).to_f32()]
+}
+
+priv fn check_explode(e: Explode) fails { AssemblyError } {
+    if !std.f32.is_finite(e.amount) || e.amount < 0.0 || !std.f32.is_finite(e.min_spread) ||
+        e.min_spread < 0.0 || !std.f32.is_finite(e.up_lift) { fail .BadExplode }
+    if e.anchor is .Some(a) { if !finite3(a) { fail .BadExplode } }
+}
+
+/// Row-major model-to-world 3x4 for gpu.Instance. Pass the batch centroid as
+/// anchor unless Explode.anchor overrides it. Reject invalid pieces, nonfinite
+/// offsets or negative amount or spread. Pair reflection with reversed indices.
+pub fn piece_transform(piece: Piece, anchor: [f32; 3], index: u32, explode: Explode) -> [f32; 12] fails { AssemblyError } {
+    check_explode(explode)?
+    if !finite3(anchor) { fail .BadExplode }
+    let length = rotation_length(piece, index.to_u64())?
+    let q = piece.rotation
+    let (x,y,z,w) = (q[0]/length, q[1]/length, q[2]/length, q[3]/length)
+    let (a,b,c) = (if piece.mirrored { -piece.scale[0] } else { piece.scale[0] }, piece.scale[1], piece.scale[2])
+    let p = piece.position
+    if explode.amount > 0.0 {
+        let origin = if explode.anchor is .Some(v) { v } else { anchor }
+        let (sine, cosine) = std.f64.sin_cos(index.to_f64() * 2.399963229728653)
+        let lift = explode.up_lift * (index % 5).to_f32() * 0.25
+        let side = sine.to_f32() * explode.min_spread
+        let fan = [cosine.to_f32() * explode.min_spread, if explode.up == .Y { lift } else { side },
+            if explode.up == .Y { side } else { lift }]
+        for k in 0..3 { p[k] += (p[k] - origin[k] + fan[k]) * explode.amount }
+        if !finite3(p) { fail .BadExplode }
+    }
+    let m = [(1.0-2.0*(y*y+z*z))*a, 2.0*(x*y-z*w)*b, 2.0*(x*z+y*w)*c, p[0],
+             2.0*(x*y+z*w)*a, (1.0-2.0*(x*x+z*z))*b, 2.0*(y*z-x*w)*c, p[1],
+             2.0*(x*z-y*w)*a, 2.0*(y*z+x*w)*b, (1.0-2.0*(x*x+y*y))*c, p[2]]
+    for v in m { if !std.f32.is_finite(v) { fail .BadScale(index.to_u64()) } }
+    m
+}
+
+/// Fill one matrix per piece in order without allocating. Reject a length mismatch
+/// or more than u32.MAX pieces. On a piece error the preceding rows are written.
+pub fn assembly_transforms(pieces: [Piece], explode: Explode, mut out: [[f32; 12]]) fails { AssemblyError } {
+    if out.len() != pieces.len() || pieces.len() > std.u32.MAX.to_u64() { fail .Shape }
+    check_explode(explode)?
+    let anchor: [f32; 3] = [0.0; 3]
+    if explode.amount > 0.0 && explode.anchor.is_none() {
+        validate_pieces(pieces)?
+        anchor = assembly_centroid(pieces)
+    }
+    for i in 0..pieces.len() { out[i] = piece_transform(pieces[i], anchor, i.to_u32(), explode)? }
+}
+
+/// Transform the sphere center like a vertex and enlarge the radius by the largest
+/// scale. Reject nonfinite bounds and negative radii in addition to placement errors.
+pub fn piece_world_sphere(piece: Piece, local: LocalBounds, anchor: [f32; 3], index: u32, explode: Explode) -> WorldSphere fails { AssemblyError } {
+    let m = piece_transform(piece, anchor, index, explode)?
+    let v = local.center
+    let center: [f32; 3] = [0.0; 3]
+    let scale = piece.scale[0]
+    for k in 0..3 {
+        center[k] = m[4*k]*v[0] + m[4*k+1]*v[1] + m[4*k+2]*v[2] + m[4*k+3]
+        if piece.scale[k] > scale { scale = piece.scale[k] }
+    }
+    let radius = local.radius * scale
+    if radius < 0.0 || !std.f32.is_finite(radius) || !finite3(center) { fail .BadBounds(index.to_u64()) }
+    WorldSphere { center, radius }
+}
+
+/// World metres, authored independently of the visuals. Cylinder base is the
+/// center of its bottom disk. Boxes are axis aligned.
+@derive(Copy)
+pub enum Collider {
+    Box { min: [f32; 3], max: [f32; 3] }
+    Cylinder { base: [f32; 3], radius: f32, height: f32 }
+}
+
+/// Caller-owned proxies. Validate after edits. Queries borrow in storage order.
+pub struct CollisionSet {
+    pub up: UpAxis
+    pub solids: Vec<Collider>
+}
+
+/// Reject nonfinite coordinates, reversed box limits and nonpositive or nonfinite cylinder sizes.
+pub fn validate_colliders(solids: [Collider]) fails { AssemblyError } {
+    for i in 0..solids.len() {
+        match solids[i] {
+            .Box { min, max } => {
+                if !finite3(min) || !finite3(max) { fail .NonFinite(i) }
+                for k in 0..3 { if min[k] > max[k] { fail .BadBounds(i) } }
+            },
+            .Cylinder { base, radius, height } => {
+                if !finite3(base) { fail .NonFinite(i) }
+                if !std.f32.is_finite(radius) || !std.f32.is_finite(height) || radius <= 0.0 || height <= 0.0 {
+                    fail .BadBounds(i)
+                }
+            },
+        }
+    }
+}
+
+priv fn vertical(up: UpAxis) -> u64 { if up == .Y { 1 } else { 2 } }
+
+priv fn limits(s: Collider, k: u64) -> (f32, f32) {
+    match s {
+        .Box { min, max } => (min[k], max[k]),
+        .Cylinder { base, height, .. } => (base[k], base[k] + height),
+    }
+}
+
+priv fn outside(v: f32, low: f32, high: f32) -> f32 {
+    if v < low { v - low } else if v > high { v - high } else { 0.0 }
+}
+
+priv fn footprint(s: Collider, b: u64, x0: f32, x1: f32, b0: f32, b1: f32) -> bool {
+    match s {
+        .Box { min, max } => min[0] < max[0] && min[b] < max[b] &&
+            x0 < max[0] && x1 > min[0] && b0 < max[b] && b1 > min[b],
+        .Cylinder { base, radius, .. } => {
+            let x = outside(base[0], x0, x1)
+            let y = outside(base[b], b0, b1)
+            x*x + y*y < radius*radius
+        },
+    }
+}
+
+/// Strict interior overlap in world metres. Touching, empty or invalid boxes return false.
+pub fn CollisionSet.overlaps_box(c: CollisionSet, min: [f32; 3], max: [f32; 3]) -> bool {
+    if !finite3(min) || !finite3(max) { return false }
+    for k in 0..3 { if min[k] >= max[k] { return false } }
+    let k = vertical(c.up)
+    let b = 3 - k
+    for s in c.solids {
+        let (bottom, top) = limits(s, k)
+        if bottom < top && bottom < max[k] && top > min[k] && footprint(s, b, min[0], max[0], min[b], max[b]) { return true }
+    }
+    false
+}
+
+/// Highest overlapping top at or below feet_up + step_up in metres. The footprint
+/// is X then Z (Y up) or X then Y (Z up). Empty or invalid queries return None.
+pub fn CollisionSet.support_height(c: CollisionSet, min_a: f32, max_a: f32, min_b: f32, max_b: f32,
+                                   feet_up: f32, step_up: f32) -> Option<f32> {
+    if !finite3([min_a, min_b, feet_up]) || !finite3([max_a, max_b, step_up]) ||
+        min_a >= max_a || min_b >= max_b || step_up < 0.0 { return .None }
+    let k = vertical(c.up)
+    let best: Option<f32> = .None
+    for s in c.solids {
+        let (_, top) = limits(s, k)
+        if top > feet_up + step_up { continue }
+        if best is .Some(h) { if top <= h { continue } }
+        if footprint(s, 3-k, min_a, max_a, min_b, max_b) { best = .Some(top) }
+    }
+    best
+}
+
+// Push a disk away from a point or the closest point on a rectangle.
+priv fn push_disk(x: f32, y: f32, radius: f32, s: Collider, b: u64) -> (f32, f32) {
+    let (dx, dy, reach) = match s {
+        .Cylinder { base, radius: r, .. } => (x-base[0], y-base[b], radius+r),
+        .Box { min, max } => {
+            if min[0] == max[0] || min[b] == max[b] { return (x,y) }
+            let a = outside(x, min[0], max[0])
+            let d = outside(y, min[b], max[b])
+            if a == 0.0 && d == 0.0 {
+                let left = x-min[0]
+                let right = max[0]-x
+                let back = y-min[b]
+                let front = max[b]-y
+                if left <= right && left <= back && left <= front { return (min[0]-radius,y) }
+                if right <= back && right <= front { return (max[0]+radius,y) }
+                if back <= front { return (x,min[b]-radius) }
+                return (x,max[b]+radius)
+            }
+            (a,d,radius)
+        },
+    }
+    let distance = std.f32.sqrt(dx*dx + dy*dy)
+    if distance >= reach { return (x,y) }
+    if distance == 0.0 { return (x+reach,y) }
+    let factor = (reach-distance)/distance
+    (x+dx*factor,y+dy*factor)
+}
+
+/// Correct a cylinder's feet in world metres, preserving height above the origin.
+/// At most four passes of minimum horizontal corrections in author order. Tight
+/// traps can remain unresolved. Invalid or nonpositive sizes leave pos unchanged.
+pub fn CollisionSet.resolve_cylinder(c: CollisionSet, pos: [f32; 3], radius: f32, height: f32) -> [f32; 3] {
+    if !finite3(pos) || !std.f32.is_finite(radius) || !std.f32.is_finite(height) || radius <= 0.0 || height <= 0.0 { return pos }
+    let k = vertical(c.up)
+    let b = 3 - k
+    let p = pos
+    for _ in 0..4 {
+        let start = p
+        for s in c.solids {
+            let (bottom, top) = limits(s, k)
+            if bottom >= top || p[k] >= top || p[k]+height <= bottom { continue }
+            let (x,y) = push_disk(p[0], p[b], radius, s, b)
+            p[0] = x
+            p[b] = y
+        }
+        if start[0] == p[0] && start[b] == p[b] { break }
+    }
+    p
+}

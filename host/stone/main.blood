@@ -1,0 +1,98 @@
+namespace stone
+
+priv const WIDTH: u32 = 1280
+priv const HEIGHT: u32 = 720
+
+priv fn open(window: bool) -> bool needs { gpu.Gpu } fails { std.Malformed, engine.AssemblyError } {
+    let g = geometry()?
+    let target = gpu.Target { width: WIDTH, height: HEIGHT, samples: 4,
+        r: 201.0/255.0, g: 195.0/255.0, b: 220.0/255.0 }
+    // Two tiny calibration arrays for --check. The illustration uses flat colors.
+    let stripes = Vec.filled<u8>(8*8*4*2,255)
+    let relief = Vec.filled<u8>(8*8*4*2,128)
+    for i in 0..128 {
+        if i%8 < 4 { stripes[i*4] = 0 }
+        relief[i*4] = 204
+    }
+    let size = gpu.ImageSize { width: 8, height: 8 }
+    if !gpu.Gpu.surface(3,target,window,size,stripes,size,relief) { return false }
+    if window && !gpu.Gpu.title("One Stone") { return false }
+    if !gpu.Gpu.meshes(g.meshes,g.vertices,g.indices,[],30,0) { return false }
+    let copies = Vec.filled<gpu.Instance>(30,box([0.0,-0.5,0.0],[400.0,1.0,400.0],2.0)?)
+    copies[28] = box([1.18,0.9,2.2],[0.105,1.8,0.105],3.0)?
+    copies[29] = copies[28].clone()
+    copies[29].values[0] = 1.0
+    gpu.Gpu.instances(copies)
+}
+
+priv fn draw(mut moving: [gpu.Instance], view: View, t: f32, angle: f32, mut pixels: [u8]) -> bool needs { gpu.Gpu } fails { engine.AssemblyError } {
+    placements(view,t,mut moving)?
+    let ids: [u32;30] = [0;30]
+    for i in 0..18 { ids[i] = i.to_u32() }
+    for i in 18..21 { ids[i] = i.to_u32()+9 }
+    for i in 21..30 { ids[i] = i.to_u32()-3 }
+    let count = if view == .Copies || view == .Exploded { 30u64 } else { 21u64 }
+    gpu.Gpu.params(camera(view,angle)) && gpu.Gpu.patch_instances(0,moving) &&
+        gpu.Gpu.visible(ids[0..count]) && gpu.Gpu.frame(true,mut pixels)
+}
+
+priv fn unpack(seconds: f32) -> f32 {
+    let phase = seconds - std.f32.floor(seconds/8.0)*8.0
+    let t = std.num.clamp((3.0-std.f32.abs(phase-4.0))*0.5,0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+priv fn run(view: View, file: str, check: bool) -> bool needs { gpu.Gpu, std.sys.Clock, std.sys.Fs }
+    fails { engine.AssemblyError, std.sys.IoError, std.Malformed } {
+    let window = file.is_empty() && !check
+    defer gpu.Gpu.close()
+    if !open(window)? { return false }
+    let moving = Vec.filled<gpu.Instance>(27,gpu.Instance { mesh: 0, transform: [0.0;12] })
+    if check { return verify(mut moving.items.slice_mut(0,27))? }
+    if window {
+        let start = std.sys.Clock.now()
+        let empty = Vec.new<u8>()
+        let first = true
+        while gpu.Gpu.poll() != 1 {
+            let seconds = (std.sys.Clock.now()-start).to_f32()*0.000000001
+            let angle = if view == .Unpacked { 0.0 } else { 0.78539816*std.f32.sin(seconds*0.12) }
+            if first || view == .Unpacked {
+                if !draw(mut moving.items.slice_mut(0,27),view,unpack(seconds),angle,mut empty.items.slice_mut(0,0))? { return false }
+                first = false
+            } else if !gpu.Gpu.params(camera(view,angle)) || !gpu.Gpu.frame(true,mut empty.items.slice_mut(0,0)) {
+                return false
+            }
+        }
+    } else {
+        let image = std.bytes.Bytes.new()
+        image.push_str("P6\n$WIDTH $HEIGHT\n255\n")
+        let start = image.len()
+        let end = start + WIDTH.to_u64()*HEIGHT.to_u64()*3
+        image.resize(end,0)
+        if !draw(mut moving.items.slice_mut(0,27),view,1.0,0.0,mut image.slice_mut(start,end))? { return false }
+        std.sys.Fs.write(file,std.bytes.Bytes.into_vec(move image))?
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gpu.Gpu } {
+        let args = std.os.args()
+        let check = args.len() == 1 && args[0] == "--check"
+        let name = if args.is_empty() || check { "finished" } else { args[0].clone() }
+        let valid = args.len() <= 1 || (args.len() == 3 && args[1] == "--offscreen" && !args[2].is_empty())
+        let view = match name {
+            "finished" => View.Finished, "copies" => View.Copies, "same" => View.Same,
+            "unpacked" => View.Unpacked, "exploded" => View.Exploded,
+            _ => { std.sys.Stdio.eprintln("stone [finished|copies|unpacked|same|exploded [--offscreen FILE]] | --check"); return 2 },
+        }
+        if !valid { std.sys.Stdio.eprintln("expected --offscreen FILE after the view"); return 2 }
+        let ok = try { run(view,if args.len() == 3 { args[2].clone() } else { "" },check)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not write ${args[2]}"); return 1 },
+            std.Malformed { at } => { std.sys.Stdio.eprintln("invalid triangle list at $at"); return 1 },
+            e => { std.sys.Stdio.eprintln("invalid placement $e"); return 1 },
+        }
+        if !ok { std.sys.Stdio.eprintln("stone GPU failure: ${gpu.error_text()}"); return 1 }
+        0
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "stone"
+    entry: "stone.main"
+    deps: [Dep { name: "engine" }, Dep { name: "gpu", allow_ffi: true }]
+}

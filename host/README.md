@@ -969,6 +969,9 @@ A patch over shared vertices is rejected, because it would bend other triangles 
 
 ## Draw many copies and skinned figures
 
+[One Stone](stone/README.md) shows how to place, bury and inspect copies of
+one mesh, keep collision independent and shade by world position and slope.
+
 `upload` stores every triangle corner of every copy. For repeated scenery and
 animated figures, upload each mesh once with indices and place copies of it.
 The GPU then applies the transforms and joints, in the main pass and in every

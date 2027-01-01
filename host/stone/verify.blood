@@ -1,0 +1,58 @@
+namespace stone
+
+priv fn pixel(rgb: [u8], x: u64, y: u64) -> [u8;3] {
+    let at = 3*(y*WIDTH.to_u64()+x)
+    [rgb[at],rgb[at+1],rgb[at+2]]
+}
+
+priv fn different(a: [u8], b: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..a.len() { if a[i] != b[i] { count += 1 } }
+    count
+}
+
+priv fn verify(mut moving: [gpu.Instance]) -> bool needs { gpu.Gpu } fails { engine.AssemblyError } {
+    let size = 3*WIDTH.to_u64()*HEIGHT.to_u64()
+    let original = Vec.filled<u8>(size,0)
+    let frame = Vec.filled<u8>(size,0)
+    if !draw(mut moving,.Finished,0.0,0.0,mut original.items.slice_mut(0,size))? { return false }
+    for view in [View.Copies,View.Exploded,View.Same,View.Unpacked] {
+        if !draw(mut moving,view,1.0,0.0,mut frame.items.slice_mut(0,size))? { return false }
+        assert different(original,frame) > 30000
+        if view == .Unpacked {
+            // Nine upright silhouettes with sky between their centers.
+            for i in 0..9 {
+                let x = 109+i*133
+                assert pixel(frame,x,343)[2] < 160
+                if i < 8 { assert pixel(frame,x+66,343)[0] == 201 }
+            }
+        }
+    }
+    for second in [2.0f32,4.0,6.0,8.0] {
+        if !draw(mut moving,.Unpacked,unpack(second),0.0,mut frame.items.slice_mut(0,size))? { return false }
+        if second < 8.0 { assert different(original,frame) > 30000 }
+    }
+    assert different(original,frame) == 0
+
+    // A translated, stretched slab must give the same samples at fixed world positions.
+    if !gpu.Gpu.params(camera(.Probe,0.0)) || !gpu.Gpu.visible([27]) { return false }
+    for i in 0..2 {
+        let slab = box([i.to_f32(),0.0,0.0],[3.0+3.0*i.to_f32(),3.0,1.0],2.0)?
+        if !gpu.Gpu.patch_instances(27,[slab]) || !gpu.Gpu.frame(true,mut frame.items.slice_mut(0,size)) { return false }
+        for k in 0..4 {
+            let dark = pixel(frame,80+320*k,40)
+            assert dark[0] < 3 && dark[1] >= 151 && dark[1] <= 155 && dark[2] >= 202 && dark[2] <= 206
+            assert pixel(frame,240+320*k,40)[0] > 252
+        }
+        assert pixel(frame,300,160)[1] == 255
+        assert pixel(frame,300,360)[0] == 255
+        assert pixel(frame,900,360)[0] == 0
+        assert pixel(frame,900,650)[2] == 255
+    }
+    // Z up. This face is half a metre above the origin and faces straight up.
+    let params = camera(.Probe,0.0)
+    params[19] = 2.0
+    if !gpu.Gpu.params(params) || !gpu.Gpu.frame(true,mut frame.items.slice_mut(0,size)) { return false }
+    assert pixel(frame,900,360)[1] == 255
+    true
+}

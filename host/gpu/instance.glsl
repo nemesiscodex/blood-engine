@@ -49,7 +49,8 @@ mat3x4 instance_transform() {
     return world;
 }
 
-// Transform a normal, also correct for uneven scale. Normalize the result.
+// Cofactor transform, also correct for uneven scale. Normalize the result.
+// For a reflection paired with reversed indices, negate this result first.
 vec3 instance_normal(mat3x4 m, vec3 normal) {
     return vec3(dot(cross(m[1].xyz, m[2].xyz), normal), dot(cross(m[2].xyz, m[0].xyz), normal),
         dot(cross(m[0].xyz, m[1].xyz), normal));

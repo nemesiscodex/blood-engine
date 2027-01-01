@@ -19,6 +19,13 @@ Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pi
 
 Change the seed or tick without compiling again. Tick zero shows the initial state. A malformed request writes a diagnostic to stderr and exits with status 2.
 
+## Assemble scenery from one mesh
+
+[One Stone](host/stone/README.md) builds a windbreak from nine copies of one
+chipped stone. The [placement and collision API](engine/assembly.blood) works
+without a graphics device. Run `blood test engine/assembly_tests.blood` to
+check placement, bounds, separation and movement on both vertical axes.
+
 ## Match a pose to motion
 
 Use [`engine.match_pose`](engine/motion.blood) for a small, exact search at a

@@ -1,0 +1,15 @@
+namespace stone
+
+test "one 44 triangle stone, nine identical originals at full extension" {
+    let data = rock()
+    assert data.len() == 44*48
+    let bounds = engine.local_bounds_from_positions(data,16)?
+    for k in 0..3 { assert bounds.center[k] == 0.0 }
+    let row = arrangement(.Unpacked,1.0)
+    engine.validate_pieces(row)?
+    for i in 1..9 {
+        assert row[i].position[0] > row[i-1].position[0]+2.0
+        for k in 0..3 { assert row[i].scale[k] == 1.0 }
+        for k in 0..4 { assert row[i].rotation[k] == row[0].rotation[k] }
+    }
+}

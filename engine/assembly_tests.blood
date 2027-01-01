@@ -1,0 +1,100 @@
+namespace engine
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn place_all(pieces: [Piece], view: Explode, mut out: [[f32; 12]]) fails { AssemblyError } {
+    assembly_transforms(pieces, view, mut out)?
+}
+
+test "a buried mirrored quarter turn scales local axes before rotation and moves an off-center bound" {
+    let p = Piece { position: [2.0,-0.75,1.0], rotation: [0.0,0.0,2.0,2.0], scale: [2.0,3.0,0.5], mirrored: true }
+    let m = piece_transform(p, [0.0;3], 0, Explode {})?
+    let expected: [f32;12] = [0.0,-3.0,0.0,2.0, -2.0,0.0,0.0,-0.75, 0.0,0.0,0.5,1.0]
+    for k in 0..12 { assert std.f32.abs(m[k]-expected[k]) < 0.00001 }
+    let local = local_bounds_from_positions([0.0,2.0,0.0,99.0, 2.0,2.0,0.0,99.0], 4)?
+    let sphere = piece_world_sphere(p, local, [0.0;3], 0, Explode {})?
+    assert sphere.radius == 3.0 && std.f32.abs(sphere.center[0]+4.0) < 0.00001
+    assert std.f32.abs(sphere.center[1]+2.75) < 0.00001 && sphere.center[2] == 1.0
+}
+
+test "coincident copies on and away from the anchor separate deterministically without changing basis" {
+    let p = Piece { position: [1.0,2.0,-0.0] }
+    let pieces = [p; 9]
+    let rows: [[f32;12];9] = [[0.0;12];9]
+    for up in [UpAxis.Y, UpAxis.Z] {
+        let axis = if up == .Y { 1u64 } else { 2u64 }
+        assert up_vector(up)[axis] == 1.0
+        for away in [false,true] {
+            let e = Explode { up, amount: 2.0, up_lift: 1.0 }
+            if away { e.anchor = .Some([0.0;3]) }
+            place_all(pieces, e, mut rows)?
+            for i in 0..9 {
+                let single = piece_transform(p, assembly_centroid(pieces), i.to_u32(), e)?
+                for k in 0..12 { assert single[k] == rows[i][k] }
+                for j in 0..i { assert rows[i][3] != rows[j][3] || rows[i][4*(3-axis)+3] != rows[j][4*(3-axis)+3] }
+                assert rows[i][4*axis+3] == p.position[axis] * (if away { 3.0 } else { 1.0 }) + (i%5).to_f32()*0.5
+            }
+            e.amount = 0.0
+            place_all(pieces, e, mut rows)?
+            assert rows[0][11].to_bits() == p.position[2].to_bits()
+        }
+    }
+}
+
+priv fn refused(pieces: [Piece], e: Explode) -> Option<AssemblyError> {
+    let out: [[f32;12];2] = [[0.0;12];2]
+    try { place_all(pieces, e, mut out)?; .None } catch { err => .Some(err) }
+}
+
+test "placement rejects invalid rows, scales, rotations, anchors and output counts" {
+    let p = Piece { position: [0.0;3] }
+    let nan = std.f32.from_bits(0x7fc00000)
+    let q = p
+    q.scale[2] = 0.0
+    assert refused([p,q], Explode {}) == .Some(.BadScale(1))
+    q = p
+    q.rotation = [0.0;4]
+    assert refused([p,q], Explode {}) == .Some(.BadRotation(1))
+    q.position[2] = nan
+    assert refused([p,q], Explode { amount: 1.0 }) == .Some(.NonFinite(1))
+    assert refused([p], Explode {}) == .Some(.Shape)
+    assert refused([p,p], Explode { amount: -1.0 }) == .Some(.BadExplode)
+    assert refused([p,p], Explode { min_spread: nan }) == .Some(.BadExplode)
+    assert refused([p,p], Explode { anchor: .Some([nan;3]) }) == .Some(.BadExplode)
+    let bad = try { let _ = local_bounds_from_positions([0.0f32;5], 3)?; false } catch { err => err == .Shape }
+    assert bad
+    let invalid = try { let _ = local_bounds_from_positions([nan;3], 3)?; false } catch { err => err == .NonFinite(0) }
+    assert invalid
+}
+
+test "authored solids use strict overlap and the highest reachable support on either axis" {
+    for up in [UpAxis.Y, UpAxis.Z] {
+        let k = if up == .Y { 1u64 } else { 2u64 }
+        let c = CollisionSet { up, solids: [
+            .Box { min: [-1.0;3], max: [1.0;3] },
+            .Cylinder { base: [1.5,0.0,0.0], radius: 1.0, height: 1.5 }
+        ] }
+        validate_colliders(c.solids)?
+        assert !c.overlaps_box([2.5,0.0,0.0], [3.0;3])
+        assert c.overlaps_box([2.4,0.0,0.0], [3.0;3])
+        assert c.support_height(0.75,1.0,0.0,0.5,1.0,0.49) == .Some(1.0)
+        assert c.support_height(0.75,1.0,0.0,0.5,1.0,0.5) == .Some(1.5)
+        assert c.support_height(2.4,3.0,0.9,1.2,3.0,0.0).is_none()
+        let pos: [f32;3] = [1.5,0.0,0.0]
+        let out = c.resolve_cylinder(pos, 0.25, 1.0)
+        assert out[0] == 2.75 && out[k] == pos[k]
+        pos[k] = 1.5
+        assert c.resolve_cylinder(pos, 0.25, 1.0)[0] == 1.5
+        assert c.resolve_cylinder([-0.8,0.0,0.0],0.5,1.0)[0] == -1.5
+        pos = [-1.3,0.0,0.0]
+        pos[3-k] = 1.4
+        let corner = c.resolve_cylinder(pos,1.0,1.0)
+        assert std.f32.abs(corner[0]+1.6) < 0.00001 && std.f32.abs(corner[3-k]-1.8) < 0.00001
+    }
+}
+
+test "bad solid identifies its index" {
+    let first = Collider.Box { min: [0.0;3], max: [1.0;3] }
+    let bad = try { validate_colliders([first,.Cylinder { base: [0.0;3], radius: 0.0, height: 1.0 }])?; false }
+        catch { err => err == .BadBounds(1) }
+    assert bad
+}

@@ -1,5 +1,18 @@
 namespace gpu
 
+/// Copy triangle indices with each [a,b,c] reversed to [a,c,b] for mirrored copies.
+/// Reject incomplete triangles with at = the index count.
+pub fn flip_winding(indices: [u32]) -> Vec<u32> fails { std.Malformed } {
+    if indices.len() % 3 != 0 { fail std.Malformed { at: indices.len() } }
+    let out = Vec.with_capacity<u32>(indices.len())
+    for i in 0..indices.len() / 3 {
+        out.push(indices[3*i])
+        out.push(indices[3*i + 2])
+        out.push(indices[3*i + 1])
+    }
+    out
+}
+
 /// The message of the last call that returned false, cut to 256 bytes. Read it right away.
 pub fn error_text() -> str needs { Gpu } {
     let text = Vec.filled<u8>(256, 0)
