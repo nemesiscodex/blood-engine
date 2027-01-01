@@ -4,7 +4,8 @@ namespace engine
 @derive(Copy, Eq)
 pub enum UpAxis { Y, Z }
 
-/// Zero-based piece, vertex or collider index. Shape means incomplete vertex rows or wrong output count.
+/// Zero-based piece, vertex or collider index. Shape means incomplete vertex rows,
+/// a wrong output count or an invalid cluster layout.
 @derive(Copy, Eq, Show)
 pub enum AssemblyError {
     NonFinite(u64)
@@ -24,6 +25,15 @@ pub struct Piece {
     pub scale: [f32; 3] = [1.0, 1.0, 1.0]
     pub mirrored: bool = false
     pub seed: u32 = 0
+}
+
+/// Contiguous range of copies in route order, starting at zero. An optional
+/// anchor in world metres overrides Explode.anchor for this range.
+@derive(Copy)
+pub struct Cluster {
+    pub first: u32
+    pub count: u32
+    pub anchor: Option<[f32; 3]> = .None
 }
 
 /// Source sphere in mesh coordinates, in metres.
@@ -122,13 +132,19 @@ priv fn check_explode(e: Explode) fails { AssemblyError } {
 pub fn piece_transform(piece: Piece, anchor: [f32; 3], index: u32, explode: Explode) -> [f32; 12] fails { AssemblyError } {
     check_explode(explode)?
     if !finite3(anchor) { fail .BadExplode }
-    let length = rotation_length(piece, index.to_u64())?
+    let origin = if explode.anchor is .Some(v) { v } else { anchor }
+    placement_matrix(piece, origin, index.to_u64(), 0, explode)?
+}
+
+// Only the fan and lift restart their numbering at a cluster boundary.
+priv fn placement_matrix(piece: Piece, origin: [f32; 3], at: u64, first: u64, explode: Explode) -> [f32; 12] fails { AssemblyError } {
+    let length = rotation_length(piece, at)?
     let q = piece.rotation
     let (x,y,z,w) = (q[0]/length, q[1]/length, q[2]/length, q[3]/length)
     let (a,b,c) = (if piece.mirrored { -piece.scale[0] } else { piece.scale[0] }, piece.scale[1], piece.scale[2])
     let p = piece.position
     if explode.amount > 0.0 {
-        let origin = if explode.anchor is .Some(v) { v } else { anchor }
+        let index = at - first
         let (sine, cosine) = std.f64.sin_cos(index.to_f64() * 2.399963229728653)
         let lift = explode.up_lift * (index % 5).to_f32() * 0.25
         let side = sine.to_f32() * explode.min_spread
@@ -140,27 +156,65 @@ pub fn piece_transform(piece: Piece, anchor: [f32; 3], index: u32, explode: Expl
     let m = [(1.0-2.0*(y*y+z*z))*a, 2.0*(x*y-z*w)*b, 2.0*(x*z+y*w)*c, p[0],
              2.0*(x*y+z*w)*a, (1.0-2.0*(x*x+z*z))*b, 2.0*(y*z-x*w)*c, p[1],
              2.0*(x*z-y*w)*a, 2.0*(y*z+x*w)*b, (1.0-2.0*(x*x+y*y))*c, p[2]]
-    for v in m { if !std.f32.is_finite(v) { fail .BadScale(index.to_u64()) } }
+    for v in m { if !std.f32.is_finite(v) { fail .BadScale(at) } }
     m
 }
 
 /// Fill one matrix per piece in order without allocating. Reject a length mismatch
-/// or more than u32.MAX pieces. On a piece error the preceding rows are written.
+/// or more than u32.MAX pieces. A piece error may leave earlier rows written.
 pub fn assembly_transforms(pieces: [Piece], explode: Explode, mut out: [[f32; 12]]) fails { AssemblyError } {
-    if out.len() != pieces.len() || pieces.len() > std.u32.MAX.to_u64() { fail .Shape }
+    cluster_transforms(pieces, [], explode, mut out)?
+}
+
+priv fn check_layout(size: u64, clusters: [Cluster], explode: Explode, rows: u64) fails { AssemblyError } {
+    if rows != size || size > std.u32.MAX.to_u64() { fail .Shape }
     check_explode(explode)?
-    let anchor: [f32; 3] = [0.0; 3]
-    if explode.amount > 0.0 && explode.anchor.is_none() {
-        validate_pieces(pieces)?
-        anchor = assembly_centroid(pieces)
+    if clusters.is_empty() { return }
+    let end: u64 = 0
+    for c in clusters {
+        if c.first.to_u64() != end || c.count == 0 { fail .Shape }
+        end += c.count.to_u64()
+        if end > size { fail .Shape }
+        if c.anchor is .Some(a) { if !finite3(a) { fail .BadExplode } }
     }
-    for i in 0..pieces.len() { out[i] = piece_transform(pieces[i], anchor, i.to_u32(), explode)? }
+    if end != size { fail .Shape }
+}
+
+priv fn cluster_range(pieces: [Piece], clusters: [Cluster], i: u64, e: Explode) -> (u64, u64, [f32; 3]) fails { AssemblyError } {
+    let c = if clusters.is_empty() { Cluster { first: 0, count: pieces.len().to_u32() } } else { clusters[i] }
+    let first = c.first.to_u64()
+    let end = first + c.count.to_u64()
+    if e.amount == 0.0 { return (first, end, [0.0; 3]) }
+    if c.anchor is .Some(a) { return (first, end, a) }
+    if e.anchor is .Some(a) { return (first, end, a) }
+    let center = assembly_centroid(pieces[first..end])
+    // Recover the offending route index only on invalid input.
+    if !finite3(center) { validate_pieces(pieces)? }
+    (first, end, center)
+}
+
+/// Fill one matrix per piece without allocating. An empty cluster list treats
+/// all pieces as one assembly. Otherwise nonempty ranges must cover every piece
+/// exactly once in order. Use the cluster anchor, then Explode.anchor, then
+/// the range centroid. Fan and lift indices restart at zero in each range.
+/// Reject layout, output length or anchor errors before writing. Piece errors
+/// use the original piece index and may leave earlier rows written.
+pub fn cluster_transforms(pieces: [Piece], clusters: [Cluster], explode: Explode, mut out: [[f32; 12]]) fails { AssemblyError } {
+    check_layout(pieces.len(), clusters, explode, out.len())?
+    for i in 0..std.num.max(1, clusters.len()) {
+        let (first, end, origin) = cluster_range(pieces, clusters, i, explode)?
+        for j in first..end { out[j] = placement_matrix(pieces[j], origin, j, first, explode)? }
+    }
 }
 
 /// Transform the sphere center like a vertex and enlarge the radius by the largest
 /// scale. Reject nonfinite bounds and negative radii in addition to placement errors.
 pub fn piece_world_sphere(piece: Piece, local: LocalBounds, anchor: [f32; 3], index: u32, explode: Explode) -> WorldSphere fails { AssemblyError } {
     let m = piece_transform(piece, anchor, index, explode)?
+    world_sphere(piece, local, m, index.to_u64())?
+}
+
+priv fn world_sphere(piece: Piece, local: LocalBounds, m: [f32; 12], at: u64) -> WorldSphere fails { AssemblyError } {
     let v = local.center
     let center: [f32; 3] = [0.0; 3]
     let scale = piece.scale[0]
@@ -169,8 +223,22 @@ pub fn piece_world_sphere(piece: Piece, local: LocalBounds, anchor: [f32; 3], in
         if piece.scale[k] > scale { scale = piece.scale[k] }
     }
     let radius = local.radius * scale
-    if radius < 0.0 || !std.f32.is_finite(radius) || !finite3(center) { fail .BadBounds(index.to_u64()) }
+    if local.radius < 0.0 || !std.f32.is_finite(radius) || !finite3(center) { fail .BadBounds(at) }
     WorldSphere { center, radius }
+}
+
+/// Fill one world sphere in metres per piece from a single mesh bound without
+/// allocating. Same layout, offsets and errors as cluster_transforms. Invalid
+/// or overflowing bounds fail with BadBounds at the original piece index.
+pub fn assembly_spheres(pieces: [Piece], local: LocalBounds, clusters: [Cluster], explode: Explode, mut out: [WorldSphere]) fails { AssemblyError } {
+    check_layout(pieces.len(), clusters, explode, out.len())?
+    for i in 0..std.num.max(1, clusters.len()) {
+        let (first, end, origin) = cluster_range(pieces, clusters, i, explode)?
+        for j in first..end {
+            let m = placement_matrix(pieces[j], origin, j, first, explode)?
+            out[j] = world_sphere(pieces[j], local, m, j)?
+        }
+    }
 }
 
 /// World metres, authored independently of the visuals. Cylinder base is the

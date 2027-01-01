@@ -5,6 +5,108 @@ priv fn place_all(pieces: [Piece], view: Explode, mut out: [[f32; 12]]) fails { 
     assembly_transforms(pieces, view, mut out)?
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn route(pieces: [Piece], local: LocalBounds, clusters: [Cluster], view: Explode,
+              mut rows: [[f32;12]], mut spheres: [WorldSphere]) fails { AssemblyError } {
+    cluster_transforms(pieces, clusters, view, mut rows)?
+    assembly_spheres(pieces, local, clusters, view, mut spheres)?
+}
+
+test "route offsets restart per cluster and off-center spheres follow each matrix" {
+    let a = Piece { position: [0.0,1.0,-0.0] }
+    let b = Piece { position: [4.0,1.0,0.0] }
+    let c = Piece { position: [80.0,2.0,6.0], scale: [2.0,0.5,3.0], mirrored: true, rotation: [0.0,1.0,0.0,1.0] }
+    let pieces = [a,b,c,c,c]
+    let clusters = [Cluster { first: 0, count: 2 }, Cluster { first: 2, count: 3, anchor: .Some([78.0,1.0,6.0]) }]
+    let local = LocalBounds { center: [0.5,-1.0,2.0], radius: 1.5 }
+    let rows: [[f32;12];5] = [[0.0;12];5]
+    let spheres = [WorldSphere { center: [0.0;3], radius: 0.0 };5]
+    for up in [UpAxis.Y, UpAxis.Z] {
+        let e = Explode { amount: 1.5, min_spread: 2.0, up_lift: 3.0, up }
+        route(pieces, local, clusters, e, mut rows, mut spheres)?
+        assert rows[0][3] == 0.0 && rows[2][3] == 86.0
+        assert rows[2][3] != rows[3][3] && rows[3][3] != rows[4][3]
+        for i in 0..5 {
+            let id = if i < 2 { i } else { i-2 }
+            let anchor: [f32;3] = if i < 2 { [2.0,1.0,0.0] } else { [78.0,1.0,6.0] }
+            let m = piece_transform(pieces[i], anchor, id.to_u32(), e)?
+            for k in 0..12 { assert rows[i][k].to_bits() == m[k].to_bits() }
+            for k in 0..3 {
+                let expected = m[4*k]*0.5 - m[4*k+1] + m[4*k+2]*2.0 + m[4*k+3]
+                assert spheres[i].center[k] == expected
+            }
+            assert spheres[i].radius == (if i < 2 { 1.5 } else { 4.5 })
+        }
+        e.min_spread = 0.0
+        e.up_lift = 0.0
+        e.anchor = .Some([1.0,1.0,0.0])
+        route(pieces, local, clusters, e, mut rows, mut spheres)?
+        assert rows[0][3] == -1.5 && rows[2][3] == 83.0
+        e.amount = 0.0
+        route(pieces, local, clusters, e, mut rows, mut spheres)?
+        for i in 0..5 {
+            let m = piece_transform(pieces[i], [0.0;3], i.to_u32(), Explode {})?
+            let s = piece_world_sphere(pieces[i], local, [0.0;3], i.to_u32(), Explode {})?
+            for k in 0..12 { assert rows[i][k].to_bits() == m[k].to_bits() }
+            for k in 0..3 { assert spheres[i].center[k].to_bits() == s.center[k].to_bits() }
+            assert spheres[i].radius == s.radius
+        }
+    }
+}
+
+test "empty cluster list uses one assembly and accepts an empty route" {
+    let pieces = [Piece { position: [5.0,0.0,0.0] }, Piece { position: [9.0,0.0,0.0] }]
+    let local = LocalBounds { center: [0.0;3], radius: 1.0 }
+    let rows: [[f32;12];2] = [[0.0;12];2]
+    let spheres = [WorldSphere { center: [0.0;3], radius: 0.0 };2]
+    route(pieces, local, [], Explode { amount: 1.0, min_spread: 0.0 }, mut rows, mut spheres)?
+    assert rows[0][3] == 3.0 && spheres[1].center[0] == 11.0
+    route([], local, [], Explode {}, mut rows[0..0], mut spheres[0..0])?
+}
+
+priv fn reject_layout(clusters: [Cluster], error: AssemblyError) {
+    let pieces = [Piece { position: [0.0;3] };3]
+    let rows: [[f32;12];3] = [[7.0;12];3]
+    let spheres = [WorldSphere { center: [0.0;3], radius: 7.0 };3]
+    let local = LocalBounds { center: [0.0;3], radius: 1.0 }
+    let bad = try { cluster_transforms(pieces, clusters, Explode {}, mut rows)?; false } catch { err => err == error }
+    let bad_bounds = try { assembly_spheres(pieces, local, clusters, Explode {}, mut spheres)?; false } catch { err => err == error }
+    assert bad && bad_bounds && rows[0][0] == 7.0 && spheres[0].radius == 7.0
+}
+
+test "ranges reject gaps, overlaps, empty spans, overflow and bad anchors before writing" {
+    let first = Cluster { first: 0, count: 2 }
+    let last = Cluster { first: 2, count: 1 }
+    reject_layout([first], .Shape)
+    reject_layout([last,first], .Shape)
+    reject_layout([Cluster { first: 0, count: 1 },last], .Shape)
+    reject_layout([first,Cluster { first: 1, count: 2 }], .Shape)
+    reject_layout([first,Cluster { first: 2, count: 0 },last], .Shape)
+    reject_layout([first,Cluster { first: 2, count: std.u32.MAX }], .Shape)
+    last.anchor = .Some([std.f32.from_bits(0x7f800000);3])
+    reject_layout([first,last], .BadExplode)
+}
+
+test "cluster errors report the route index and reject wrong output sizes" {
+    let pieces = [Piece { position: [0.0;3] };2]
+    let clusters = [Cluster { first: 0, count: 1 }, Cluster { first: 1, count: 1 }]
+    let rows: [[f32;12];2] = [[0.0;12];2]
+    let spheres = [WorldSphere { center: [0.0;3], radius: 0.0 };2]
+    let local = LocalBounds { center: [0.0;3], radius: std.f32.MAX }
+    let e = Explode { amount: 1.0 }
+    let short = try { assembly_spheres(pieces,local,clusters,e,mut spheres[0..1])?; false } catch { err => err == .Shape }
+    assert short
+    pieces[1].scale[0] = 2.0
+    let large = try { assembly_spheres(pieces,local,clusters,e,mut spheres)?; false } catch { err => err == .BadBounds(1) }
+    assert large
+    pieces[1].scale[0] = 0.0
+    let invalid = try { cluster_transforms(pieces,clusters,e,mut rows)?; false } catch { err => err == .BadScale(1) }
+    assert invalid
+    pieces[1].position[0] = std.f32.from_bits(0x7fc00000)
+    let bad = try { assembly_spheres(pieces,local,clusters,e,mut spheres)?; false } catch { err => err == .NonFinite(1) }
+    assert bad
+}
+
 test "a buried mirrored quarter turn scales local axes before rotation and moves an off-center bound" {
     let p = Piece { position: [2.0,-0.75,1.0], rotation: [0.0,0.0,2.0,2.0], scale: [2.0,3.0,0.5], mirrored: true }
     let m = piece_transform(p, [0.0;3], 0, Explode {})?

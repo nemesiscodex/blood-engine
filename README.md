@@ -26,6 +26,39 @@ chipped stone. The [placement and collision API](engine/assembly.blood) works
 without a graphics device. Run `blood test engine/assembly_tests.blood` to
 check placement, bounds, separation and movement on both vertical axes.
 
+### Reuse the mesh along a route
+
+Keep one ordered list of pieces and one local bound for the source mesh.
+Group neighboring pieces into contiguous ranges so that opening the debug
+view separates each group around its own center. For example, with 120
+pieces in three stretches of a route, allocate the two output buffers once
+and refill them when placements or debug settings change.
+
+```blood
+let clusters = [
+    engine.Cluster { first: 0, count: 48 },
+    engine.Cluster { first: 48, count: 32, anchor: .Some([30.0,0.0,6.0]) },
+    engine.Cluster { first: 80, count: 40 }
+]
+let rows: [[f32;12];120] = [[0.0;12];120]
+let spheres = [engine.WorldSphere { center: [0.0;3], radius: 0.0 };120]
+let view = engine.Explode { amount: 0.5, up: .Y }
+engine.cluster_transforms(pieces, clusters, view, mut rows)?
+engine.assembly_spheres(pieces, local, clusters, view, mut spheres)?
+```
+
+Draw piece `i` with `rows[i]` and use `spheres[i]` for camera and light
+culling. The fan and lift restart at zero in each range. Each range uses
+its own anchor in world metres, then `view.anchor` if supplied, otherwise
+its centroid. Set `amount` to zero to restore the original placements exactly.
+Collision proxies stay fixed.
+
+An empty cluster list uses one assembly. Otherwise every range must be
+nonempty, start where the previous range ended and cover the whole list
+together, starting at zero. Each output needs one slot per piece. A bad
+layout or length returns `AssemblyError.Shape` before writing. Piece errors
+use the index in the full list and can leave earlier slots filled.
+
 ## Match a pose to motion
 
 Use [`engine.match_pose`](engine/motion.blood) for a small, exact search at a
