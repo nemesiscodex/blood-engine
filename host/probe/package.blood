@@ -8,13 +8,13 @@ Package {
             "probe_pad_axis", "probe_pad_settle", "probe_detach_pad", "probe_fit",
             "probe_window", "probe_fullscreen", "probe_push_close", "probe_show",
         ]
-        macos: Link {
-            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
-            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
-        }
-        common: Link {
-            c_sources: ["input.c", "window.c"]
-            libs: ["SDL3"]
-        }
+        links: [
+            Link { c_sources: ["input.c", "window.c"], libs: ["SDL3"] }
+            Link {
+                target: "macos"
+                c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
+                ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+            }
+        ]
     }
 }

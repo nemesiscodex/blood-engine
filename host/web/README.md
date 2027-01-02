@@ -1,6 +1,6 @@
 # Build a game for the web
 
-Run these commands from the engine root with Blood 0.0.23, Clang and LLVM's
+Run these commands from the engine root with Blood 0.0.30, Clang and LLVM's
 `wasm-ld` on PATH. Set `WASM_LD` to the linker executable if it has another name.
 The build needs no SDL, shader compiler or JavaScript package manager.
 
@@ -49,7 +49,8 @@ Use a nonzero `std.hot` box handle. Zero at startup or false from draw reports
 a failure. False from step stops normally. Keep game decisions in Blood.
 The browser drives 60 ticks per second, skips hidden time and runs at most
 five catch-up ticks per frame. A browser can discard a page without calling
-stop. Avoid relying on it to save data.
+stop. Avoid relying on it to save data. If an export throws, discard the
+instance without calling back into it, even for cleanup. Reload to start fresh.
 
 ## Supported calls
 

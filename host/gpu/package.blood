@@ -16,28 +16,24 @@ Package {
             "gpu_close"
         ]
         // Keep SDL sources out of wasm even when a game uses Blood helpers from gpu.
-        macos: Link {
-            c_sources: [
-                "gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
-                "targets.c", "textures.c", "uploads.c"
-            ]
-            libs: ["SDL3"]
-            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
-            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
-        }
-        linux: Link {
-            c_sources: [
-                "gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
-                "targets.c", "textures.c", "uploads.c"
-            ]
-            libs: ["SDL3"]
-        }
-        windows: Link {
-            libs: ["SDL3"]
-            c_sources: [
-                "gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c",
-                "targets.c", "textures.c", "uploads.c"
-            ]
-        }
+        links: [
+            Link {
+                target: "macos"
+                c_sources: ["gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c", "targets.c", "textures.c", "uploads.c"]
+                c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
+                libs: ["SDL3"]
+                ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+            }
+            Link {
+                target: "linux"
+                c_sources: ["gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c", "targets.c", "textures.c", "uploads.c"]
+                libs: ["SDL3"]
+            }
+            Link {
+                target: "windows"
+                c_sources: ["gpu.c", "code.c", "controls.c", "corners.c", "facts.c", "half.c", "instances.c", "layers.c", "passes.c", "staging.c", "tables.c", "targets.c", "textures.c", "uploads.c"]
+                libs: ["SDL3"]
+            }
+        ]
     }
 }

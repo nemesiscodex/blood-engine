@@ -1,4 +1,4 @@
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.30"
     members: ["audio", "gpu", "viewer", "probe", "instances", "scenes", "layers", "memory", "pack", "packer", "compress", "effects", "lean", "sound", "record", "tools"]
 }

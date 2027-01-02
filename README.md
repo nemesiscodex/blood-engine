@@ -6,7 +6,7 @@ The first release handles fixed ticks, ordered player inputs, and checked deadli
 
 ## Run it
 
-Use Blood 0.0.23, Clang 16 or newer, and jq. The [workspace](workspace.blood) pins the compiler. Native targets are Apple Silicon macOS and x86-64 Linux. Windows is planned and untested. The [web host](host/web/README.md) runs Blood compiled to WebAssembly and draws solid triangles with WebGPU.
+Use Blood 0.0.30, jq, and Clang (16+ on x86-64 Linux, Apple Clang 17+ or upstream Clang 18+ on Apple Silicon). The [workspace](workspace.blood) pins the compiler. Native targets are Apple Silicon macOS and x86-64 Linux. Windows is planned and untested. The [web host](host/web/README.md) runs Blood compiled to WebAssembly and draws solid triangles with WebGPU.
 
 ```sh
 ./check

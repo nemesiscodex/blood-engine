@@ -62,9 +62,11 @@ async function start() {
                 if (!game.web_step(handle)) return stop()
                 elapsed -= tick
             }
-            if (!game.web_draw(handle)) throw Error(gpu.error() || "Drawing failed.")
+            if (!game.web_draw(handle)) return stop(Error(gpu.error() || "Drawing failed."))
             request = requestAnimationFrame(frame)
         } catch (error) {
+            // A trap retires the instance. Even web_stop would trap again.
+            handle = 0n
             stop(error)
         }
     }

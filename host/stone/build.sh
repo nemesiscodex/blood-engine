@@ -12,7 +12,7 @@ sh gpu/instance.sh gpu surface stone/stone.vert "$out"
 work=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R ../engine gpu stone "$work"
-printf '%s\n' 'Workspace { toolchain: "0.0.23", members: ["engine", "gpu", "stone"] }' >"$work/workspace.blood"
+printf '%s\n' 'Workspace { toolchain: "0.0.30", members: ["engine", "gpu", "stone"] }' >"$work/workspace.blood"
 (
     cd "$work"
     blood check stone

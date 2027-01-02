@@ -25,11 +25,14 @@ Package {
             "SDL_GetAudioStreamAvailable",
             "SDL_GetAudioStreamData"
         ]
-        macos: Link {
-            libs: ["SDL3"]
-            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
-        }
-        linux: Link { libs: ["SDL3"] }
-        windows: Link { libs: ["SDL3"] }
+        links: [
+            Link {
+                target: "macos"
+                libs: ["SDL3"]
+                ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+            }
+            Link { target: "linux", libs: ["SDL3"] }
+            Link { target: "windows", libs: ["SDL3"] }
+        ]
     }
 }

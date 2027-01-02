@@ -11,16 +11,16 @@ jobs:
         include:
           - os: ubuntu-24.04
             archive: linux-x86_64
-            sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            sha: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - os: macos-15
             archive: macos-arm64
-            sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+            sha: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Install Blood 0.0.23
+      - name: Install Blood 0.0.30
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
@@ -28,7 +28,7 @@ jobs:
           DIGEST: ${{ matrix.sha }}
         run: |
           curl --fail --location --retry 3 -o blood.tar.gz \
-            "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-$ARCHIVE.tar.gz"
+            "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-$ARCHIVE.tar.gz"
           echo "$DIGEST  blood.tar.gz" | shasum -a 256 -c -
           mkdir toolchain
           tar -xzf blood.tar.gz -C toolchain
